@@ -1,0 +1,91 @@
+syntax = "proto3";
+
+package worker.v1;
+
+option go_package = "blockx/api/grpc/worker/workerpb";
+
+// WorkerService exposes the three core RPC methods that the coordinator calls
+// on a worker: acquire a slot, submit a task, and poll the result.
+service WorkerService {
+  rpc RequestTaskSlot(RequestTaskSlotRequest) returns (RequestTaskSlotResponse);
+  rpc SubmitTask(SubmitTaskRequest) returns (SubmitTaskResponse);
+  rpc GetTaskResult(GetTaskResultRequest) returns (GetTaskResultResponse);
+}
+
+// ── RequestTaskSlot ────────────────────────────────────────────────────────
+
+message RequestTaskSlotRequest {
+  string task_id    = 1;
+  int64  ttl_ms     = 2;
+}
+
+message RequestTaskSlotResponse {
+  string slot_id = 1;
+  string state   = 2; // TaskState value
+}
+
+// ── SubmitTask ──────────────────────────────────────────────────────────────
+
+message BlockInfo {
+  string block_id        = 1;
+  uint64 block_height    = 2;
+  int64  block_timestamp = 3;
+}
+
+message FunctionCallConfig {
+  string type   = 1;
+  bytes  config = 2; // opaque JSON blob
+}
+
+message ResultHandler {
+  string type   = 1;
+  bytes  config = 2; // opaque JSON blob
+}
+
+message TaskInput {
+  string             task_id              = 1;
+  string             chain_id             = 2;
+  BlockInfo          block_info           = 3;
+  FunctionCallConfig function_call_config = 4;
+  ResultHandler      result_handler       = 5; // optional
+}
+
+message SubmitTaskRequest {
+  TaskInput task    = 1;
+  string    slot_id = 2;
+}
+
+message SubmitTaskResponse {
+  string state = 1; // TaskState value
+}
+
+// ── GetTaskResult ───────────────────────────────────────────────────────────
+
+message GetTaskResultRequest {
+  string task_id = 1;
+}
+
+message PluginResult {
+  string plugin_name  = 1;
+  bool   success      = 2;
+  string failure_code = 3;
+  // JSON-encoded plugin result payload (any structured data).
+  bytes  result       = 4;
+}
+
+message ExecuteResult {
+  string               failure_code    = 1;
+  bool                 retryable       = 2;
+  repeated PluginResult plugin_results = 3;
+}
+
+message TaskResult {
+  bool          success        = 1;
+  ExecuteResult execute_result = 2; // present only on terminal result
+}
+
+message GetTaskResultResponse {
+  string     task_id = 1;
+  string     state   = 2; // TaskState value
+  TaskResult result  = 3; // present only when task is terminal
+}

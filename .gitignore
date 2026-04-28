@@ -216,3 +216,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# protobuf-generated files
+grpc_client/proto/_generated/
