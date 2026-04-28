@@ -26,8 +26,5 @@ dependencies = [
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = [
-    "blockx", "blockx.*",
-    "grpc_client", "grpc_client.*",
-]
+include = ["blockx", "blockx.*"]
 exclude = ["test*", "dev*"]

@@ -10,12 +10,12 @@ TaskState 的具体字符串约定未定（Q8），本轮用 HasField('result') 
 
 import time
 
-import grpc_client  # noqa: F401
+import blockx._grpc_client as grpc_client  # noqa: F401
 
 import blockx_pb2  # noqa: E402
 import blockx_pb2_grpc  # noqa: E402
 
-from grpc_client import connection  # noqa: E402
+from blockx._grpc_client import connection  # noqa: E402
 
 DEFAULT_TTL_MS = 30_000
 DEFAULT_POLL_INTERVAL = 1.0

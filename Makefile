@@ -1,4 +1,4 @@
-PROTO_DIR := grpc_client/proto
+PROTO_DIR := blockx/_grpc_client/proto
 GEN_DIR := $(PROTO_DIR)/_generated
 PROTO_FILES := $(wildcard $(PROTO_DIR)/*.proto)
 

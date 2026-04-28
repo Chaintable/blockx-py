@@ -1,4 +1,4 @@
-"""grpc_client —— blockx gRPC 客户端.
+"""blockx._grpc_client —— blockx 内部 gRPC 客户端.
 
 pb2 模块位于 proto/_generated/，此处把路径注入 sys.path，让 real 实现
 能通过裸名 `import blockx_pb2` 找到生成代码（protoc 默认 import 风格）。

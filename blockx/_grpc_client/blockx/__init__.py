@@ -2,8 +2,8 @@
 
 import importlib as _importlib
 
-from grpc_client import mode as _mode
-from grpc_client.blockx import task_mock as _mock_task
+from blockx._grpc_client import mode as _mode
+from blockx._grpc_client.blockx import task_mock as _mock_task
 
 _real_task = None
 _DEFAULT_TTL_MS = 30_000
@@ -14,7 +14,7 @@ def _task():
     if _mode.is_mock():
         return _mock_task
     if _real_task is None:
-        _real_task = _importlib.import_module("grpc_client.blockx.task")
+        _real_task = _importlib.import_module("blockx._grpc_client.blockx.task")
     return _real_task
 
 

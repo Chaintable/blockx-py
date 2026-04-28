@@ -19,7 +19,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Optional, Any
 
-from grpc_client import blockx as _client
+from blockx._grpc_client import blockx as _client
 
 from blockx.call_config import BlockTableCallConfig
 from blockx.handler import BlockWriteHandler
