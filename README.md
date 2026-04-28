@@ -9,7 +9,7 @@ ChainTable blockX Python SDK —— 任务层。
 ## 安装
 
 ```bash
-pip install blockx-py
+pip install git+https://github.com/Chaintable/blockx-py.git@main
 ```
 
 ## 快速上手
