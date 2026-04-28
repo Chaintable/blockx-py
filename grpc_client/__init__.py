@@ -1,11 +1,7 @@
-"""grpc_client — blockDB / blockX 共享 gRPC 客户端.
+"""grpc_client —— blockx gRPC 客户端.
 
-Phase 1 提供 mock + real 双实现。切换：
-    export BLOCKDB_CLIENT_MODE=mock   # 环境变量
-    grpc_client.mode.set_mock(True)   # 运行时 API
-
-pb2 模块位于 proto/_generated/，此处把路径注入 sys.path，保证 real 实现
-能通过裸名 `import common_pb2` 找到生成代码（protoc 的默认 import 风格）。
+pb2 模块位于 proto/_generated/，此处把路径注入 sys.path，让 real 实现
+能通过裸名 `import blockx_pb2` 找到生成代码（protoc 默认 import 风格）。
 """
 
 import os as _os

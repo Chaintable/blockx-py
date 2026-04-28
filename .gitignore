@@ -219,3 +219,6 @@ __marimo__/
 
 # protobuf-generated files
 grpc_client/proto/_generated/
+
+# tests (本地开发，不入仓库)
+test/
