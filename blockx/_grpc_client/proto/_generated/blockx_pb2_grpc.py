@@ -26,8 +26,8 @@ if _version_not_supported:
 
 
 class WorkerServiceStub(object):
-    """WorkerService exposes the three core RPC methods that the coordinator calls
-    on a worker: acquire a slot, submit a task, and poll the result.
+    """WorkerService exposes the worker control-plane RPCs the coordinator calls:
+    acquire a slot, submit a task, poll a result, and stream task state updates.
     """
 
     def __init__(self, channel):
@@ -51,11 +51,16 @@ class WorkerServiceStub(object):
                 request_serializer=blockx__pb2.GetTaskResultRequest.SerializeToString,
                 response_deserializer=blockx__pb2.GetTaskResultResponse.FromString,
                 _registered_method=True)
+        self.WatchTasks = channel.unary_stream(
+                '/worker.v1.WorkerService/WatchTasks',
+                request_serializer=blockx__pb2.WatchTasksRequest.SerializeToString,
+                response_deserializer=blockx__pb2.TaskUpdate.FromString,
+                _registered_method=True)
 
 
 class WorkerServiceServicer(object):
-    """WorkerService exposes the three core RPC methods that the coordinator calls
-    on a worker: acquire a slot, submit a task, and poll the result.
+    """WorkerService exposes the worker control-plane RPCs the coordinator calls:
+    acquire a slot, submit a task, poll a result, and stream task state updates.
     """
 
     def RequestTaskSlot(self, request, context):
@@ -72,6 +77,18 @@ class WorkerServiceServicer(object):
 
     def GetTaskResult(self, request, context):
         """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def WatchTasks(self, request, context):
+        """WatchTasks is a server-streaming subscription: the client sends one
+        request listing the taskIds to watch; the server first emits one
+        TaskUpdate per requested taskId carrying the current snapshot, and then
+        pushes one terminal TaskUpdate per task as it converges.  The stream
+        closes when every requested task has produced its terminal update or the
+        client cancels the RPC.
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
@@ -94,6 +111,11 @@ def add_WorkerServiceServicer_to_server(servicer, server):
                     request_deserializer=blockx__pb2.GetTaskResultRequest.FromString,
                     response_serializer=blockx__pb2.GetTaskResultResponse.SerializeToString,
             ),
+            'WatchTasks': grpc.unary_stream_rpc_method_handler(
+                    servicer.WatchTasks,
+                    request_deserializer=blockx__pb2.WatchTasksRequest.FromString,
+                    response_serializer=blockx__pb2.TaskUpdate.SerializeToString,
+            ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
             'worker.v1.WorkerService', rpc_method_handlers)
@@ -103,8 +125,8 @@ def add_WorkerServiceServicer_to_server(servicer, server):
 
  # This class is part of an EXPERIMENTAL API.
 class WorkerService(object):
-    """WorkerService exposes the three core RPC methods that the coordinator calls
-    on a worker: acquire a slot, submit a task, and poll the result.
+    """WorkerService exposes the worker control-plane RPCs the coordinator calls:
+    acquire a slot, submit a task, poll a result, and stream task state updates.
     """
 
     @staticmethod
@@ -178,6 +200,33 @@ class WorkerService(object):
             '/worker.v1.WorkerService/GetTaskResult',
             blockx__pb2.GetTaskResultRequest.SerializeToString,
             blockx__pb2.GetTaskResultResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def WatchTasks(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_stream(
+            request,
+            target,
+            '/worker.v1.WorkerService/WatchTasks',
+            blockx__pb2.WatchTasksRequest.SerializeToString,
+            blockx__pb2.TaskUpdate.FromString,
             options,
             channel_credentials,
             insecure,

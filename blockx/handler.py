@@ -1,7 +1,9 @@
 """BlockWriteHandler — 对应 task resultHandler.config.
 
-序列化产物：{"targetTable": str, "block": {id, height, timestamp}}.
-to_proto_type() 返回 "BlockWriteEventHandler"（对应 tutorial §1.5 task JSON 的 resultHandler.type）。
+新版 schema（对齐 blockx 后端 fixture）：
+    {"targetTable": str, "block": {"id", "height", "timestamp"}}
+
+resultHandler.type = "BlockWriteResultHandler".
 """
 
 import json
@@ -21,7 +23,7 @@ class BlockWriteHandler:
         }
 
     def to_proto_config(self) -> bytes:
-        return json.dumps(self.to_dict()).encode("utf-8")
+        return json.dumps(self.to_dict(), ensure_ascii=False).encode("utf-8")
 
     def to_proto_type(self) -> str:
-        return "BlockWriteEventHandler"
+        return "BlockWriteResultHandler"

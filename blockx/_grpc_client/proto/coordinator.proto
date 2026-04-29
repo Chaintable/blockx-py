@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+package coordinator.v1;
+
+option go_package = "blockx/api/grpc/coordinator/coordinatorpb";
+
+// CoordinatorService is the entry point that clients (e.g. blockchain indexers)
+// call to acquire a Worker slot for task execution.
+service CoordinatorService {
+  rpc ReserveWorkerSlot(ReserveWorkerSlotRequest) returns (ReserveWorkerSlotResponse);
+}
+
+message ReserveWorkerSlotRequest {
+  string task_id    = 1;
+}
+
+message ReserveWorkerSlotResponse {
+  string task_id     = 1;
+  string worker_addr = 2;
+  string slot_id     = 3;
+}

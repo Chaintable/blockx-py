@@ -1,23 +1,36 @@
-"""BlockTableCallConfig — 对应 task functionCallExpression.config.
+"""BlockTableCallConfig — 对应 task functionCallConfig.config.
 
-triggerSources schema（来自 update_tutorial.md）：
+triggerSources schema（v1.0，对齐 docs/blockx-grpc-tutorial.md 的 task JSON 例子）：
     [{
-        table: BlockTable | str,         # 表名（序列化为 .name）
-        func:  Callable | str,           # 业务函数（序列化为 module.qualname）
+        table:  BlockTable | str,        # 表名（序列化为 .name）
+        func:   Function | str | None,   # 业务函数；Function 内联代码 / 字符串当 functionId / None 留空
+        functionId: str,                 # 也可直接传 functionId 跳过 func
+        code:   str | None,              # 直接传 source_code 也行
+        params: list,                    # 业务函数额外参数；含 ${chaintable.trace.eth} 之类 placeholder
         operator: str | dict,            # filter() 输出的 condition AST（v1 暂不测试，可空）
-        params: list,                    # 业务函数的额外参数（v1 暂不测试，可空）
     }, ...]
 
 序列化产物（to_dict）：
     {
         "block": {"id", "height", "timestamp"},
-        "triggerSources": [{"table", "function", "operator", "params"}, ...]
+        "triggerSources": [
+            {
+                "table":      str,
+                "functionId": str,
+                "code":       {"sourceCode": str},
+                "params":     [...],
+            }, ...
+        ]
     }
 
-to_proto_type() 返回 "BlockTableCallConfig"（对应 tutorial §1.5 task JSON 的 functionCallExpression.type）。
+to_proto_type() 返回 "BlockTableCallConfig"（task JSON 的 functionCallConfig.type）。
 """
 
+import inspect
 import json
+import textwrap
+
+from blockx.function import Function
 
 
 def _block_to_dict(block) -> dict:
@@ -32,25 +45,55 @@ def _block_to_dict(block) -> dict:
     }
 
 
-def _func_ref(f) -> str:
-    if isinstance(f, str):
-        return f
-    if f is None:
-        return ""
-    mod = getattr(f, "__module__", "")
-    qn = getattr(f, "__qualname__", getattr(f, "__name__", ""))
-    return f"{mod}.{qn}" if mod else qn
+def _callable_to_source(func) -> str:
+    """把 python callable 源码取出来 + 加一行 `_ = <name>` 别名.
+
+    服务端约定以名为 `_` 的函数为入口（见 docs/blockx-grpc-tutorial.md
+    sample task），所以原函数叫什么名都补一个别名指过去；遇到本来就叫
+    `_` 的就跳过。
+    """
+    src = inspect.getsource(func)
+    src = textwrap.dedent(src)
+    name = getattr(func, "__name__", "")
+    if name and name != "_":
+        src = src.rstrip() + f"\n\n_ = {name}\n"
+    return src
+
+
+def _resolve_func(t: dict) -> dict:
+    """从 trigger entry 抽取 functionId / code，多种来源：func / functionId / code."""
+    func = t.get("func")
+    if isinstance(func, Function):
+        return func.to_trigger_dict()
+    if isinstance(func, str):
+        return {"functionId": func}
+    if callable(func):
+        return {"functionId": "", "code": {"sourceCode": _callable_to_source(func)}}
+
+    function_id = t.get("functionId", "") or ""
+    code = t.get("code")
+    if isinstance(code, dict):
+        source_code = code.get("sourceCode", "")
+    else:
+        source_code = code or ""
+
+    out = {"functionId": function_id}
+    if source_code:
+        out["code"] = {"sourceCode": source_code}
+    return out
 
 
 def _trigger_to_dict(t: dict) -> dict:
     table = t.get("table")
     table_name = getattr(table, "name", table) if table is not None else ""
-    return {
-        "table": table_name,
-        "function": _func_ref(t.get("func")),
-        "operator": t.get("operator", ""),
-        "params": list(t.get("params") or []),
-    }
+    entry = {"table": table_name}
+    entry.update(_resolve_func(t))
+    if "code" not in entry:  # 服务端解析需要 code 字段；空 source 也补一个
+        entry["code"] = {"sourceCode": ""}
+    entry["params"] = list(t.get("params") or [])
+    if t.get("operator"):
+        entry["operator"] = t["operator"]
+    return entry
 
 
 class BlockTableCallConfig:
@@ -65,7 +108,7 @@ class BlockTableCallConfig:
         }
 
     def to_proto_config(self) -> bytes:
-        return json.dumps(self.to_dict()).encode("utf-8")
+        return json.dumps(self.to_dict(), ensure_ascii=False).encode("utf-8")
 
     def to_proto_type(self) -> str:
         return "BlockTableCallConfig"
