@@ -1,0 +1,169 @@
+"""TaskBuilder / Task / TaskResult.
+
+调用流程见 docs/blockx-grpc-tutorial.md：
+  1. Coordinator.ReserveWorkerSlot(task_id) → {worker_addr, slot_id}
+  2. Worker.SubmitTask(task=TaskInput, slot_id=...)  at worker_addr
+  3. Worker.WatchTasks([task_id])（推荐）或 GetTaskResult 轮询直到 terminal
+
+新版 proto TaskInput 只有 {task_id, function_call_config, result_handler}；
+chain_id / block_info 已下沉到 functionCallConfig.config 与 resultHandler.config。
+
+对外 TaskResult 字段：
+    .task_result.success     bool
+    .task_result.failure_code str
+    .handler_result          dict | list | bytes | None  —— resultHandler 的 plugin payload
+    .error                   str | None
+    .raw                     原始响应（GetTaskResultResponse / 适配的 TaskUpdate）
+"""
+
+import json
+import uuid
+from dataclasses import dataclass, field
+from typing import Optional, Any
+
+from blockx._grpc_client import blockx as _client
+
+from blockx.call_config import BlockTableCallConfig
+from blockx.handler import BlockWriteHandler
+
+
+# 服务端 BlockWriteResultHandler 在 plugin_results 里用什么 plugin_name 还没最终确认（Q2）。
+# 退化策略：先按 type 字段匹配（"BlockWriteResultHandler"），匹配不到就回退第一条非空 plugin。
+_HANDLER_PLUGIN_NAME = "BlockWriteResultHandler"
+
+
+@dataclass
+class _ConfigDTO:
+    type: str = ""
+    config: bytes = b""
+
+
+@dataclass
+class TaskInputDTO:
+    """Python 侧 TaskInput；real 路径在 grpc_client 层转 proto."""
+    task_id: str = ""
+    function_call_config: _ConfigDTO = field(default_factory=_ConfigDTO)
+    result_handler: _ConfigDTO = field(default_factory=_ConfigDTO)
+
+
+@dataclass
+class _TaskResultView:
+    """Wrapper around proto/mock TaskResult exposing `.success`."""
+    success: bool = False
+    failure_code: str = ""
+    retryable: bool = False
+
+
+class TaskResult:
+    def __init__(self, task_result: _TaskResultView, handler_result: Any,
+                 error: Optional[str], raw: Any):
+        self.task_result = task_result
+        self.handler_result = handler_result
+        self.error = error
+        self.raw = raw
+
+
+def _decode_payload(payload):
+    if isinstance(payload, (bytes, bytearray)) and payload:
+        try:
+            return json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return bytes(payload)
+    return payload or None
+
+
+def _parse_response(resp, handler_plugin_name: str) -> TaskResult:
+    inner = getattr(resp, "result", None)
+    if inner is None:
+        return TaskResult(
+            task_result=_TaskResultView(success=False),
+            handler_result=None,
+            error="no_result",
+            raw=resp,
+        )
+
+    success = bool(getattr(inner, "success", False))
+    exec_res = getattr(inner, "execute_result", None)
+    failure_code = getattr(exec_res, "failure_code", "") if exec_res else ""
+    retryable = bool(getattr(exec_res, "retryable", False)) if exec_res else False
+    plugins = list(getattr(exec_res, "plugin_results", []) or []) if exec_res else []
+
+    handler_result = None
+    for p in plugins:
+        if getattr(p, "plugin_name", "") == handler_plugin_name:
+            handler_result = _decode_payload(getattr(p, "result", b""))
+            break
+    if handler_result is None and plugins:
+        handler_result = _decode_payload(getattr(plugins[0], "result", b""))
+
+    return TaskResult(
+        task_result=_TaskResultView(
+            success=success, failure_code=failure_code, retryable=retryable,
+        ),
+        handler_result=handler_result,
+        error=failure_code or None,
+        raw=resp,
+    )
+
+
+class Task:
+    def __init__(self, call_config: BlockTableCallConfig,
+                 handler: BlockWriteHandler):
+        # task_id 由 SDK 内部生成；不暴露给用户. 每次 build 都是新 uuid.
+        self.call_config = call_config
+        self.handler = handler
+        self.task_id = uuid.uuid4().hex
+
+    def to_dict(self) -> dict:
+        d = {"task_id": self.task_id}
+        if self.call_config is not None:
+            d["functionCallConfig"] = {
+                "type": self.call_config.to_proto_type(),
+                "config": self.call_config.to_dict(),
+            }
+        if self.handler is not None:
+            d["resultHandler"] = {
+                "type": self.handler.to_proto_type(),
+                "config": self.handler.to_dict(),
+            }
+        return d
+
+    def _to_dto(self) -> TaskInputDTO:
+        fcc = _ConfigDTO(
+            type=self.call_config.to_proto_type() if self.call_config else "",
+            config=self.call_config.to_proto_config() if self.call_config else b"",
+        )
+        rh = _ConfigDTO(
+            type=self.handler.to_proto_type() if self.handler else "",
+            config=self.handler.to_proto_config() if self.handler else b"",
+        )
+        return TaskInputDTO(
+            task_id=self.task_id,
+            function_call_config=fcc,
+            result_handler=rh,
+        )
+
+    def submit(self, poll_interval: Optional[float] = None,
+               timeout: Optional[float] = None,
+               ttl_ms: Optional[int] = None,
+               coordinator_addr: Optional[str] = None,
+               worker_addr: Optional[str] = None,
+               use_watch: Optional[bool] = None) -> TaskResult:
+        dto = self._to_dto()
+        resp = _client.submit_and_wait(
+            dto,
+            poll_interval=poll_interval,
+            timeout=timeout,
+            ttl_ms=ttl_ms,
+            coordinator_addr=coordinator_addr,
+            worker_addr=worker_addr,
+            use_watch=use_watch,
+        )
+        return _parse_response(resp, _HANDLER_PLUGIN_NAME)
+
+
+class TaskBuilder:
+    @staticmethod
+    def build(call_config: BlockTableCallConfig,
+              handler: BlockWriteHandler) -> Task:
+        return Task(call_config=call_config, handler=handler)
