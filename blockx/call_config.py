@@ -26,11 +26,25 @@ triggerSources schema（v1.0，对齐 docs/blockx-grpc-tutorial.md 的 task JSON
 to_proto_type() 返回 "BlockTableCallConfig"（task JSON 的 functionCallConfig.type）。
 """
 
+import datetime as _dt
 import inspect
 import json
 import textwrap
 
 from blockx.function import Function
+
+
+def _json_default(o):
+    """blockdb 行常带 datetime / bytes，序列化时帮用户兜底转可 JSON 类型。"""
+    if isinstance(o, _dt.datetime):
+        return int(o.timestamp())
+    if isinstance(o, (bytes, bytearray)):
+        return "0x" + o.hex()
+    raise TypeError(f"Type {type(o).__name__} is not JSON serializable")
+
+
+def _json_dumps(d) -> bytes:
+    return json.dumps(d, ensure_ascii=False, default=_json_default).encode("utf-8")
 
 
 def _block_to_dict(block) -> dict:
@@ -108,7 +122,41 @@ class BlockTableCallConfig:
         }
 
     def to_proto_config(self) -> bytes:
-        return json.dumps(self.to_dict(), ensure_ascii=False).encode("utf-8")
+        return _json_dumps(self.to_dict())
 
     def to_proto_type(self) -> str:
         return "BlockTableCallConfig"
+
+
+class CallListCallConfig:
+    """对应 task functionCallConfig.type = "CallListCallConfig"。
+
+    回填 / 离线批处理用：直接传 func + 一组 callList，每行是一组 positional args。
+
+    wire schema（服务端确认，见 docs/init_run.md）：
+        {"function": "",                                    # functionId 留空走 sourceCode
+         "code": {"sourceCode": "def _(...):\n    ..."},    # 入口函数名 _
+         "callList": [[arg1, arg2, ...], ...]}
+    """
+
+    def __init__(self, func=None, callList=None):
+        self.func = func
+        self.callList = list(callList or [])
+
+    def to_dict(self) -> dict:
+        # _resolve_func 给出 {"functionId": ..., "code": {"sourceCode": ...}}
+        # 这里 wire 字段是 "function"，做一次重命名
+        entry = _resolve_func({"func": self.func})
+        function_id = entry.get("functionId", "")
+        code = entry.get("code") or {"sourceCode": ""}
+        return {
+            "function": function_id,
+            "code": code,
+            "callList": list(self.callList),
+        }
+
+    def to_proto_config(self) -> bytes:
+        return _json_dumps(self.to_dict())
+
+    def to_proto_type(self) -> str:
+        return "CallListCallConfig"
