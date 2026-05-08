@@ -15,8 +15,8 @@ import grpc
 _COORD_ENV = "BLOCKX_COORDINATOR_ADDR"
 _WORKER_ENV = "BLOCKX_WORKER_ADDR"
 
-_DEFAULT_COORD = "localhost:8080"
-_DEFAULT_WORKER = "localhost:50051"
+_DEFAULT_COORD = "172.24.163.216:8080"  # dev2；可用 BLOCKX_COORDINATOR_ADDR 覆盖
+_DEFAULT_WORKER = "localhost:50051"     # worker addr 一般由 coordinator.ReserveWorkerSlot 返回，default 仅 fallback
 
 # 兼容老变量名 BLOCKX_ENDPOINT —— 老脚本可能用它指 coordinator
 _LEGACY_ENV = "BLOCKX_ENDPOINT"
