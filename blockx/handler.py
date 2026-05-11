@@ -6,9 +6,7 @@
 resultHandler.type = "BlockWriteResultHandler".
 """
 
-import json
-
-from blockx.call_config import _block_to_dict
+from blockx.call_config import _block_to_dict, _json_dumps
 
 
 class BlockWriteHandler:
@@ -23,7 +21,24 @@ class BlockWriteHandler:
         }
 
     def to_proto_config(self) -> bytes:
-        return json.dumps(self.to_dict(), ensure_ascii=False).encode("utf-8")
+        return _json_dumps(self.to_dict())
 
     def to_proto_type(self) -> str:
         return "BlockWriteResultHandler"
+
+
+class ReturnValueResultHandler:
+    """对应 task resultHandler.type = "ReturnValueResultHandler"。
+
+    回填 / 离线批处理用：把 function 全部 return 值收集到 PluginResult.result，
+    回传给客户端（不写表）。config 为空。
+    """
+
+    def to_dict(self) -> dict:
+        return {}
+
+    def to_proto_config(self) -> bytes:
+        return b"{}"
+
+    def to_proto_type(self) -> str:
+        return "ReturnValueResultHandler"

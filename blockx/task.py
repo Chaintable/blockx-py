@@ -27,8 +27,8 @@ from blockx.call_config import BlockTableCallConfig
 from blockx.handler import BlockWriteHandler
 
 
-# 服务端 BlockWriteResultHandler 在 plugin_results 里用什么 plugin_name 还没最终确认（Q2）。
-# 退化策略：先按 type 字段匹配（"BlockWriteResultHandler"），匹配不到就回退第一条非空 plugin。
+# 服务端 plugin_name 通常 == handler.to_proto_type()。匹配不到回退第一条非空 plugin。
+# 兜底常量给老调用方留：当 task 没 handler 时用这个匹配。
 _HANDLER_PLUGIN_NAME = "BlockWriteResultHandler"
 
 
@@ -107,8 +107,13 @@ def _parse_response(resp, handler_plugin_name: str) -> TaskResult:
 
 
 class Task:
-    def __init__(self, call_config: BlockTableCallConfig,
-                 handler: BlockWriteHandler):
+    def __init__(self, call_config, handler):
+        """call_config / handler 鸭子类型：要求 to_proto_type() / to_proto_config()。
+
+        典型组合：
+          - 实时：BlockTableCallConfig + BlockWriteHandler
+          - 回填：CallListCallConfig + ReturnValueResultHandler / BlockWriteHandler
+        """
         # task_id 由 SDK 内部生成；不暴露给用户. 每次 build 都是新 uuid.
         self.call_config = call_config
         self.handler = handler
@@ -159,11 +164,13 @@ class Task:
             worker_addr=worker_addr,
             use_watch=use_watch,
         )
-        return _parse_response(resp, _HANDLER_PLUGIN_NAME)
+        plugin_name = (self.handler.to_proto_type()
+                       if self.handler is not None
+                       else _HANDLER_PLUGIN_NAME)
+        return _parse_response(resp, plugin_name)
 
 
 class TaskBuilder:
     @staticmethod
-    def build(call_config: BlockTableCallConfig,
-              handler: BlockWriteHandler) -> Task:
+    def build(call_config, handler) -> Task:
         return Task(call_config=call_config, handler=handler)
