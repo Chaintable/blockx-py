@@ -21,6 +21,14 @@ _DEFAULT_WORKER = "172.24.163.216:9216"  # dev2；正常流程由 coordinator.Re
 # 兼容老变量名 BLOCKX_ENDPOINT —— 老脚本可能用它指 coordinator
 _LEGACY_ENV = "BLOCKX_ENDPOINT"
 
+# gRPC 默认 max_receive_message_length = 4MB，对 callList × 大行 / handler_result
+# 容易超。统一抬到 64MB。
+_MAX_MSG_BYTES = 64 * 1024 * 1024
+_CHANNEL_OPTIONS = [
+    ("grpc.max_receive_message_length", _MAX_MSG_BYTES),
+    ("grpc.max_send_message_length", _MAX_MSG_BYTES),
+]
+
 
 def _resolve(addr, env_var, default):
     if addr:
@@ -30,12 +38,12 @@ def _resolve(addr, env_var, default):
 
 def coordinator_channel(addr: str = None) -> "grpc.Channel":
     """连 coordinator（默认 dev2 上 9215）。"""
-    return grpc.insecure_channel(_resolve(addr, _COORD_ENV, _DEFAULT_COORD))
+    return grpc.insecure_channel(_resolve(addr, _COORD_ENV, _DEFAULT_COORD), options=_CHANNEL_OPTIONS)
 
 
 def worker_channel(addr: str = None) -> "grpc.Channel":
     """连 worker。addr 来自 coordinator.ReserveWorkerSlot 的 worker_addr。"""
-    return grpc.insecure_channel(_resolve(addr, _WORKER_ENV, _DEFAULT_WORKER))
+    return grpc.insecure_channel(_resolve(addr, _WORKER_ENV, _DEFAULT_WORKER), options=_CHANNEL_OPTIONS)
 
 
 # 旧名保留：直连 worker 的简易入口（不推荐，留给 mock / 旧脚本）
