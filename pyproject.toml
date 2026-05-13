@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=79.0.1"]
+requires = ["setuptools>=60.0.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -9,7 +9,7 @@ description = "ChainTable blockX Python SDK"
 readme = "README.md"
 license = { text = "MIT" }
 keywords = ["blockchain", "chaintable", "blockx"]
-requires-python = ">=3.11"
+requires-python = ">=3.8"
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
