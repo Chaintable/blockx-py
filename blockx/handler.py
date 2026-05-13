@@ -4,20 +4,27 @@
     {"targetTable": str, "block": {"id", "height", "timestamp"}}
 
 resultHandler.type = "BlockWriteResultHandler".
+
+debug 解析：显式 True/False 优先；未传（None）时读 env `BLOCKDB_DEBUG`，
+与 blockdb-py 共用同一开关，env=1 一键覆盖整条 SDK 链路。
 """
+
+import os
 
 from blockx.call_config import _block_to_dict, _json_dumps
 
 
+def _env_debug() -> bool:
+    return os.environ.get("BLOCKDB_DEBUG", "").lower() in ("1", "true", "yes", "on")
+
+
 class BlockWriteHandler:
-    def __init__(self, targetTable=None, block=None, debug: bool = False):
+    def __init__(self, targetTable=None, block=None, debug=None):
         self.targetTable = getattr(targetTable, "name", targetTable) if targetTable else ""
         self.block = block
-        self.debug = bool(debug)
+        self.debug = _env_debug() if debug is None else bool(debug)
 
     def to_dict(self) -> dict:
-        # debug=False（默认）时不输出该字段——后端未实现，默认请求不应被打挂。
-        # 仅在用户显式 debug=True 时塞入，由用户承担后端报错风险。
         d = {
             "targetTable": self.targetTable,
             "block": _block_to_dict(self.block),
