@@ -61,3 +61,8 @@ def submit_and_wait(task_input, poll_interval=None, timeout=None, ttl_ms=None,
     if use_watch is not None:
         kwargs["use_watch"] = use_watch
     return _task().submit_and_wait(task_input, **kwargs)
+
+
+def call_function(function_id: str, arguments: bytes):
+    _real_func = _importlib.import_module("blockx._grpc_client.blockx.function")
+    return _real_func.call_function(function_id, arguments)

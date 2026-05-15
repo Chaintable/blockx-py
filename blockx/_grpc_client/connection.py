@@ -49,3 +49,13 @@ def worker_channel(addr: str = None) -> "grpc.Channel":
 # 旧名保留：直连 worker 的简易入口（不推荐，留给 mock / 旧脚本）
 def blockx_channel(endpoint: str = None) -> "grpc.Channel":
     return worker_channel(endpoint)
+
+
+_FUNCTION_ENV = "BLOCKX_FUNCTION_SOCKET"
+_DEFAULT_FUNCTION = "unix:///var/run/blockx-function.sock"
+
+def function_channel(addr: str = None) -> "grpc.Channel":
+    """连 function call 代理，默认走 domain socket。"""
+    endpoint = _resolve(addr, _FUNCTION_ENV, _DEFAULT_FUNCTION)
+    return grpc.insecure_channel(endpoint, options=_CHANNEL_OPTIONS)
+

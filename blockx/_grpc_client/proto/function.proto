@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+// Value — 与 blockdb common.proto 的 Value 保持一致。
+message Value {
+  oneof kind {
+    string string_value = 1;
+    int64  int_value    = 2;
+    double double_value = 3;
+    bool   bool_value   = 4;
+    bytes  bytes_value  = 5;
+  }
+}
+
+// FunctionCallService — function call 接口。
+//
+// blockX 引擎场景：SDK 通过 domain socket 发请求给 Go 代理，
+// Go 代理负责读取 system.function、缓存、执行。
+// notebook 场景暂不支持（SDK 侧无 channel 时报错）。
+service FunctionCallService {
+  rpc Call(CallRequest) returns (CallResponse);
+}
+
+message CallRequest {
+  string         function_id = 1;  // system.function 表的 id
+  bytes  arguments   = 2;      // JSON-encoded callList: [[args1], [args2], ...]，单 call 用 [[arg1, arg2]]
+}
+
+message CallResponse {
+  bool   success       = 1;
+  string error_message = 2;
+  Value  return_value  = 3;
+  string failure_code  = 4;
+  bool   retryable     = 5;
+  string trace_id      = 6;  // 本次调用实际生效的 trace_id（W3C 32-hex）。入口带 traceparent 时即其传入值；没带时由 BlockX OTel SDK 兜底自产
+}

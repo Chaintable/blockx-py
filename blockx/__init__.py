@@ -3,7 +3,7 @@
 from blockx.call_config import BlockTableCallConfig, CallListCallConfig
 from blockx.handler import BlockWriteHandler, ReturnValueResultHandler
 from blockx.task import TaskBuilder, Task, TaskResult
-from blockx.function import Function
+from blockx.function import Function, callFunction
 
 __all__ = [
     "BlockTableCallConfig",
@@ -14,4 +14,5 @@ __all__ = [
     "Task",
     "TaskResult",
     "Function",
+    "callFunction",
 ]
