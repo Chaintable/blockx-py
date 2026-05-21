@@ -134,7 +134,12 @@ def submit_and_wait(task_input,
         slot = reserve_worker_slot(task_id, coordinator_addr=coordinator_addr,
                                     timeout=timeout)
         slot_id = slot.slot_id
-        worker = slot.worker_addr
+        # TODO(临时, dev k8s): 正常应 worker = slot.worker_addr，但 coordinator 返回的是
+        # worker pod 的集群内网地址，开发环境客户端不可达。目前只有一个 worker，先忽略返回
+        # 值、hardcode 到 worker ELB（connection._DEFAULT_WORKER / BLOCKX_WORKER_ADDR）。
+        # 后续 worker 可达 / 多 worker 时删掉本行，恢复 worker = slot.worker_addr。
+        worker = connection._resolve(None, connection._WORKER_ENV,
+                                     connection._DEFAULT_WORKER)
 
     proto_task = _to_proto_task_input(task_input)
     submit_task(proto_task, slot_id, worker_addr=worker)
