@@ -28,9 +28,11 @@
    - 选项 C：function 里**不**用 depends 表的精确 height 读，先跑通 Aligned 主链路，depends 调用先写 stub
    - 默认建议：C（先证 Aligned 主链路通），把 A 留作后续
 
-3. **`<table>.height` 子表的 schema 验证**（详见 §4 Gap-2）
-   - `Aligned._query_consensus_height` 假设有一张 `token.token.eth.height` 子表，row_id='0' 的 `.end` 字段是共识高度
-   - 这是 §1.2 跑通的硬阻塞，你能不能告诉这边 dev2 上是不是真有？或者授权我用 grpcurl / SDK 直接探一下？
+3. **`<table>._height` 子表的 schema 验证**（详见 §4 Gap-2）
+   - ✅ 已在 dev2 实测：子表叫 `<table>._height`（下划线，不是 `.height`），
+     每行是已处理高度区间 `{id:<uuid>, block_height_start, block_height_end}`，
+     共识高度 = 从最低 start 连续覆盖到第一个 gap 前的水位。
+     `Aligned._query_consensus_height` 已按此 schema 改好。
 
 4. **跑通验收口径**
    - "跑通"是指至少一个 block 在双 trigger + 一个 depends 都到齐时被 yield、function 执行成功、目标表能查到对应行？
@@ -185,7 +187,7 @@ token watch 到 18000001  → 查 gRPC 拿共识 = 18000001
 | `BlockWriteHandler` | `blockx-py/blockx/handler.py` | `BlockWriteHandler(targetTable=..., block=...)`，proto type = `BlockWriteResultHandler` |
 | `TaskBuilder.build / submit` | `blockx-py/blockx/task.py` | 已通 §1.1 真链路 |
 | §1.1 单源 repro（参考模板） | `blockx-py/test/repro_tutorial_1_1_token_transfer.py` | 已 pass，结构可直接抄 |
-| `_query_consensus_height` 实现 | `blockdb-py/blockdb/block_table/aligned.py:115` | 当前读 `<table>.height` 表 row_id='0' 的 `end` 字段（**未在 dev2 实测**，见 Gap-2） |
+| `_query_consensus_height` 实现 | `blockdb-py/blockdb/block_table/aligned.py:115` | ✅ 已 dev2 实测并改好：读 `<table>._height` 区间表，合并连续区间算共识高度（见 Gap-2） |
 
 注意：`triggerSources` 每项里的 `func` 是 callable，SDK 会用 `_callable_to_source` 取源码并加 `_ = <name>` 别名（服务端入口约定 `_`）。详见 `blockx-py/blockx/call_config.py:48-60`。
 
@@ -212,29 +214,41 @@ def scan(self, by_column, range_start, range_end, filters, columns_to_get):
 - B：等 server 加 proto + 真接口（这条不在我们 scope 内，会阻塞）
 - C：先不管 depends 内读，function 里 stub 一个固定 token info，证 Aligned 主链路通；上线再换
 
-### Gap-2：`<table>.height` 子表 schema 未在 dev2 实测
+### Gap-2：`<table>._height` 子表 schema —— ✅ 已实测并修正
 
-**症状**：`Aligned._query_consensus_height(table_name)` 现在是
-```python
-row = Table(f"{table_name}.height").get_row("0")
-return int(row.get("end", 0))
+**结论**：子表叫 `<table>._height`（下划线 `_height`，**不是** `.height`）。每行
+是一段已处理的高度区间，**不是**单行 `{id:'0', end}`：
 ```
-注释里有 TODO："row_id 约定 '0'（可能是 '1'，待协议定稿）"。
+{id: <uuid>, block_height_start: int, block_height_end: int}
+```
+共识高度 = 从最低 `block_height_start` 起、合并连续/重叠区间后第一个连续段的
+末尾（第一个 gap 之前的最高高度）。`Aligned._query_consensus_height` 已按此改：
+```python
+rows = Table(f"{table_name}._height").filter_rows(
+    filters="", order_by="block_height_start asc", limit=0)
+# sort by start, 合并连续区间, 返回第一个 gap 前的 cov_end
+```
 
-**这是 §1.2 跑通的硬阻塞**：strict_align 永远拿不到共识高度 → 永远不 yield。
+**dev2 实测值**（截止本次）：
+```
+token.token.eth        consensus_height = 25098817
+contract.contract.eth  consensus_height = 25049438
+chaintable.event.eth   consensus_height = 63
+```
 
-**先做这一步排查**：
+**复现命令**：
 ```bash
-# 用 grpcurl 或写个小脚本
 PYTHONPATH=/home/yangzichao/code/blockdb-py python3 -c "
-import os; os.environ['BLOCKDB_HOST']='172.24.163.216'
-from blockdb import Table
-print(Table('token.token.eth.height').get_row('0'))
-print(Table('token.token.eth.height').get_row('1'))
-print(Table('token.token.eth.height').filter_rows('', 'id asc', 5, 0))
+import os; os.environ['BLOCKDB_HOST']='172.24.163.216'; os.environ['BLOCKDB_CLIENT_MODE']='real'
+from blockdb.block_table.aligned import _query_consensus_height
+print(_query_consensus_height('token.token.eth'))
 "
 ```
-确认 (a) 子表存在 (b) row_id 是 0 还是 1 (c) `end` 字段值合理。**结果回写到 `aligned.py` 注释，并按需调代码。**
+
+**⚠ 重要陷阱**：派生表如果漏处理中间块（含「空块」没提交 task），`._height`
+coverage 会出现 gap，共识高度就卡在 gap 前——这正是 token.token.eth 现在只到
+25098817 的原因（回填时跳过了空块，298 行区间有 297 个 gap）。**driver 侧必须
+让 depends 表每个块都提交 task（空块提交空 task 推 watermark）**，coverage 才连续。
 
 ### Gap-3：`Subscribe.listen()` 重连策略
 
