@@ -1,0 +1,95 @@
+syntax = "proto3";
+
+package syncinvoker.v1;
+
+option go_package = "blockx/api/grpc/syncinvoker/syncinvokerpb";
+
+// SyncInvokerService exposes synchronous function-call entry points: one gRPC
+// unary request executes one top-level call and returns its result, a
+// troubleshooting call_id, and execution-attributed duration in the same RPC.
+//
+// The Open-API path (Invoke) and the page-debug path (DebugInvoke) are
+// deliberately split into separate RPCs with their own request/response
+// messages: although their execution flow is identical today, the two entry
+// points are expected to diverge (debug adds stdout/stderr capture, and likely
+// richer diagnostics / different limits later), so keeping their wire contracts
+// independent avoids reshaping a shared message every time one side evolves.
+// See docs/specs/sync-invoker.md.
+service SyncInvokerService {
+  // Invoke is the Open-API path: gateway + API key, registered function or
+  // inline source. Does not return captured stdout/stderr.
+  rpc Invoke(InvokeRequest) returns (InvokeResponse);
+
+  // DebugInvoke is the page-debug / function-debugging path: same execution
+  // semantics as Invoke, but additionally returns best-effort captured
+  // stdout/stderr in debug_output.
+  rpc DebugInvoke(DebugInvokeRequest) returns (DebugInvokeResponse);
+}
+
+// --- Open-API path ---
+
+message InvokeRequest {
+  oneof function_source {            // exactly-one, else INVALID_ARGUMENT
+    string function_id = 1;          // registered function; FCV resolves code by sync-call epoch
+    InlineSource inline_source = 2;  // inline source; skips FCV, straight to ModuleRegistry
+  }
+  bytes args_json = 3;               // JSON array raw bytes (avoid big-int float coercion)
+  int64 deadline_unix_ms = 4;        // absolute deadline; 0 = server default; subcalls inherit, cannot widen
+}
+
+message InvokeResponse {
+  string call_id = 1;                // troubleshooting id; caller should log it
+  bool success = 2;
+  bytes result_json = 3;             // set when success=true
+  Failure failure = 4;               // set when success=false
+  int64 execution_duration_ms = 5;   // see spec §7
+  int64 queue_wait_ms = 6;           // RUNNABLE queue wait inside executor
+}
+
+// --- Page-debug path ---
+
+message DebugInvokeRequest {
+  oneof function_source {            // exactly-one, else INVALID_ARGUMENT
+    string function_id = 1;
+    InlineSource inline_source = 2;
+  }
+  bytes args_json = 3;
+  int64 deadline_unix_ms = 4;
+}
+
+message DebugInvokeResponse {
+  string call_id = 1;
+  bool success = 2;
+  bytes result_json = 3;
+  Failure failure = 4;
+  int64 execution_duration_ms = 5;
+  int64 queue_wait_ms = 6;
+  DebugOutput debug_output = 7;       // best-effort captured stdout/stderr
+}
+
+// --- Shared sub-messages ---
+
+message InlineSource { string source_code = 1; } // language fixed to Python
+
+message Failure {
+  FailureCode code = 1;
+  string message = 2;
+  bool retryable = 3;
+}
+
+enum FailureCode {
+  FAILURE_CODE_UNSPECIFIED = 0;
+  FAILURE_CODE_CODE_LOAD_FAILED = 1; // code load / compile failed, retryable=false
+  FAILURE_CODE_CALL_FAILED = 2;      // user code raised, retryable=false
+  FAILURE_CODE_TIMED_OUT = 3;        // deadline hit, retryable=false
+  FAILURE_CODE_IO_PROXY_FAILED = 4;  // transient read-only IO failure, retryable=true
+  FAILURE_CODE_EXECUTOR_LOST = 5;    // execution env terminated unexpectedly, retryable=true
+}
+
+message DebugOutput {                // tail capped at 256KB; drop head, keep tail
+  bytes stdout_stderr_tail = 1;
+  bool truncated = 2;
+  uint64 original_size_bytes = 3;
+  string error_stack = 4;            // user-code traceback on failure; debug-path only, empty on success
+  string local_vars_json = 5;        // JSON obj of locals on the crashing line; debug-path only, empty on success
+}
