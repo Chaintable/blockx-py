@@ -31,6 +31,7 @@ import inspect
 import json
 import textwrap
 
+from blockx.bundle import bundle_bucket
 from blockx.function import Function
 
 
@@ -160,3 +161,77 @@ class CallListCallConfig:
 
     def to_proto_type(self) -> str:
         return "CallListCallConfig"
+
+
+def _bundle_trigger_to_dict(t: dict) -> dict:
+    """bundle 触发源 → wire dict。
+
+    输入 entry（用户视角）：
+        {table, func/functionId/code, params, operator?}
+    输出 wire（对齐 docs/block_bundle/block_bundle文档.md 的 BlockBundleCallConfig）：
+        {"bundleBucket": "s3://<base>/<table>/data/",
+         "function": <functionId>, "code"?: {"sourceCode": ...},
+         "param": [...], "operator"?: {...}}
+
+    - bundleBucket 由 bundle.bundle_bucket(table) 拼到表 data 前缀，partition 由后端按
+      number 拼；number 在 BlockBundleCallConfig 顶层 blockBundle.number。
+    - func 解析复用 _resolve_func；wire key 用 doc 的 function/param 单数（同 CallListCallConfig
+      对 functionId→function 的重命名）。
+    """
+    table = t.get("table")
+    table_name = getattr(table, "name", table) if table is not None else ""
+    entry = {"bundleBucket": bundle_bucket(table_name)}
+
+    resolved = _resolve_func(t)
+    entry["function"] = resolved.get("functionId", "")
+    if "code" in resolved:
+        entry["code"] = resolved["code"]
+
+    entry["param"] = list(t.get("params") or t.get("param") or [])
+
+    op = t.get("operator")
+    if op:
+        entry["operator"] = op.to_dict() if hasattr(op, "to_dict") else op
+    return entry
+
+
+class BlockBundleCallConfig:
+    """对应 task functionCallConfig.type = "BlockBundleCallConfig"。
+
+    bundle 粒度批量计算：每条 triggerSource 指向 trigger 表的 S3 副本（bundleBucket），
+    blockx 后端按 blockBundle.number 下载该 bundle 的 parquet 跑 function。
+
+    wire schema（见 docs/block_bundle/block_bundle文档.md）：
+        {"blockBundle": {"number": n},
+         "triggerSources": [{"bundleBucket", "function"/"code", "param", "operator"?}, ...]}
+    """
+
+    def __init__(self, number=None, triggerSources=None):
+        self.number = number
+        self.triggerSources = list(triggerSources or [])
+
+    def to_dict(self) -> dict:
+        return {
+            "blockBundle": {"number": self.number},
+            "triggerSources": [_bundle_trigger_to_dict(t) for t in self.triggerSources],
+        }
+
+    def to_proto_config(self) -> bytes:
+        return _json_dumps(self.to_dict())
+
+    def to_proto_type(self) -> str:
+        return "BlockBundleCallConfig"
+
+
+class BlockBundleCallConfigTemplate:
+    """无 number 的 BlockBundleCallConfig 模板。
+
+    用户填 triggerSources（source 表 / function / param / operator?），
+    backfill_block_bundles 对每个 bundle 调 for_bundle(n) 实例化出带 number 的 config。
+    """
+
+    def __init__(self, triggerSources=None):
+        self.triggerSources = list(triggerSources or [])
+
+    def for_bundle(self, number: int) -> BlockBundleCallConfig:
+        return BlockBundleCallConfig(number=number, triggerSources=self.triggerSources)
