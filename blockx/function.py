@@ -20,7 +20,6 @@ def _(record, code_hash):
 
 import json
 import time
-from dataclasses import dataclass
 from typing import Any, Optional
 
 # 普通调用 timeout（秒）默认值；gRPC RPC deadline 比业务 deadline 多留一点 buffer。
@@ -59,7 +58,6 @@ class Function:
 #
 #   from blockx import function
 #   function.call("yangzichao.zctest4", 1, 2, 3)        # -> 返回值，失败抛异常
-#   function.debug_call("yangzichao.zctest4", 1, 2, 3)  # -> DebugResult（含 stdout/traceback）
 #
 # 接入契约见 docs/function_invoker/sync_invoker.md；gRPC plumbing 在
 # blockx/_grpc_client/blockx/sync_invoker.py。
@@ -81,22 +79,6 @@ class FunctionInvokeError(Exception):
         self.call_id = call_id
         suffix = f" (call_id={call_id})" if call_id else ""
         super().__init__(f"[{code}] {message}{suffix}")
-
-
-@dataclass
-class DebugResult:
-    """function.debug_call 的返回：成功/失败都不抛，诊断信息都放这里。"""
-    success: bool
-    result: Any = None                 # success=True 时为解码后的返回值
-    failure_code: str = ""             # success=False 时的 FailureCode 名
-    failure_message: str = ""
-    retryable: bool = False
-    call_id: str = ""
-    execution_duration_ms: int = 0
-    stdout_stderr: str = ""            # 捕获的 stdout/stderr 尾部
-    truncated: bool = False
-    error_stack: str = ""             # 失败时用户代码 traceback
-    local_vars: Optional[dict] = None  # 出错行局部变量
 
 
 def _encode_args(args) -> bytes:
@@ -163,69 +145,3 @@ def call(function_id: str, *args, timeout: float = _DEFAULT_TIMEOUT) -> Any:
             call_id=resp.call_id,
         )
     return _decode_result(resp.result_json)
-
-
-def debug_call(function_id: str, *args, timeout: float = _DEFAULT_TIMEOUT) -> DebugResult:
-    """同 call，但走 DebugInvoke：额外回传 stdout/stderr 尾部、traceback、出错行局部变量。
-
-    成功/失败都返回 DebugResult（不抛执行层异常）；仅准入层失败抛 FunctionInvokeError。
-    """
-    import grpc
-    from blockx._grpc_client.blockx import sync_invoker
-
-    args_json = _encode_args(args)
-    deadline_ms = _deadline_ms(timeout)
-    try:
-        resp = sync_invoker.debug_invoke(function_id, args_json, deadline_ms,
-                                         rpc_timeout=_rpc_timeout(timeout))
-    except grpc.RpcError as e:
-        code = e.code()
-        raise FunctionInvokeError(
-            code=code.name if code is not None else "RPC_ERROR",
-            message=e.details() or str(e),
-            retryable=_status_retryable(code),
-            call_id=sync_invoker.call_id_from_rpc_error(e),
-        ) from e
-
-    dbg = resp.debug_output
-    local_vars = None
-    if dbg.local_vars_json:
-        try:
-            local_vars = json.loads(dbg.local_vars_json)
-        except (ValueError, TypeError):
-            local_vars = None
-
-    if resp.success:
-        return DebugResult(
-            success=True,
-            result=_decode_result(resp.result_json),
-            call_id=resp.call_id,
-            execution_duration_ms=resp.execution_duration_ms,
-            stdout_stderr=_decode_tail(dbg.stdout_stderr_tail),
-            truncated=dbg.truncated,
-        )
-    return DebugResult(
-        success=False,
-        failure_code=_failure_code_name(resp.failure.code),
-        failure_message=resp.failure.message,
-        retryable=resp.failure.retryable,
-        call_id=resp.call_id,
-        execution_duration_ms=resp.execution_duration_ms,
-        stdout_stderr=_decode_tail(dbg.stdout_stderr_tail),
-        truncated=dbg.truncated,
-        error_stack=dbg.error_stack,
-        local_vars=local_vars,
-    )
-
-
-def _decode_tail(raw: bytes) -> str:
-    if not raw:
-        return ""
-    if isinstance(raw, (bytes, bytearray)):
-        return raw.decode("utf-8", errors="replace")
-    return str(raw)
-
-
-def _failure_code_name(code) -> str:
-    from blockx._grpc_client.blockx import sync_invoker
-    return sync_invoker.failure_code_name(code)

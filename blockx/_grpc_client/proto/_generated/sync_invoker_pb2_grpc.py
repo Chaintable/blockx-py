@@ -26,16 +26,9 @@ if _version_not_supported:
 
 
 class SyncInvokerServiceStub(object):
-    """SyncInvokerService exposes synchronous function-call entry points: one gRPC
-    unary request executes one top-level call and returns its result, a
+    """SyncInvokerService exposes the synchronous function-call entry point: one
+    gRPC unary request executes one top-level call and returns its result, a
     troubleshooting call_id, and execution-attributed duration in the same RPC.
-
-    The Open-API path (Invoke) and the page-debug path (DebugInvoke) are
-    deliberately split into separate RPCs with their own request/response
-    messages: although their execution flow is identical today, the two entry
-    points are expected to diverge (debug adds stdout/stderr capture, and likely
-    richer diagnostics / different limits later), so keeping their wire contracts
-    independent avoids reshaping a shared message every time one side evolves.
     See docs/specs/sync-invoker.md.
     """
 
@@ -50,39 +43,18 @@ class SyncInvokerServiceStub(object):
                 request_serializer=sync__invoker__pb2.InvokeRequest.SerializeToString,
                 response_deserializer=sync__invoker__pb2.InvokeResponse.FromString,
                 _registered_method=True)
-        self.DebugInvoke = channel.unary_unary(
-                '/syncinvoker.v1.SyncInvokerService/DebugInvoke',
-                request_serializer=sync__invoker__pb2.DebugInvokeRequest.SerializeToString,
-                response_deserializer=sync__invoker__pb2.DebugInvokeResponse.FromString,
-                _registered_method=True)
 
 
 class SyncInvokerServiceServicer(object):
-    """SyncInvokerService exposes synchronous function-call entry points: one gRPC
-    unary request executes one top-level call and returns its result, a
+    """SyncInvokerService exposes the synchronous function-call entry point: one
+    gRPC unary request executes one top-level call and returns its result, a
     troubleshooting call_id, and execution-attributed duration in the same RPC.
-
-    The Open-API path (Invoke) and the page-debug path (DebugInvoke) are
-    deliberately split into separate RPCs with their own request/response
-    messages: although their execution flow is identical today, the two entry
-    points are expected to diverge (debug adds stdout/stderr capture, and likely
-    richer diagnostics / different limits later), so keeping their wire contracts
-    independent avoids reshaping a shared message every time one side evolves.
     See docs/specs/sync-invoker.md.
     """
 
     def Invoke(self, request, context):
         """Invoke is the Open-API path: gateway + API key, registered function or
-        inline source. Does not return captured stdout/stderr.
-        """
-        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-        context.set_details('Method not implemented!')
-        raise NotImplementedError('Method not implemented!')
-
-    def DebugInvoke(self, request, context):
-        """DebugInvoke is the page-debug / function-debugging path: same execution
-        semantics as Invoke, but additionally returns best-effort captured
-        stdout/stderr in debug_output.
+        inline source.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -96,11 +68,6 @@ def add_SyncInvokerServiceServicer_to_server(servicer, server):
                     request_deserializer=sync__invoker__pb2.InvokeRequest.FromString,
                     response_serializer=sync__invoker__pb2.InvokeResponse.SerializeToString,
             ),
-            'DebugInvoke': grpc.unary_unary_rpc_method_handler(
-                    servicer.DebugInvoke,
-                    request_deserializer=sync__invoker__pb2.DebugInvokeRequest.FromString,
-                    response_serializer=sync__invoker__pb2.DebugInvokeResponse.SerializeToString,
-            ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
             'syncinvoker.v1.SyncInvokerService', rpc_method_handlers)
@@ -110,16 +77,9 @@ def add_SyncInvokerServiceServicer_to_server(servicer, server):
 
  # This class is part of an EXPERIMENTAL API.
 class SyncInvokerService(object):
-    """SyncInvokerService exposes synchronous function-call entry points: one gRPC
-    unary request executes one top-level call and returns its result, a
+    """SyncInvokerService exposes the synchronous function-call entry point: one
+    gRPC unary request executes one top-level call and returns its result, a
     troubleshooting call_id, and execution-attributed duration in the same RPC.
-
-    The Open-API path (Invoke) and the page-debug path (DebugInvoke) are
-    deliberately split into separate RPCs with their own request/response
-    messages: although their execution flow is identical today, the two entry
-    points are expected to diverge (debug adds stdout/stderr capture, and likely
-    richer diagnostics / different limits later), so keeping their wire contracts
-    independent avoids reshaping a shared message every time one side evolves.
     See docs/specs/sync-invoker.md.
     """
 
@@ -140,33 +100,6 @@ class SyncInvokerService(object):
             '/syncinvoker.v1.SyncInvokerService/Invoke',
             sync__invoker__pb2.InvokeRequest.SerializeToString,
             sync__invoker__pb2.InvokeResponse.FromString,
-            options,
-            channel_credentials,
-            insecure,
-            call_credentials,
-            compression,
-            wait_for_ready,
-            timeout,
-            metadata,
-            _registered_method=True)
-
-    @staticmethod
-    def DebugInvoke(request,
-            target,
-            options=(),
-            channel_credentials=None,
-            call_credentials=None,
-            insecure=False,
-            compression=None,
-            wait_for_ready=None,
-            timeout=None,
-            metadata=None):
-        return grpc.experimental.unary_unary(
-            request,
-            target,
-            '/syncinvoker.v1.SyncInvokerService/DebugInvoke',
-            sync__invoker__pb2.DebugInvokeRequest.SerializeToString,
-            sync__invoker__pb2.DebugInvokeResponse.FromString,
             options,
             channel_credentials,
             insecure,
