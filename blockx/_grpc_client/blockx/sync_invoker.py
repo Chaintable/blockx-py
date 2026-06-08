@@ -1,6 +1,6 @@
 """Real 实现：sync-invoker 同步函数调用（gRPC unary 直打实例）。
 
-一次 Invoke / DebugInvoke = function_id + args_json → 同一次 RPC 返回
+一次 Invoke = function_id + args_json → 同一次 RPC 返回
 result_json / call_id / 归因时长。接入契约见 docs/function_invoker/sync_invoker.md，
 proto 见 blockx/_grpc_client/proto/sync_invoker.proto（package syncinvoker.v1）。
 
@@ -33,17 +33,6 @@ def invoke(function_id: str, args_json: bytes, deadline_unix_ms: int,
         deadline_unix_ms=int(deadline_unix_ms or 0),
     )
     return _stub(addr).Invoke(req, timeout=rpc_timeout)
-
-
-def debug_invoke(function_id: str, args_json: bytes, deadline_unix_ms: int,
-                 addr: str = None, rpc_timeout: float = None):
-    """页面 debug 路径：与 Invoke 语义一致，额外回传 debug_output（stdout/stderr/traceback）。"""
-    req = sync_invoker_pb2.DebugInvokeRequest(
-        function_id=function_id,
-        args_json=args_json or b"",
-        deadline_unix_ms=int(deadline_unix_ms or 0),
-    )
-    return _stub(addr).DebugInvoke(req, timeout=rpc_timeout)
 
 
 def failure_code_name(code) -> str:
