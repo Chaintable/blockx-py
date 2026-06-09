@@ -112,19 +112,23 @@ def _status_retryable(code) -> bool:
     import grpc
     return code in (grpc.StatusCode.RESOURCE_EXHAUSTED, grpc.StatusCode.UNAVAILABLE)
 
-""" 通过此环境变量，判断是否sdk此时在blockx内运行 """
 def _in_executor_runtime() -> bool:
     return os.getenv("BLOCKX_EXECUTOR_RUNTIME") == "1"
 
 
-""" 当sdk代码在blockx内运行时，使用blockx提供的接口，来执行function call """
 def _executor_subcall(function_id: str, args) -> Any:
-    # Inside the BlockX executor the current Python call is already owned by
-    # the Worker. Route nested function.call() through the injected SDK
-    # provider so the child call stays in the same task tree and inherits
-    # Worker-side scheduling, caching, cancellation, and deadline handling.
-    # Outside that runtime, call() continues to use the sync-invoker gRPC path.
-    from blockx_sdk import runtime
+    # BLOCKX_EXECUTOR_RUNTIME is set only by the BlockX executor. In that
+    # environment the parent call is already owned by the Worker, so nested
+    # function.call() must stay in the same task tree via the injected
+    # blockx_sdk provider instead of opening a new sync-invoker RPC. Keeping
+    # this import lazy avoids making ordinary blockx-py users install the
+    # executor package or its Python-version/runtime dependencies.
+    try:
+        from blockx_sdk import runtime
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "BLOCKX_EXECUTOR_RUNTIME is set but blockx_sdk is not available"
+        ) from exc
 
     return runtime.get_provider().subcall(function_id, list(args))
 
@@ -137,8 +141,6 @@ def call(function_id: str, *args, timeout: float = _DEFAULT_TIMEOUT) -> Any:
         *args:       业务参数，按位置传给目标函数（序列化为 JSON array）。
         timeout:     秒；换算成绝对 deadline，子调用继承不可放宽。0/None 用服务端默认。
     """
-    
-    """ 如果sdk代码在blockx内运行，则分流到blockx的运行逻辑，来执行function call """
     if _in_executor_runtime():
         return _executor_subcall(function_id, args)
 

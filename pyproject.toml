@@ -19,7 +19,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-    "blockx-python @ git+https://github.com/Chaintable/blockx.git@dev-v1.0.1-18#subdirectory=python",
+    "blockx-sdk @ git+https://github.com/Chaintable/blockx.git@dev-v1.0.1-19#subdirectory=python/blockx_sdk",
     "grpcio>=1.68.0",
     "grpcio-tools>=1.68.0",
     "protobuf>=5.29.0",
