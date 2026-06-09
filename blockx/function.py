@@ -19,6 +19,7 @@ def _(record, code_hash):
 """
 
 import json
+import os
 import time
 from typing import Any, Optional
 
@@ -112,6 +113,16 @@ def _status_retryable(code) -> bool:
     return code in (grpc.StatusCode.RESOURCE_EXHAUSTED, grpc.StatusCode.UNAVAILABLE)
 
 
+def _in_executor_runtime() -> bool:
+    return os.getenv("BLOCKX_EXECUTOR_RUNTIME") == "1"
+
+
+def _executor_subcall(function_id: str, args) -> Any:
+    from blockx_sdk import runtime
+
+    return runtime.get_provider().subcall(function_id, list(args))
+
+
 def call(function_id: str, *args, timeout: float = _DEFAULT_TIMEOUT) -> Any:
     """同步执行已注册 function，返回其返回值；失败抛 FunctionInvokeError。
 
@@ -120,6 +131,9 @@ def call(function_id: str, *args, timeout: float = _DEFAULT_TIMEOUT) -> Any:
         *args:       业务参数，按位置传给目标函数（序列化为 JSON array）。
         timeout:     秒；换算成绝对 deadline，子调用继承不可放宽。0/None 用服务端默认。
     """
+    if _in_executor_runtime():
+        return _executor_subcall(function_id, args)
+
     import grpc  # noqa: F401  # 延迟到调用时，保持 Function 类 import 轻量
     from blockx._grpc_client.blockx import sync_invoker
 
