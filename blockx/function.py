@@ -118,6 +118,11 @@ def _in_executor_runtime() -> bool:
 
 
 def _executor_subcall(function_id: str, args) -> Any:
+    # Inside the BlockX executor the current Python call is already owned by
+    # the Worker. Route nested function.call() through the injected SDK
+    # provider so the child call stays in the same task tree and inherits
+    # Worker-side scheduling, caching, cancellation, and deadline handling.
+    # Outside that runtime, call() continues to use the sync-invoker gRPC path.
     from blockx_sdk import runtime
 
     return runtime.get_provider().subcall(function_id, list(args))
