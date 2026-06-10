@@ -31,6 +31,10 @@ iceberg = [
     "pyiceberg[glue]>=0.7.0",
     "s3fs>=2024.0.0",
 ]
+# Phase 2 spark 预过滤（blockx/spark_submit.py）：提交 EMR-on-EKS + 读写 staging
+spark = [
+    "boto3>=1.28",
+]
 
 [tool.setuptools.packages.find]
 where = ["."]

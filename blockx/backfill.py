@@ -21,6 +21,27 @@ from blockx.task import TaskBuilder
 
 DEFAULT_CONCURRENCY = 10
 DEFAULT_RETRY = 2
+DEFAULT_SPARK_THRESHOLD = 1000  # bundle 数 >= 此值 且有 operator 时，走 spark 预过滤
+
+
+def _config_has_operator(config) -> bool:
+    """模板里任一 trigger source 带了 operator（过滤条件）。"""
+    sources = getattr(config, "triggerSources", None) or []
+    return any(isinstance(s, dict) and s.get("operator") for s in sources)
+
+
+def _resolve_spark_runner(spark_runner):
+    """Phase 2 spark 提交器：显式传入优先，否则懒导入 blockx.spark_submit（item B）。"""
+    if spark_runner is not None:
+        return spark_runner
+    try:
+        from blockx.spark_submit import run_spark_filter
+    except ModuleNotFoundError as e:
+        raise RuntimeError(
+            "bundle 数 >= spark_threshold 且有 operator，需要 spark 预过滤，但 Phase 2 "
+            "集群提交（blockx/spark_submit.py）尚未接入；可显式传 spark_runner=… 注入。"
+        ) from e
+    return run_spark_filter
 
 
 @dataclass
@@ -86,6 +107,8 @@ def backfill_block_bundles(
     retry: int = DEFAULT_RETRY,
     timeout: Optional[float] = None,
     resolver=None,
+    spark_threshold: int = DEFAULT_SPARK_THRESHOLD,
+    spark_runner=None,
 ) -> BackfillSummary:
     """对 [start_bundle_id, end_bundle_id]（闭区间）每个 bundle 提交一个 blockX task。
 
@@ -98,6 +121,13 @@ def backfill_block_bundles(
         timeout: 单 task submit 超时（秒）；None 用底层默认。
         resolver: resolver(table_name, number) -> bundleBucket(完整文件路径)；
                   None 时用 blockx.iceberg.resolve_bundle_file（连 Glue iceberg 解析）。
+        spark_threshold: bundle 数阈值（默认 1000）。bundle 数 >= 此值 **且** config 带
+                  operator 时，先用 spark 预过滤（Phase 2）；否则一律走 Phase 1（iceberg
+                  解析 + operator 透传给后端 duckdb-go）。测试时可设小值强制走 spark 路径。
+        spark_runner: Phase 2 spark 提交器，签名 (config, start, end, *, timeout) ->
+                  (config_for_submit, resolver)：config_for_submit 是 operator 已剥离的模板，
+                  resolver 把被过滤的表映射到 spark 输出文件 / "NO_BUNDLE_FILE"。None 时懒导入
+                  blockx.spark_submit.run_spark_filter。
 
     Returns:
         BackfillSummary：成功/失败计数、失败 bundle 列表、失败码分布、墙钟耗时。
@@ -109,23 +139,45 @@ def backfill_block_bundles(
     if concurrency < 1:
         raise ValueError(f"concurrency 必须 >= 1，收到 {concurrency}")
 
+    bundle_count = end_bundle_id - start_bundle_id + 1
+    # Phase 2 决策：bundle 数过阈值 + 有 operator → spark 预过滤，结果换进 config/resolver。
+    # spark job 失败 → runner 抛 RuntimeError，整批 abort（不进 per-bundle 重试）。
+    cleanup = None
+    if _config_has_operator(config) and bundle_count >= spark_threshold:
+        runner = _resolve_spark_runner(spark_runner)
+        new_config, new_resolver = runner(
+            config, start_bundle_id, end_bundle_id, timeout=timeout
+        )
+        config = new_config
+        if new_resolver is not None:  # None = operator 里没有可下推的过滤，照旧
+            resolver = new_resolver
+            cleanup = getattr(new_resolver, "cleanup", None)
+
     bundle_ids = list(range(start_bundle_id, end_bundle_id + 1))
     summary = BackfillSummary(total=len(bundle_ids))
 
     t0 = time.monotonic()
-    with ThreadPoolExecutor(max_workers=concurrency) as pool:
-        futs = [
-            pool.submit(_run_one, n, config, handler, resolver, retry, timeout)
-            for n in bundle_ids
-        ]
-        for fut in as_completed(futs):
-            bundle_id, ok, code = fut.result()
-            if ok:
-                summary.succeeded += 1
-            else:
-                summary.failed += 1
-                summary.failed_bundles.append(bundle_id)
-                summary.failure_codes[code] += 1
+    try:
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            futs = [
+                pool.submit(_run_one, n, config, handler, resolver, retry, timeout)
+                for n in bundle_ids
+            ]
+            for fut in as_completed(futs):
+                bundle_id, ok, code = fut.result()
+                if ok:
+                    summary.succeeded += 1
+                else:
+                    summary.failed += 1
+                    summary.failed_bundles.append(bundle_id)
+                    summary.failure_codes[code] += 1
+    finally:
+        # spark staging 目录在全部 task 提交完后即可删（lifecycle 1 天兜底崩溃情形）
+        if cleanup is not None:
+            try:
+                cleanup()
+            except Exception:  # noqa: BLE001 —— 清理失败不影响回填结果，有 lifecycle 兜底
+                pass
 
     summary.wall_seconds = time.monotonic() - t0
     summary.failed_bundles.sort()
