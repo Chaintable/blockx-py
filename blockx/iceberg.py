@@ -1,0 +1,97 @@
+"""Iceberg(Glue) 解析：bundle → 当前 snapshot 唯一 data 文件路径。
+
+blockx 后端的 BlockBundleCallConfig.bundleBucket 要的是**完整 parquet 文件路径**
+（option C），不是目录前缀。一个 `bundle=N/` 物理目录下可能有多个文件（覆盖写留下
+的旧文件），但 iceberg 当前 snapshot 内每个 bundle 只有 1 个 live 文件——读 iceberg
+天然排掉孤儿旧文件。
+
+trigger 表是 **unpartitioned** iceberg 表（没有 bundle 列，`bundle=N/` 只是物理目录
+布局），所以不能按分区过滤；改按 **block_height 区间**过滤，iceberg 用每文件的
+min/max 统计裁剪，正好命中该 bundle 的那一个文件。
+
+连接 = AWS Glue Data Catalog。dev 机 instance role 自带 Glue + S3 读权限，无需额外
+凭证。配置（都有默认值 / 可从 env 推导）：
+  catalog 别名 : env BLOCKX_ICEBERG_CATALOG，默认 "lakehouse"（Glue 下只是本地别名）
+  region       : env BLOCKX_ICEBERG_REGION / AWS_DEFAULT_REGION，默认 "ap-northeast-1"
+  namespace    : env BLOCKX_ICEBERG_NAMESPACE，或从 BLOCKX_BUNDLE_BUCKET 末段推导
+                 （如 s3://chaintable-emr/warehouse/chaintable_dev → chaintable_dev）
+
+依赖：pyiceberg[glue] + s3fs（懒导入；未装时给清晰报错）。
+"""
+
+import os
+from functools import lru_cache
+
+from blockx.bundle import bundle_height_range
+
+_CATALOG_ENV = "BLOCKX_ICEBERG_CATALOG"
+_REGION_ENV = "BLOCKX_ICEBERG_REGION"
+_NAMESPACE_ENV = "BLOCKX_ICEBERG_NAMESPACE"
+_BUCKET_ENV = "BLOCKX_BUNDLE_BUCKET"
+
+_DEFAULT_CATALOG = "lakehouse"
+_DEFAULT_REGION = "ap-northeast-1"
+
+
+def _default_namespace() -> str:
+    ns = os.environ.get(_NAMESPACE_ENV)
+    if ns:
+        return ns
+    base = os.environ.get(_BUCKET_ENV, "").rstrip("/")
+    return base.rsplit("/", 1)[-1] if base else ""
+
+
+@lru_cache(maxsize=None)
+def _load_table(namespace: str, table_name: str, catalog: str, region: str):
+    try:
+        from pyiceberg.catalog import load_catalog
+    except ImportError as e:  # pragma: no cover - 环境缺依赖时的提示
+        raise RuntimeError(
+            "需要 pyiceberg 解析 bundle 文件：pip install 'pyiceberg[glue]' s3fs"
+        ) from e
+    cat = load_catalog(catalog, **{"type": "glue", "glue.region": region})
+    # 表名带点（chaintable.block.eth），iceberg identifier 必须用 tuple 传，避免按点拆分
+    return cat.load_table((namespace, table_name))
+
+
+def resolve_bundle_file(
+    table_name: str,
+    bundle_number: int,
+    *,
+    namespace: str = None,
+    catalog: str = None,
+    region: str = None,
+) -> str:
+    """返回 trigger 表该 bundle 在当前 snapshot 的唯一 data 文件 S3 路径。
+
+    期望正好 1 个 live 文件；0 个（bundle 未同步）或 >1 个（异常）都抛错。
+    """
+    namespace = namespace or _default_namespace()
+    if not namespace:
+        raise ValueError(
+            "iceberg namespace 缺失：设 BLOCKX_ICEBERG_NAMESPACE，"
+            "或设 BLOCKX_BUNDLE_BUCKET（末段当 namespace）"
+        )
+    catalog = catalog or os.environ.get(_CATALOG_ENV, _DEFAULT_CATALOG)
+    region = (
+        region
+        or os.environ.get(_REGION_ENV)
+        or os.environ.get("AWS_DEFAULT_REGION")
+        or _DEFAULT_REGION
+    )
+
+    from pyiceberg.expressions import And, GreaterThanOrEqual, LessThanOrEqual
+
+    tbl = _load_table(namespace, table_name, catalog, region)
+    lo, hi = bundle_height_range(bundle_number)
+    expr = And(
+        GreaterThanOrEqual("block_height", lo),
+        LessThanOrEqual("block_height", hi),
+    )
+    files = [t.file.file_path for t in tbl.scan(row_filter=expr).plan_files()]
+    if len(files) != 1:
+        raise RuntimeError(
+            f"{table_name} bundle {bundle_number} 期望 1 个 live data 文件，"
+            f"实得 {len(files)}：{files}"
+        )
+    return files[0]

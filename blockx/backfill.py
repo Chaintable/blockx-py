@@ -54,20 +54,24 @@ class BackfillSummary:
         return "\n".join(lines)
 
 
-def _run_one(bundle_id, call_config, handler, retry, timeout):
-    """提交单个 bundle，失败重试至多 retry 次。返回 (bundle_id, ok, failure_code)。
+def _run_one(bundle_id, config, handler, resolver, retry, timeout):
+    """解析 + 提交单个 bundle，失败重试至多 retry 次。返回 (bundle_id, ok, failure_code)。
 
-    每次尝试重建 Task（拿新 task_id）再 submit，避免重试复用同一 task_id。
+    每次尝试：config.for_bundle(n) 经 resolver 把 trigger 表解析成该 bundle 的具体
+    parquet 文件路径（iceberg），再重建 Task（拿新 task_id）submit，避免重试复用同一 id。
+    解析放进 worker 线程，让多 bundle 的 iceberg 解析也并发。
     """
     last_code = "UNKNOWN"
     for _ in range(retry + 1):
-        task = TaskBuilder.build(call_config=call_config, handler=handler)
         try:
+            call_config = config.for_bundle(bundle_id, resolver=resolver)
+            result_handler = handler.for_bundle(bundle_id)
+            task = TaskBuilder.build(call_config=call_config, handler=result_handler)
             result = task.submit(timeout=timeout)
             if bool(result.task_result.success):
                 return (bundle_id, True, None)
             last_code = getattr(result.task_result, "failure_code", "") or "UNKNOWN"
-        except Exception as e:  # noqa: BLE001 —— 任意提交异常都计入失败码，继续重试
+        except Exception as e:  # noqa: BLE001 —— 解析/提交任意异常都计入失败码，继续重试
             last_code = f"EXC:{type(e).__name__}"
     return (bundle_id, False, last_code)
 
@@ -81,6 +85,7 @@ def backfill_block_bundles(
     concurrency: int = DEFAULT_CONCURRENCY,
     retry: int = DEFAULT_RETRY,
     timeout: Optional[float] = None,
+    resolver=None,
 ) -> BackfillSummary:
     """对 [start_bundle_id, end_bundle_id]（闭区间）每个 bundle 提交一个 blockX task。
 
@@ -91,6 +96,8 @@ def backfill_block_bundles(
         concurrency: 滑动并发 in-flight task 数（默认 10）。
         retry:   单 bundle 失败重试次数（默认 2，即最多尝试 3 次）。
         timeout: 单 task submit 超时（秒）；None 用底层默认。
+        resolver: resolver(table_name, number) -> bundleBucket(完整文件路径)；
+                  None 时用 blockx.iceberg.resolve_bundle_file（连 Glue iceberg 解析）。
 
     Returns:
         BackfillSummary：成功/失败计数、失败 bundle 列表、失败码分布、墙钟耗时。
@@ -108,14 +115,7 @@ def backfill_block_bundles(
     t0 = time.monotonic()
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         futs = [
-            pool.submit(
-                _run_one,
-                n,
-                config.for_bundle(n),
-                handler.for_bundle(n),
-                retry,
-                timeout,
-            )
+            pool.submit(_run_one, n, config, handler, resolver, retry, timeout)
             for n in bundle_ids
         ]
         for fut in as_completed(futs):

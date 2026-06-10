@@ -31,7 +31,6 @@ import inspect
 import json
 import textwrap
 
-from blockx.bundle import bundle_bucket
 from blockx.function import Function
 
 
@@ -164,23 +163,21 @@ class CallListCallConfig:
 
 
 def _bundle_trigger_to_dict(t: dict) -> dict:
-    """bundle 触发源 → wire dict。
+    """bundle 触发源 → wire dict（要求 bundleBucket 已是解析好的完整文件路径）。
 
-    输入 entry（用户视角）：
-        {table, func/functionId/code, params, operator?}
+    输入 entry（已被 for_bundle 解析过）：
+        {bundleBucket, func/functionId/code, params, operator?}
     输出 wire（对齐 docs/block_bundle/block_bundle文档.md 的 BlockBundleCallConfig）：
-        {"bundleBucket": "s3://<base>/<table>/data/",
+        {"bundleBucket": "s3://.../bundle=N/bundle-data-<uuid>.parquet",
          "function": <functionId>, "code"?: {"sourceCode": ...},
          "param": [...], "operator"?: {...}}
 
-    - bundleBucket 由 bundle.bundle_bucket(table) 拼到表 data 前缀，partition 由后端按
-      number 拼；number 在 BlockBundleCallConfig 顶层 blockBundle.number。
+    - bundleBucket 是 iceberg 解析出的该 bundle 当前 snapshot 唯一 parquet 文件路径
+      （见 blockx/iceberg.py），由 BlockBundleCallConfigTemplate.for_bundle 注入。
     - func 解析复用 _resolve_func；wire key 用 doc 的 function/param 单数（同 CallListCallConfig
       对 functionId→function 的重命名）。
     """
-    table = t.get("table")
-    table_name = getattr(table, "name", table) if table is not None else ""
-    entry = {"bundleBucket": bundle_bucket(table_name)}
+    entry = {"bundleBucket": t.get("bundleBucket", "")}
 
     resolved = _resolve_func(t)
     entry["function"] = resolved.get("functionId", "")
@@ -198,8 +195,9 @@ def _bundle_trigger_to_dict(t: dict) -> dict:
 class BlockBundleCallConfig:
     """对应 task functionCallConfig.type = "BlockBundleCallConfig"。
 
-    bundle 粒度批量计算：每条 triggerSource 指向 trigger 表的 S3 副本（bundleBucket），
-    blockx 后端按 blockBundle.number 下载该 bundle 的 parquet 跑 function。
+    bundle 粒度批量计算：每条 triggerSource 的 bundleBucket 指向 trigger 表该 bundle 的
+    具体 parquet 文件，blockx 后端下载它跑 function。triggerSources 里的 bundleBucket
+    须是解析好的完整文件路径（一般通过 BlockBundleCallConfigTemplate.for_bundle 注入）。
 
     wire schema（见 docs/block_bundle/block_bundle文档.md）：
         {"blockBundle": {"number": n},
@@ -228,10 +226,26 @@ class BlockBundleCallConfigTemplate:
 
     用户填 triggerSources（source 表 / function / param / operator?），
     backfill_block_bundles 对每个 bundle 调 for_bundle(n) 实例化出带 number 的 config。
+    for_bundle 会用 resolver 把每条 source 的 trigger 表解析成该 bundle 的具体 parquet
+    文件路径，写进 bundleBucket。
     """
 
     def __init__(self, triggerSources=None):
         self.triggerSources = list(triggerSources or [])
 
-    def for_bundle(self, number: int) -> BlockBundleCallConfig:
-        return BlockBundleCallConfig(number=number, triggerSources=self.triggerSources)
+    def for_bundle(self, number: int, resolver=None) -> BlockBundleCallConfig:
+        """实例化带 number 的 config。
+
+        resolver(table_name, number) -> bundleBucket(完整文件路径)。默认用
+        blockx.iceberg.resolve_bundle_file（懒导入，避免硬依赖 pyiceberg）。
+        """
+        if resolver is None:
+            from blockx.iceberg import resolve_bundle_file as resolver
+        resolved = []
+        for s in self.triggerSources:
+            table = s.get("table")
+            table_name = getattr(table, "name", table) if table is not None else ""
+            rs = dict(s)
+            rs["bundleBucket"] = resolver(table_name, number)
+            resolved.append(rs)
+        return BlockBundleCallConfig(number=number, triggerSources=resolved)

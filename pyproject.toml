@@ -24,6 +24,14 @@ dependencies = [
     "protobuf>=5.29.0",
 ]
 
+[project.optional-dependencies]
+# bundle 回填默认 resolver 连 Glue iceberg 解析 bundle 文件（blockx/iceberg.py）。
+# 懒导入；不装则需给 backfill_block_bundles 传自定义 resolver。
+iceberg = [
+    "pyiceberg[glue]>=0.7.0",
+    "s3fs>=2024.0.0",
+]
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["blockx", "blockx.*"]
