@@ -6,10 +6,11 @@ run_spark_filter(config, start, end)，拿回 (operator 已剥离的 config, 新
 
 流程（dev 直连模式；proxy 模式后续另做）：
   1. 整个回填区间生成一条 SQL（blockx/spark_query.py），上传
-     <staging>/<task-id>/<i>/query.sql；通用 runner（blockx/bundle_filter_runner.py）
+     <staging>/<task-id>/_query/<table>.sql；通用 runner（blockx/bundle_filter_runner.py）
      上传 <staging>/<task-id>/runner.py —— 每次随任务上传，免版本漂移，随任务目录一起清。
   2. 每条带 operator 的 trigger source 一个 EMR job：spark.sql 读 iceberg →
-     repartition("bundle") 写 <staging>/<task-id>/<i>/output/bundle=N/（每 bundle 单文件）。
+     repartition("bundle") 写 <staging>/<task-id>/<table>/bundle=N/（每 bundle 单文件）。
+     输出路径让 bundle= 的上一级目录正好是 <table>，后端按此解析 trigger 表名。
   3. job 轮询到终态；FAILED/CANCELLED → 抛 RuntimeError 整批 abort（不进 per-bundle 重试）。
   4. 列一次 output/ 建 bundle→文件 映射。被过滤表的 resolver：命中 → spark 产物文件；
      缺失（过滤后 0 行，spark 不会建空分区目录）→ "NO_BUNDLE_FILE"（与 blockx 对过的
@@ -233,14 +234,18 @@ def run_spark_filter(config, start_bundle_id: int, end_bundle_id: int, *, timeou
     jobs = []  # (table_name, job_id, output_prefix)
     for seq, (i, s, where) in enumerate(filtered):
         table_name = names[seq]
+        if "/" in table_name:
+            raise ValueError(f"表名不能含 '/'（要作 S3 路径段）：{table_name}")
         sql = build_bundle_query(spark_table_identifier(table_name), lo, hi, where=where)
-        query_key = f"{task_prefix}/{i}/query.sql"
+        query_key = f"{task_prefix}/_query/{table_name}.sql"
         s3.put_object(Bucket=bucket, Key=query_key, Body=sql.encode("utf-8"))
-        output_uri = f"{task_prefix_uri}/{i}/output/"
+        # 输出到 <task-id>/<table_name>/，让 bundle= 的上一级目录正好是表名 ——
+        # 后端按「bundle= 前一段」解析 trigger 表名（对齐 warehouse 路径语义）。
+        output_uri = f"{task_prefix_uri}/{table_name}/"
         job_id = _submit_job(
             emr, f"{task_id}-{i}", runner_uri, [f"s3://{bucket}/{query_key}", output_uri]
         )
-        jobs.append((table_name, job_id, f"{task_prefix}/{i}/output/"))
+        jobs.append((table_name, job_id, f"{task_prefix}/{table_name}/"))
 
     wait = float(timeout) if timeout else _DEFAULT_SPARK_TIMEOUT
     maps = {}
