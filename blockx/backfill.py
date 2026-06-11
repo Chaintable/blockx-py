@@ -35,11 +35,11 @@ def _resolve_spark_runner(spark_runner):
     if spark_runner is not None:
         return spark_runner
     try:
-        from blockx.spark_submit import run_spark_filter
+        from blockx._internal.spark_submit import run_spark_filter
     except ModuleNotFoundError as e:
         raise RuntimeError(
             "bundle 数 >= spark_threshold 且有 operator，需要 spark 预过滤，但 Phase 2 "
-            "集群提交（blockx/spark_submit.py）尚未接入；可显式传 spark_runner=… 注入。"
+            "集群提交（blockx/_internal/spark_submit.py）尚未接入；可显式传 spark_runner=… 注入。"
         ) from e
     return run_spark_filter
 
@@ -120,7 +120,7 @@ def backfill_block_bundles(
         retry:   单 bundle 失败重试次数（默认 2，即最多尝试 3 次）。
         timeout: 单 task submit 超时（秒）；None 用底层默认。
         resolver: resolver(table_name, number) -> bundleBucket(完整文件路径)；
-                  None 时用 blockx.iceberg.resolve_bundle_file（连 Glue iceberg 解析）。
+                  None 时用 blockx._internal.iceberg.resolve_bundle_file（连 Glue iceberg 解析）。
         spark_threshold: bundle 数阈值（默认 1000）。bundle 数 >= 此值 **且** config 带
                   operator 时，先用 spark 预过滤（Phase 2）；否则一律走 Phase 1（iceberg
                   解析 + operator 透传给后端 duckdb-go）。测试时可设小值强制走 spark 路径。

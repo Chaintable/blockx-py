@@ -5,7 +5,7 @@ bundle 语义（见 docs/block_bundle/block_bundle文档.md）：
   bundle = N  → 区块高度 (N-1)*1000+1 .. N*1000
 
 trigger 表 S3 副本是 Glue 上的 iceberg 表。bundleBucket 后端要的是**该 bundle 当前
-snapshot 的完整 parquet 文件路径**（不是目录前缀）；解析在 blockx/iceberg.py，按
+snapshot 的完整 parquet 文件路径**（不是目录前缀）；解析在 blockx/_internal/iceberg.py，按
 block_height 区间命中文件（区间由 bundle_height_range 给出）。
 """
 

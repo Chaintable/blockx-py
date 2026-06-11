@@ -15,6 +15,7 @@ from blockx.handler import (
 from blockx.task import TaskBuilder, Task, TaskResult
 from blockx.function import Function
 from blockx.backfill import backfill_block_bundles, BackfillSummary
+from blockx.bundle import bundle_height_range
 from blockx import bundle
 
 __all__ = [
@@ -32,6 +33,7 @@ __all__ = [
     "Function",
     "backfill_block_bundles",
     "BackfillSummary",
+    "bundle_height_range",
     "bundle",
 ]
 
@@ -39,6 +41,6 @@ __all__ = [
 def __getattr__(name):
     # 懒导出 resolve_bundle_file：避免在没装 pyiceberg 的环境下 import blockx 就失败
     if name == "resolve_bundle_file":
-        from blockx.iceberg import resolve_bundle_file
+        from blockx._internal.iceberg import resolve_bundle_file
         return resolve_bundle_file
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -7,14 +7,14 @@ argv: <query_s3_uri> <output_s3_uri> [dedup_keys]
 
 职责刻意最小：从 S3 读 query.sql（完整 filter SQL，无模板传参）→ spark.sql() 执行 →
 （可选）dropDuplicates → 按 bundle 列 repartition + partitionBy 写 parquet。bundle 区间
-/ operator filter 都已在 SQL 里写死（blockx/spark_query.py 生成），runner 不感知业务。
+/ operator filter 都已在 SQL 里写死（blockx/_internal/spark_query.py 生成），runner 不感知业务。
 
 repartition("bundle") 让同一 bundle 的行落同一个 task → 每个 bundle=N/ 目录正好
 1 个 part 文件（bundleBucket 契约 = 单文件）。partitionBy 会把 bundle 列从文件中
 剥掉，所以输出 parquet 的 schema 与 trigger 表源文件一致。
 
 iceberg/Glue 配置与 blockx v0.2-main filter_spark.py 同款，可 env 覆盖；jar 由提交
-方用 --packages 注入（见 blockx/spark_submit.py）。
+方用 --packages 注入（见 blockx/_internal/spark_submit.py）。
 """
 
 import os
@@ -33,7 +33,7 @@ def _parse_s3(uri):
 
 def main():
     if len(sys.argv) < 3:
-        print("Usage: bundle_filter_runner.py <query_s3_uri> <output_s3_uri> [dedup_keys]")
+        print("Usage: spark_runner.py <query_s3_uri> <output_s3_uri> [dedup_keys]")
         sys.exit(1)
     query_uri, output_uri = sys.argv[1], sys.argv[2]
     dedup_keys = [c for c in (sys.argv[3].split(",") if len(sys.argv) > 3 else []) if c]

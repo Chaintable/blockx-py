@@ -9,7 +9,7 @@ bundle 计算：高度 0 → bundle 0；否则 (height-1) DIV 1000 + 1（见 bun
 """
 
 from blockx.bundle import BUNDLE_SIZE
-from blockx.iceberg import _default_namespace
+from blockx._internal.iceberg import _default_namespace
 
 # runner 的 SparkSession 里把 Glue catalog 注册成这个别名（见冒烟 job / v0.2-main 配方）
 DEFAULT_SPARK_CATALOG = "glue_catalog"

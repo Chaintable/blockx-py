@@ -237,10 +237,10 @@ class BlockBundleCallConfigTemplate:
         """实例化带 number 的 config。
 
         resolver(table_name, number) -> bundleBucket(完整文件路径)。默认用
-        blockx.iceberg.resolve_bundle_file（懒导入，避免硬依赖 pyiceberg）。
+        blockx._internal.iceberg.resolve_bundle_file（懒导入，避免硬依赖 pyiceberg）。
         """
         if resolver is None:
-            from blockx.iceberg import resolve_bundle_file as resolver
+            from blockx._internal.iceberg import resolve_bundle_file as resolver
         resolved = []
         for s in self.triggerSources:
             table = s.get("table")

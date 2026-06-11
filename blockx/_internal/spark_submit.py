@@ -5,8 +5,8 @@ run_spark_filter(config, start, end)，拿回 (operator 已剥离的 config, 新
 之后照常走 Phase 1 的滑动提交编排。
 
 流程（dev 直连模式；proxy 模式后续另做）：
-  1. 整个回填区间生成一条 SQL（blockx/spark_query.py），上传
-     <staging>/<task-id>/_query/<table>.sql；通用 runner（blockx/bundle_filter_runner.py）
+  1. 整个回填区间生成一条 SQL（blockx/_internal/spark_query.py），上传
+     <staging>/<task-id>/_query/<table>.sql；通用 runner（blockx/_internal/spark_runner.py）
      上传 <staging>/<task-id>/runner.py —— 每次随任务上传，免版本漂移，随任务目录一起清。
   2. 每条带 operator 的 trigger source 一个 EMR job：spark.sql 读 iceberg →
      repartition("bundle") 写 <staging>/<task-id>/<table>/bundle=N/（每 bundle 单文件）。
@@ -29,8 +29,8 @@ import time
 import uuid
 
 from blockx.bundle import NO_BUNDLE_FILE, bundle_height_range
-from blockx.operator_sql import operator_dedup_keys, operator_to_where
-from blockx.spark_query import build_bundle_query, spark_table_identifier
+from blockx._internal.operator_sql import operator_dedup_keys, operator_to_where
+from blockx._internal.spark_query import build_bundle_query, spark_table_identifier
 
 # NO_BUNDLE_FILE 哨兵定义在 blockx.bundle，这里 re-export 兼容旧 import 路径。
 
@@ -226,7 +226,7 @@ def run_spark_filter(config, start_bundle_id: int, end_bundle_id: int, *, timeou
     emr = boto3.client("emr-containers", region_name=region)
 
     # runner 随任务上传（几 KB），与任务目录同生命周期
-    runner_path = os.path.join(os.path.dirname(__file__), "bundle_filter_runner.py")
+    runner_path = os.path.join(os.path.dirname(__file__), "spark_runner.py")
     runner_key = f"{task_prefix}/runner.py"
     with open(runner_path, "rb") as f:
         s3.put_object(Bucket=bucket, Key=runner_key, Body=f.read())
@@ -285,7 +285,7 @@ def _make_resolver(maps: dict):
     """
 
     def resolver(table_name, number):
-        from blockx.iceberg import resolve_bundle_file
+        from blockx._internal.iceberg import resolve_bundle_file
 
         if table_name in maps:
             return maps[table_name].get(number) or NO_BUNDLE_FILE
