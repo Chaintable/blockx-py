@@ -1,10 +1,13 @@
 """通用 bundle filter runner —— 上传到 spark_staging 后由 EMR-on-EKS 执行，不被 SDK import。
 
-argv: <query_s3_uri> <output_s3_uri>
+argv: <query_s3_uri> <output_s3_uri> [dedup_keys]
+  dedup_keys：可选，逗号分隔的列名；非空则按 ["bundle"] + 这些列 dropDuplicates
+  （= operator 的 deduplicate step，spark drop_duplicates 语义：按 key 任意留一条，
+  bundle 内去重，与后端 spark 逻辑一致）。
 
-职责刻意最小：从 S3 读 query.sql（完整 SQL，无模板传参）→ spark.sql() 执行 →
-按 bundle 列 repartition + partitionBy 写 parquet。bundle 区间 / operator 过滤都已
-在 SQL 里写死（blockx/spark_query.py 生成），runner 不感知业务。
+职责刻意最小：从 S3 读 query.sql（完整 filter SQL，无模板传参）→ spark.sql() 执行 →
+（可选）dropDuplicates → 按 bundle 列 repartition + partitionBy 写 parquet。bundle 区间
+/ operator filter 都已在 SQL 里写死（blockx/spark_query.py 生成），runner 不感知业务。
 
 repartition("bundle") 让同一 bundle 的行落同一个 task → 每个 bundle=N/ 目录正好
 1 个 part 文件（bundleBucket 契约 = 单文件）。partitionBy 会把 bundle 列从文件中
@@ -30,9 +33,10 @@ def _parse_s3(uri):
 
 def main():
     if len(sys.argv) < 3:
-        print("Usage: bundle_filter_runner.py <query_s3_uri> <output_s3_uri>")
+        print("Usage: bundle_filter_runner.py <query_s3_uri> <output_s3_uri> [dedup_keys]")
         sys.exit(1)
     query_uri, output_uri = sys.argv[1], sys.argv[2]
+    dedup_keys = [c for c in (sys.argv[3].split(",") if len(sys.argv) > 3 else []) if c]
 
     import boto3
     from pyspark.sql import SparkSession
@@ -61,6 +65,11 @@ def main():
     )
 
     df = spark.sql(sql)
+    if dedup_keys:
+        # bundle 内去重：bundle 进 subset，跨 bundle 同 key 不算重复（对齐 Phase 1
+        # 后端逐 bundle 处理的语义）。drop_duplicates 任意留一条。
+        print("BUNDLE_FILTER dropDuplicates keys=%s" % (["bundle"] + dedup_keys), flush=True)
+        df = df.dropDuplicates(["bundle"] + dedup_keys)
     (
         df.repartition("bundle")
         .write.mode("overwrite")

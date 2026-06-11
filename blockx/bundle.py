@@ -11,6 +11,12 @@ block_height 区间命中文件（区间由 bundle_height_range 给出）。
 
 BUNDLE_SIZE = 1000
 
+# 空 bundle 哨兵（与 blockx 后端对过）：某 bundle 在 trigger 表当前 snapshot 没有 data
+# 文件 → 当作「空数据」处理，bundleBucket 填这个值，后端按空 bundle 空写（hash + 共识
+# 高度），不报错。组长定调：没文件就当没数据（离线计算惯例）；真正回填「不存在的 block」
+# （未来 bundle、算不出 hash）由 blockdb 写入时自己提前报错，SDK 这边不预判。
+NO_BUNDLE_FILE = "NO_BUNDLE_FILE"
+
 
 def bundle_height_range(n: int):
     """bundle id → (lo_height, hi_height) 闭区间。"""

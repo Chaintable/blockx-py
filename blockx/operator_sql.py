@@ -1,16 +1,19 @@
-"""operator AST → Spark SQL WHERE 子句（Phase 2 spark 过滤用，只做 filter）。
+"""operator AST → Spark SQL（Phase 2 spark 过滤用）。
 
 `blockdb.operator` 的 `to_dict()` 是 substrait 子集：
     {"relations": [
         {"read":   {"base_schema": {"names": [...]}, ...}},
         {"filter": {"condition": <scalar_function 树>}},
-        {"deduplicate": {...}},
+        {"deduplicate": {"keys": [<selection>, ...]}},
     ]}
-本模块把其中所有 filter 的 condition 翻成 SQL，多个 filter 用 AND 串。
+
+两个 operator step 映射到 spark 的不同机制：
+- filter → `operator_to_where` 翻成 SQL WHERE（多个 filter 用 AND 串），进 SELECT。
+- deduplicate → `operator_dedup_keys` 抽出 key 列名，runner 用 `df.dropDuplicates(keys)`
+  应用（语义 = spark drop_duplicates：按 key 任意保留一条；后端 spark 也是这逻辑）。
+  所以 `operator_to_where` 见到 deduplicate **直接跳过**（不翻 SQL，由 runner 处理）。
 
 约定 / 限制：
-- 只支持 filter。遇到 deduplicate relation 直接抛 NotImplementedError（去重先不做，
-  不静默丢弃，免得结果悄悄出错）。
 - selection.struct_field.field 是 read.base_schema.names 的下标 → 列名（反引号引用）。
 - 比较算子 equal/not_equal/lt/lte/gt/gte，逻辑 and/or/not。
 - 字面量 i32/i64/fp64/string/boolean/binary/null；string 单引号转义防注入。
@@ -97,19 +100,22 @@ def _node_to_sql(node: dict, names: list) -> str:
     raise ValueError(f"不支持的 condition 节点: {node}")
 
 
+def _read_names(relations) -> list:
+    for rel in relations:
+        if "read" in rel:
+            return rel["read"].get("base_schema", {}).get("names", []) or []
+    return []
+
+
 def operator_to_where(operator) -> str:
     """operator(Operator 或 substrait dict) → SQL WHERE 子句（不含 WHERE 关键字）。
 
-    无 filter step 返回 ""（调用方据此不加过滤）。含 deduplicate 抛 NotImplementedError。
+    只翻 filter step；无 filter 返回 ""（调用方据此不加过滤）。deduplicate step 跳过，
+    由 `operator_dedup_keys` + runner 的 dropDuplicates 处理。
     """
     d = _as_dict(operator)
     relations = d.get("relations", []) if isinstance(d, dict) else []
-
-    names = []
-    for rel in relations:
-        if "read" in rel:
-            names = rel["read"].get("base_schema", {}).get("names", []) or []
-            break
+    names = _read_names(relations)
 
     conditions = []
     for rel in relations:
@@ -117,13 +123,39 @@ def operator_to_where(operator) -> str:
             cond = rel["filter"].get("condition")
             if cond:
                 conditions.append(_node_to_sql(cond, names))
-        elif "deduplicate" in rel:
-            raise NotImplementedError(
-                "operator deduplicate 暂未支持转 SQL（去重先不做，跑通 filter 再加）"
-            )
+        # deduplicate / read 等其它 relation 在这里跳过
 
     if not conditions:
         return ""
     if len(conditions) == 1:
         return conditions[0]
     return " AND ".join(conditions)
+
+
+def operator_dedup_keys(operator) -> list:
+    """operator → deduplicate 的 key 列名列表（无 deduplicate step 返回 []）。
+
+    runner 用这些列名 `df.dropDuplicates(["bundle"] + keys)` 做 bundle 内去重。
+    多个 deduplicate step 暂不支持（语义会叠加，业务也用不到）→ 抛 NotImplementedError。
+    """
+    d = _as_dict(operator)
+    relations = d.get("relations", []) if isinstance(d, dict) else []
+    names = _read_names(relations)
+
+    dedups = [rel["deduplicate"] for rel in relations if "deduplicate" in rel]
+    if not dedups:
+        return []
+    if len(dedups) > 1:
+        raise NotImplementedError("多个 deduplicate step 暂不支持，请合并成一个")
+
+    keys = []
+    for k in dedups[0].get("keys", []):
+        field = k.get("selection", {}).get("direct_reference", {}).get(
+            "struct_field", {}
+        ).get("field")
+        if not isinstance(field, int) or field < 0 or field >= len(names):
+            raise ValueError(f"deduplicate key field 下标越界: {field}（names={names}）")
+        keys.append(names[field])
+    if not keys:
+        raise ValueError("deduplicate step 没有 key 列")
+    return keys

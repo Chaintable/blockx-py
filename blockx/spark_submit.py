@@ -14,7 +14,8 @@ run_spark_filter(config, start, end)，拿回 (operator 已剥离的 config, 新
   3. job 轮询到终态；FAILED/CANCELLED → 抛 RuntimeError 整批 abort（不进 per-bundle 重试）。
   4. 列一次 output/ 建 bundle→文件 映射。被过滤表的 resolver：命中 → spark 产物文件；
      缺失（过滤后 0 行，spark 不会建空分区目录）→ "NO_BUNDLE_FILE"（与 blockx 对过的
-     哨兵值，后端见到它写空 bundle hash）。未带 operator 的表照旧走 iceberg 解析。
+     哨兵值，后端见到它写空 bundle hash）。未带 operator 的表照旧走 iceberg 解析
+     （iceberg 那边 0 文件也返回 NO_BUNDLE_FILE，没文件一律当空 bundle，不报错）。
   5. resolver.cleanup()（backfill 全部 task 结束后调用）删 <staging>/<task-id>/ 整目录。
      S3 lifecycle（spark_staging/ 前缀 1 天过期）作进程崩溃时的兜底。
 
@@ -27,12 +28,11 @@ import re
 import time
 import uuid
 
-from blockx.bundle import bundle_height_range
-from blockx.operator_sql import operator_to_where
+from blockx.bundle import NO_BUNDLE_FILE, bundle_height_range
+from blockx.operator_sql import operator_dedup_keys, operator_to_where
 from blockx.spark_query import build_bundle_query, spark_table_identifier
 
-# 后端约定的哨兵：该 bundle 过滤后 0 行，没有文件
-NO_BUNDLE_FILE = "NO_BUNDLE_FILE"
+# NO_BUNDLE_FILE 哨兵定义在 blockx.bundle，这里 re-export 兼容旧 import 路径。
 
 _STAGING_ENV = "BLOCKX_SPARK_STAGING"
 _DEFAULT_STAGING = "s3://chaintable-emr/spark_staging"
@@ -193,19 +193,20 @@ def run_spark_filter(config, start_bundle_id: int, end_bundle_id: int, *, timeou
     import boto3
 
     sources = list(getattr(config, "triggerSources", None) or [])
-    filtered = []  # (idx, source, where)
+    filtered = []  # (idx, source, where, dedup_keys)
     for i, s in enumerate(sources):
         op = s.get("operator") if isinstance(s, dict) else None
         if not op:
             continue
-        where = operator_to_where(op)  # deduplicate → NotImplementedError，响亮失败
-        if where:
-            filtered.append((i, s, where))
+        where = operator_to_where(op)        # filter → SQL WHERE
+        dedup_keys = operator_dedup_keys(op)  # deduplicate → runner dropDuplicates
+        if where or dedup_keys:
+            filtered.append((i, s, where, dedup_keys))
     if not filtered:
-        return config, None  # 没有可下推的过滤条件，照旧 Phase 1
+        return config, None  # operator 里既无 filter 也无 dedup，照旧 Phase 1
 
     names = []
-    for i, s, _ in filtered:
+    for i, s, *_ in filtered:
         t = s.get("table")
         name = getattr(t, "name", t) or ""
         if name in names:
@@ -232,7 +233,7 @@ def run_spark_filter(config, start_bundle_id: int, end_bundle_id: int, *, timeou
     runner_uri = f"s3://{bucket}/{runner_key}"
 
     jobs = []  # (table_name, job_id, output_prefix)
-    for seq, (i, s, where) in enumerate(filtered):
+    for seq, (i, s, where, dedup_keys) in enumerate(filtered):
         table_name = names[seq]
         if "/" in table_name:
             raise ValueError(f"表名不能含 '/'（要作 S3 路径段）：{table_name}")
@@ -242,9 +243,10 @@ def run_spark_filter(config, start_bundle_id: int, end_bundle_id: int, *, timeou
         # 输出到 <task-id>/<table_name>/，让 bundle= 的上一级目录正好是表名 ——
         # 后端按「bundle= 前一段」解析 trigger 表名（对齐 warehouse 路径语义）。
         output_uri = f"{task_prefix_uri}/{table_name}/"
-        job_id = _submit_job(
-            emr, f"{task_id}-{i}", runner_uri, [f"s3://{bucket}/{query_key}", output_uri]
-        )
+        args = [f"s3://{bucket}/{query_key}", output_uri]
+        if dedup_keys:  # deduplicate step → runner 第 3 个参数
+            args.append(",".join(dedup_keys))
+        job_id = _submit_job(emr, f"{task_id}-{i}", runner_uri, args)
         jobs.append((table_name, job_id, f"{task_prefix}/{table_name}/"))
 
     wait = float(timeout) if timeout else _DEFAULT_SPARK_TIMEOUT
@@ -275,22 +277,18 @@ def run_spark_filter(config, start_bundle_id: int, end_bundle_id: int, *, timeou
 def _make_resolver(maps: dict):
     """spark 产物映射 → bundleBucket resolver（拆出来便于单测）。
 
-    被过滤表：命中 → spark 产物文件；缺失 → 先区分「真空」vs「未同步」——spark 读的
-    就是 S3 iceberg 副本，所以源表该 bundle 在 iceberg 有 live 文件 = 已同步、过滤后
-    真为空 → NO_BUNDLE_FILE；没有 live 文件 = 未同步 → resolve_bundle_file 抛错，该
-    bundle 计入失败（否则会把未同步区间静默当空写进目标表）。
-    未被过滤的表照旧 iceberg 解析。
+    被过滤表：命中 → spark 产物文件；缺失（过滤后 0 行，spark 不建空分区目录）→
+    NO_BUNDLE_FILE，当空 bundle 提交。未被过滤的表照旧 iceberg 解析（iceberg 0 文件
+    也返回 NO_BUNDLE_FILE）。
+    组长定调：没文件就当没数据、不报错——所以这里不再区分「真空」vs「未同步」，
+    一律 NO_BUNDLE_FILE；真正回填不存在的 block 由 blockdb 写入时自己报错。
     """
 
     def resolver(table_name, number):
         from blockx.iceberg import resolve_bundle_file
 
         if table_name in maps:
-            hit = maps[table_name].get(number)
-            if hit:
-                return hit
-            resolve_bundle_file(table_name, number)  # 未同步 → 抛错
-            return NO_BUNDLE_FILE
+            return maps[table_name].get(number) or NO_BUNDLE_FILE
         return resolve_bundle_file(table_name, number)
 
     return resolver

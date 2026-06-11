@@ -22,7 +22,7 @@ min/max 统计裁剪，正好命中该 bundle 的那一个文件。
 import os
 from functools import lru_cache
 
-from blockx.bundle import bundle_height_range
+from blockx.bundle import NO_BUNDLE_FILE, bundle_height_range
 
 _CATALOG_ENV = "BLOCKX_ICEBERG_CATALOG"
 _REGION_ENV = "BLOCKX_ICEBERG_REGION"
@@ -62,9 +62,13 @@ def resolve_bundle_file(
     catalog: str = None,
     region: str = None,
 ) -> str:
-    """返回 trigger 表该 bundle 在当前 snapshot 的唯一 data 文件 S3 路径。
+    """返回 trigger 表该 bundle 在当前 snapshot 的 data 文件 S3 路径。
 
-    期望正好 1 个 live 文件；0 个（bundle 未同步）或 >1 个（异常）都抛错。
+    - 正好 1 个 live 文件 → 返回该文件路径。
+    - 0 个 → 该 bundle 没有 data 文件，当作**空 bundle** → 返回 NO_BUNDLE_FILE 哨兵
+      （后端空写 hash + 共识高度，不报错）。组长定调：没文件就当没数据；真正回填
+      「不存在的 block」由 blockdb 写入时自己算不出 hash 提前报错，这里不预判。
+    - >1 个 → 单 snapshot 内每 bundle 应只 1 个 live 文件，多个是异常 → 抛错。
     """
     namespace = namespace or _default_namespace()
     if not namespace:
@@ -89,9 +93,11 @@ def resolve_bundle_file(
         LessThanOrEqual("block_height", hi),
     )
     files = [t.file.file_path for t in tbl.scan(row_filter=expr).plan_files()]
-    if len(files) != 1:
+    if not files:
+        return NO_BUNDLE_FILE  # 没文件 = 空 bundle，后端空写
+    if len(files) > 1:
         raise RuntimeError(
-            f"{table_name} bundle {bundle_number} 期望 1 个 live data 文件，"
-            f"实得 {len(files)}：{files}"
+            f"{table_name} bundle {bundle_number} 单 snapshot 应只 1 个 live data "
+            f"文件，实得 {len(files)}：{files}"
         )
     return files[0]
