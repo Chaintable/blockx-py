@@ -29,31 +29,17 @@ import time
 import uuid
 
 from blockx.bundle import NO_BUNDLE_FILE, bundle_height_range
+from blockx._internal.io import current_io, split_s3_uri as _split_s3
 from blockx._internal.operator_sql import operator_dedup_keys, operator_to_where
 from blockx._internal.spark_query import build_bundle_query, spark_table_identifier
 
 # NO_BUNDLE_FILE 哨兵定义在 blockx.bundle，这里 re-export 兼容旧 import 路径。
+# _split_s3 从 blockx._internal.io re-export，兼容旧 import 路径（debug 脚本用）。
+# 所有 boto3 / emr / pyiceberg 调用都搬到 blockx._internal.io（IO 边界层），本模块只剩
+# 编排：决定过滤哪些源、拼 SQL、布局输出路径、解析 bundle→文件映射、轮询策略、resolver。
 
 _STAGING_ENV = "BLOCKX_SPARK_STAGING"
 _DEFAULT_STAGING = "s3://chaintable-emr/spark_staging"
-
-_VIRTUAL_CLUSTER = os.environ.get(
-    "BLOCKX_EMR_VIRTUAL_CLUSTER", "h9nhipv4kga01bgjj8lv5dgi2"
-)
-_EXECUTION_ROLE = os.environ.get(
-    "BLOCKX_EMR_EXECUTION_ROLE",
-    "arn:aws:iam::294354037686:role/ChainTableEMRJobExecutionRole",
-)
-_IMAGE = os.environ.get(
-    "BLOCKX_EMR_IMAGE",
-    "294354037686.dkr.ecr.ap-northeast-1.amazonaws.com/tispark-emr:3.2.3-6.11.0",
-)
-_RELEASE_LABEL = os.environ.get("BLOCKX_EMR_RELEASE_LABEL", "emr-6.11.0-latest")
-_LOG_URI = os.environ.get("BLOCKX_EMR_LOG_URI", "s3://chaintable-emr/log/")
-_ICEBERG_PACKAGES = (
-    "org.apache.iceberg:iceberg-spark-runtime-3.3_2.12:1.4.3,"
-    "org.apache.iceberg:iceberg-aws-bundle:1.4.3"
-)
 
 _DEFAULT_SPARK_TIMEOUT = 3600.0  # spark job 等待上限（秒）
 _POLL_INTERVAL = 15.0
@@ -61,85 +47,21 @@ _POLL_INTERVAL = 15.0
 _BUNDLE_KEY_RE = re.compile(r"/bundle=(\d+)/[^/]+$")
 
 
-def _region() -> str:
-    return (
-        os.environ.get("BLOCKX_ICEBERG_REGION")
-        or os.environ.get("AWS_DEFAULT_REGION")
-        or "ap-northeast-1"
-    )
-
-
-def _split_s3(uri: str):
-    if not uri.startswith("s3://"):
-        raise ValueError(f"expect s3:// uri, got: {uri}")
-    bucket, _, key = uri[len("s3://"):].partition("/")
-    if not bucket:
-        raise ValueError(f"bad s3 uri: {uri}")
-    return bucket, key
-
-
-def _spark_submit_params() -> str:
-    instances = os.environ.get("BLOCKX_SPARK_EXECUTOR_INSTANCES", "2")
-    memory = os.environ.get("BLOCKX_SPARK_EXECUTOR_MEMORY", "4G")
-    cores = os.environ.get("BLOCKX_SPARK_EXECUTOR_CORES", "2")
-    return (
-        f"--packages {_ICEBERG_PACKAGES} "
-        f"--conf spark.executor.instances={instances} "
-        f"--conf spark.executor.memory={memory} "
-        f"--conf spark.executor.cores={cores} "
-        f"--conf spark.driver.cores=1"
-    )
-
-
-def _submit_job(emr, name: str, entry_point: str, args) -> str:
-    resp = emr.start_job_run(
-        name=name,
-        virtualClusterId=_VIRTUAL_CLUSTER,
-        executionRoleArn=_EXECUTION_ROLE,
-        releaseLabel=_RELEASE_LABEL,
-        jobDriver={
-            "sparkSubmitJobDriver": {
-                "entryPoint": entry_point,
-                "entryPointArguments": list(args),
-                "sparkSubmitParameters": _spark_submit_params(),
-            }
-        },
-        configurationOverrides={
-            "applicationConfiguration": [
-                {
-                    "classification": "spark-defaults",
-                    "properties": {
-                        "spark.kubernetes.container.image": _IMAGE,
-                        "spark.dynamicAllocation.enabled": "false",
-                        "spark.kubernetes.executor.deleteOnTermination": "true",
-                    },
-                }
-            ],
-            "monitoringConfiguration": {
-                "s3MonitoringConfiguration": {"logUri": _LOG_URI}
-            },
-        },
-    )
-    return resp["id"]
-
-
-def _wait_job(emr, job_id: str, timeout: float) -> None:
+def _wait_job(io, job_id: str, timeout: float) -> None:
+    """轮询 spark job 到终态（编排策略，IO 走 io.describe_job / io.cancel_job）。"""
     deadline = time.monotonic() + timeout
     while True:
-        state = emr.describe_job_run(
-            virtualClusterId=_VIRTUAL_CLUSTER, id=job_id
-        )["jobRun"]
+        state = io.describe_job(job_id)
         s = state["state"]
         if s == "COMPLETED":
             return
         if s in ("FAILED", "CANCELLED", "CANCEL_PENDING"):
             raise RuntimeError(
-                f"spark filter job {job_id} {s}: "
-                f"{state.get('failureReason', '')} {state.get('stateDetails', '')}"
+                f"spark filter job {job_id} {s}: {state.get('reason', '')}"
             )
         if time.monotonic() >= deadline:
             try:
-                emr.cancel_job_run(virtualClusterId=_VIRTUAL_CLUSTER, id=job_id)
+                io.cancel_job(job_id)
             finally:
                 pass
             raise RuntimeError(
@@ -148,39 +70,23 @@ def _wait_job(emr, job_id: str, timeout: float) -> None:
         time.sleep(_POLL_INTERVAL)
 
 
-def _list_bundle_files(s3, bucket: str, prefix: str) -> dict:
-    """列 output/ 一次 → {bundle_number: s3 文件路径}。每 bundle 必须 <=1 个文件。"""
+def _bundle_file_map(uris) -> dict:
+    """spark 输出 uri 列表 → {bundle_number: s3 文件路径}。每 bundle 必须 <=1 个文件。"""
     found = {}
-    paginator = s3.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
-        for obj in page.get("Contents", []):
-            key = obj["Key"]
-            if not key.endswith(".parquet"):
-                continue  # _SUCCESS 等
-            m = _BUNDLE_KEY_RE.search(key)
-            if not m:
-                continue
-            n = int(m.group(1))
-            found.setdefault(n, []).append(f"s3://{bucket}/{key}")
+    for uri in uris:
+        if not uri.endswith(".parquet"):
+            continue  # _SUCCESS 等
+        m = _BUNDLE_KEY_RE.search(uri)
+        if not m:
+            continue
+        n = int(m.group(1))
+        found.setdefault(n, []).append(uri)
     multi = {n: fs for n, fs in found.items() if len(fs) > 1}
     if multi:
         raise RuntimeError(
             f"spark 输出每 bundle 应只有 1 个文件（runner repartition 保证），异常：{multi}"
         )
     return {n: fs[0] for n, fs in found.items()}
-
-
-def _delete_prefix(s3, bucket: str, prefix: str) -> None:
-    paginator = s3.get_paginator("list_objects_v2")
-    batch = []
-    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
-        for obj in page.get("Contents", []):
-            batch.append({"Key": obj["Key"]})
-            if len(batch) == 1000:
-                s3.delete_objects(Bucket=bucket, Delete={"Objects": batch})
-                batch = []
-    if batch:
-        s3.delete_objects(Bucket=bucket, Delete={"Objects": batch})
 
 
 def run_spark_filter(config, start_bundle_id: int, end_bundle_id: int, *, timeout=None):
@@ -190,7 +96,7 @@ def run_spark_filter(config, start_bundle_id: int, end_bundle_id: int, *, timeou
     resolver(table, n)：被过滤表 → spark 产物文件 / NO_BUNDLE_FILE，其余表 → iceberg 解析。
     resolver.cleanup() 删本次 staging 目录（调用方在全部 task 完成后调用）。
     """
-    import boto3
+    io = current_io()
 
     sources = list(getattr(config, "triggerSources", None) or [])
     filtered = []  # (idx, source, where, dedup_keys)
@@ -219,41 +125,36 @@ def run_spark_filter(config, start_bundle_id: int, end_bundle_id: int, *, timeou
     staging = os.environ.get(_STAGING_ENV, _DEFAULT_STAGING).rstrip("/")
     task_id = f"bundlebf-{uuid.uuid4().hex[:12]}"
     task_prefix_uri = f"{staging}/{task_id}"
-    bucket, task_prefix = _split_s3(task_prefix_uri)
-
-    region = _region()
-    s3 = boto3.client("s3", region_name=region)
-    emr = boto3.client("emr-containers", region_name=region)
+    _split_s3(task_prefix_uri)  # 早失败：staging 必须是合法 s3:// uri
 
     # runner 随任务上传（几 KB），与任务目录同生命周期
     runner_path = os.path.join(os.path.dirname(__file__), "spark_runner.py")
-    runner_key = f"{task_prefix}/runner.py"
+    runner_uri = f"{task_prefix_uri}/runner.py"
     with open(runner_path, "rb") as f:
-        s3.put_object(Bucket=bucket, Key=runner_key, Body=f.read())
-    runner_uri = f"s3://{bucket}/{runner_key}"
+        io.put_object(runner_uri, f.read())
 
-    jobs = []  # (table_name, job_id, output_prefix)
+    jobs = []  # (table_name, job_id, output_uri)
     for seq, (i, s, where, dedup_keys) in enumerate(filtered):
         table_name = names[seq]
         if "/" in table_name:
             raise ValueError(f"表名不能含 '/'（要作 S3 路径段）：{table_name}")
         sql = build_bundle_query(spark_table_identifier(table_name), lo, hi, where=where)
-        query_key = f"{task_prefix}/_query/{table_name}.sql"
-        s3.put_object(Bucket=bucket, Key=query_key, Body=sql.encode("utf-8"))
+        query_uri = f"{task_prefix_uri}/_query/{table_name}.sql"
+        io.put_object(query_uri, sql.encode("utf-8"))
         # 输出到 <task-id>/<table_name>/，让 bundle= 的上一级目录正好是表名 ——
         # 后端按「bundle= 前一段」解析 trigger 表名（对齐 warehouse 路径语义）。
         output_uri = f"{task_prefix_uri}/{table_name}/"
-        args = [f"s3://{bucket}/{query_key}", output_uri]
+        args = [query_uri, output_uri]
         if dedup_keys:  # deduplicate step → runner 第 3 个参数
             args.append(",".join(dedup_keys))
-        job_id = _submit_job(emr, f"{task_id}-{i}", runner_uri, args)
-        jobs.append((table_name, job_id, f"{task_prefix}/{table_name}/"))
+        job_id = io.submit_spark_job(f"{task_id}-{i}", runner_uri, args)
+        jobs.append((table_name, job_id, output_uri))
 
     wait = float(timeout) if timeout else _DEFAULT_SPARK_TIMEOUT
     maps = {}
-    for table_name, job_id, output_prefix in jobs:
-        _wait_job(emr, job_id, wait)
-        maps[table_name] = _list_bundle_files(s3, bucket, output_prefix)
+    for table_name, job_id, output_uri in jobs:
+        _wait_job(io, job_id, wait)
+        maps[table_name] = _bundle_file_map(io.list_objects(output_uri))
 
     stripped_sources = []
     for s in sources:
@@ -267,7 +168,7 @@ def run_spark_filter(config, start_bundle_id: int, end_bundle_id: int, *, timeou
     resolver = _make_resolver(maps)
 
     def cleanup():
-        _delete_prefix(s3, bucket, f"{task_prefix}/")
+        io.delete_prefix(f"{task_prefix_uri}/")
 
     resolver.cleanup = cleanup
     resolver.task_prefix = task_prefix_uri  # 调试用：staging 位置
@@ -285,10 +186,8 @@ def _make_resolver(maps: dict):
     """
 
     def resolver(table_name, number):
-        from blockx._internal.iceberg import resolve_bundle_file
-
         if table_name in maps:
             return maps[table_name].get(number) or NO_BUNDLE_FILE
-        return resolve_bundle_file(table_name, number)
+        return current_io().resolve_bundle_file(table_name, number)
 
     return resolver
