@@ -9,8 +9,14 @@ endpoint 解析顺序：
   显式参数 > 环境变量 BLOCKX_COORDINATOR_ADDR / BLOCKX_WORKER_ADDR > 默认值
 """
 
+import logging
 import os
+import random
+import time
+
 import grpc
+
+_LOG = logging.getLogger(__name__)
 
 _COORD_ENV = "BLOCKX_COORDINATOR_ADDR"
 _WORKER_ENV = "BLOCKX_WORKER_ADDR"
@@ -88,6 +94,67 @@ class _InstanceIdInterceptor(grpc.UnaryUnaryClientInterceptor,
 _INSTANCE_ID_INTERCEPTOR = _InstanceIdInterceptor()
 
 
+# ---- 传输层重试 -------------------------------------------------------------
+# 只针对瞬时的 UNAVAILABLE（含 dev 环境 worker ELB 偶发的 DNS 解析失败 / 冷启动）。
+# 只重 unary-unary（ReserveWorkerSlot / SubmitTask / GetTaskResult 等）；WatchTasks 是
+# unary-stream，流中断不在这里重——submit_and_wait 有「watch 失败 → GetTaskResult 轮询」兜底。
+# 不重 CANCELLED（多为调用方/父 context 主动取消）与 DEADLINE_EXCEEDED（重试只会再次超时，
+# 且对非幂等写有重复副作用）。UNAVAILABLE 几乎都发生在请求到达 server 之前，重发安全——这也是
+# gRPC 官方把它列为可重试的原因；SubmitTask 同理可重。
+_RETRYABLE_STATUS = (grpc.StatusCode.UNAVAILABLE,)
+# 如需与 function._status_retryable 对齐，把 grpc.StatusCode.RESOURCE_EXHAUSTED 加进上面元组即可。
+
+# 总尝试次数（含首次）。dev 环境想临时调大可设 BLOCKX_GRPC_MAX_RETRY。
+_RETRY_MAX_ATTEMPTS = max(1, int(os.environ.get("BLOCKX_GRPC_MAX_RETRY", "3")))
+_RETRY_INITIAL_BACKOFF = 0.2   # 秒
+_RETRY_MAX_BACKOFF = 5.0       # 秒
+_RETRY_MULTIPLIER = 2.0
+
+
+def _retry_backoff(attempt: int) -> float:
+    """指数退避 + full jitter（attempt 从 0 开始）。"""
+    ceiling = min(_RETRY_MAX_BACKOFF,
+                  _RETRY_INITIAL_BACKOFF * (_RETRY_MULTIPLIER ** attempt))
+    return random.uniform(0.0, ceiling)
+
+
+class _RetryInterceptor(grpc.UnaryUnaryClientInterceptor):
+    """unary-unary 调用遇 UNAVAILABLE 时指数退避重试，最多 _RETRY_MAX_ATTEMPTS 次。
+
+    grpc 的 continuation 在 RPC 失败时返回 grpc.RpcError（已捕获、未抛出），成功时返回
+    _UnaryOutcome（见 grpc/_interceptor.py）；据此判断是否重试，非 RpcError 一律交回上层。
+    """
+
+    def intercept_unary_unary(self, continuation, client_call_details, request):
+        response = None
+        for attempt in range(_RETRY_MAX_ATTEMPTS):
+            response = continuation(client_call_details, request)
+            if not isinstance(response, grpc.RpcError):
+                return response
+            if (response.code() not in _RETRYABLE_STATUS
+                    or attempt == _RETRY_MAX_ATTEMPTS - 1):
+                return response
+            backoff = _retry_backoff(attempt)
+            _LOG.warning(
+                "gRPC %s 第 %d/%d 次失败(%s)，%.2fs 后重试: %s",
+                getattr(client_call_details, "method", "?"),
+                attempt + 1, _RETRY_MAX_ATTEMPTS, response.code().name,
+                backoff, response.details(),
+            )
+            time.sleep(backoff)
+        return response
+
+
+_RETRY_INTERCEPTOR = _RetryInterceptor()
+
+# 链顺序：retry 在外、instance-id 在内 —— 每次重试都重新注入 x-instance-id（重读环境变量）。
+_INTERCEPTORS = (_RETRY_INTERCEPTOR, _INSTANCE_ID_INTERCEPTOR)
+
+
+def _intercepted(channel) -> "grpc.Channel":
+    return grpc.intercept_channel(channel, *_INTERCEPTORS)
+
+
 def _resolve(addr, env_var, default):
     if addr:
         return addr
@@ -95,23 +162,23 @@ def _resolve(addr, env_var, default):
 
 
 def coordinator_channel(addr: str = None) -> "grpc.Channel":
-    """连 coordinator（默认 dev k8s 的 coordinator ELB）。带 x-instance-id 拦截器。"""
+    """连 coordinator（默认 dev k8s 的 coordinator ELB）。带 retry + x-instance-id 拦截器。"""
     channel = grpc.insecure_channel(_resolve(addr, _COORD_ENV, _DEFAULT_COORD), options=_CHANNEL_OPTIONS)
-    return grpc.intercept_channel(channel, _INSTANCE_ID_INTERCEPTOR)
+    return _intercepted(channel)
 
 
 def worker_channel(addr: str = None) -> "grpc.Channel":
-    """连 worker。addr 来自 coordinator.ReserveWorkerSlot 的 worker_addr。带 x-instance-id 拦截器。"""
+    """连 worker。addr 来自 coordinator.ReserveWorkerSlot 的 worker_addr。带 retry + x-instance-id 拦截器。"""
     channel = grpc.insecure_channel(_resolve(addr, _WORKER_ENV, _DEFAULT_WORKER), options=_CHANNEL_OPTIONS)
-    return grpc.intercept_channel(channel, _INSTANCE_ID_INTERCEPTOR)
+    return _intercepted(channel)
 
 
 def sync_invoker_channel(addr: str = None) -> "grpc.Channel":
-    """连 sync-invoker 同步函数调用服务（默认 dev2，BLOCKX_SYNC_INVOKER_ADDR 覆盖）。带 x-instance-id 拦截器。"""
+    """连 sync-invoker 同步函数调用服务（默认 dev2，BLOCKX_SYNC_INVOKER_ADDR 覆盖）。带 retry + x-instance-id 拦截器。"""
     channel = grpc.insecure_channel(
         _resolve(addr, _SYNC_INVOKER_ENV, _DEFAULT_SYNC_INVOKER), options=_CHANNEL_OPTIONS
     )
-    return grpc.intercept_channel(channel, _INSTANCE_ID_INTERCEPTOR)
+    return _intercepted(channel)
 
 
 # 旧名保留：直连 worker 的简易入口（不推荐，留给 mock / 旧脚本）
