@@ -15,18 +15,27 @@
 
 | 操作 | 入参 → 出参 | 语义 | 现 LocalIO 实现 |
 |---|---|---|---|
-| `resolve_bundle_file` | `(table, bundle) -> str` | 解析该 bundle 当前 snapshot 的唯一 parquet 文件路径；无文件返回哨兵 `NO_BUNDLE_FILE` | pyiceberg + Glue（含其内部 S3 metadata 读） |
+| `resolve_data_file` | `(table, lo_height, hi_height) -> str` | 返回该表当前 iceberg snapshot 里 `block_height` 落在闭区间 [lo,hi] 的那个 data 文件路径；0 文件→哨兵 `NO_BUNDLE_FILE`，>1→报错 | pyiceberg + Glue（含其内部 S3 metadata 读） |
 | `put_object` | `(uri, bytes) -> None` | 写一个对象（runner.py / query.sql 到 staging） | boto3 s3 put_object |
-| `list_objects` | `(prefix_uri) -> list[str]` | 列前缀下所有对象，返回 `s3://` uri | boto3 s3 list_objects_v2 分页 |
+| `list_objects` | `(prefix_uri) -> list[str]` | 列前缀下所有对象，**只需返回路径**（`s3://` uri 或裸 key），不需要 size/mtime/etag 等字段 | boto3 s3 list_objects_v2 分页 |
 | `delete_prefix` | `(prefix_uri) -> None` | 删整个前缀（清理 staging） | boto3 s3 list+delete 批量 |
 | `submit_spark_job` | `(name, entry_uri, args) -> job_id` | 提交一个 spark 过滤 job | emr-containers start_job_run |
 | `describe_job` | `(job_id) -> {state, reason}` | 查 job 状态（轮询用） | emr-containers describe_job_run |
 | `cancel_job` | `(job_id) -> None` | 取消 job（超时兜底） | emr-containers cancel_job_run |
 
+> **`resolve_data_file` 只收高度区间、不收 bundle 号**（2026-06 解耦，commit 62310f8）：bundle 号 →
+> 高度区间的换算（`bundle N → [(N-1)*1000+1, N*1000]`，bundle 0 → [0,0]）是 SDK 本地纯算术，在
+> 边界**之上**由 `io.resolve_bundle_file(table, bundle_number)` 完成后再调本操作。**proxy 无需懂
+> bundle 语义、也不会隐式回调 blockx。**
+>
+> **`list_objects` 只用路径**：SDK 拿到列表后只做「挑 `.parquet` 结尾 + 正则抠 `bundle=N`」，
+> 不读 size/LastModified/ETag/StorageClass。Go 侧返回 `[]string` 即可，不必封装结构体。
+> （未来若加「输出超 100GB 提前终止」的成本控制会用到 size，现无，可暂不带。）
+
 **还要一起定的几点**：
 1. **socket / 协议**：bundle 这层是「操作级」RPC（不是 blockdb 那种 gRPC 方法转发）。复用同一个 UDS、还是单独 socket？协议用 gRPC 还是别的？SDK 侧切换 env 暂定 `BLOCKX_BUNDLE_IO_PROXY`（故意和 blockdb 的 `PROXY_SOCKET_PATH` 分开，避免设了就误切到未实现的 ProxyIO），最终名以约定为准。
 2. **EMR infra 常量归谁**：虚拟集群 id、execution role、镜像、release label、spark 参数等（现写在 `io.py` 顶部）建议放 **Go 服务侧**持有，`submit_spark_job` 只收 `(name, entry_uri, args)`，最省事也最贴「最小服务」。
-3. **`NO_BUNDLE_FILE` 哨兵**：`resolve_bundle_file` 解析到 0 文件时返回字符串 `"NO_BUNDLE_FILE"`（不是报错），Go 侧要保持同样语义。
+3. **`NO_BUNDLE_FILE` 哨兵**：`resolve_data_file` 在高度区间内命中 0 文件时返回字符串 `"NO_BUNDLE_FILE"`（不是报错），Go 侧要保持同样语义。
 4. **凭证**：Go 服务侧持有 AWS 凭证（S3/Glue/EMR），发布代码无凭证。
 5. **超时/轮询策略留在 SDK**：`describe_job` 只回状态，轮询间隔/超时/超时即 cancel 的逻辑在 SDK（`spark_submit._wait_job`），Go 侧不用管。
 6. **spark_runner.py 不在内**：它跑在 EMR 集群上、不在发布进程，归 EMR 自身出网。
