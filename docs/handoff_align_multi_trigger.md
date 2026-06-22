@@ -65,7 +65,7 @@ from blockdb import (
     Aligned,
     filter,
 )
-from blockdb.block_table import Subscribe   # L2 Subscribe
+from blockdb import Subscribe   # L2 Subscribe
 
 # ---------- function 1：原生 ETH 转账 ----------
 def trace_to_token_transfer(record, chain_id: str = 'eth'):
@@ -240,7 +240,7 @@ chaintable.event.eth   consensus_height = 63
 ```bash
 PYTHONPATH=/home/yangzichao/code/blockdb-py python3 -c "
 import os; os.environ['BLOCKDB_HOST']='172.24.163.216'; os.environ['BLOCKDB_CLIENT_MODE']='real'
-from blockdb.block_table.aligned import _query_consensus_height
+from blockdb._block_table.aligned import _query_consensus_height
 print(_query_consensus_height('token.token.eth'))
 "
 ```

@@ -38,8 +38,7 @@ export BLOCKDB_CLIENT_MODE=real                       # real / mock
 
 ```python
 from blockx import BlockTableCallConfig, BlockWriteHandler, TaskBuilder
-from blockdb import BlockTable
-from blockdb.block_table import Subscribe   # L2 Subscribe（区分 blockdb.table.Subscribe）
+from blockdb import BlockTable, Subscribe   # Subscribe = L2 区块订阅
 
 
 def trace_to_token_transfer(record, chain_id):
