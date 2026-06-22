@@ -11,7 +11,7 @@ debug 解析：显式 True/False 优先；未传（None）时读 env `BLOCKDB_DE
 
 import os
 
-from blockx.call_config import _block_to_dict, _json_dumps
+from blockx._call_config import _block_to_dict, _json_dumps
 
 
 def _env_debug() -> bool:

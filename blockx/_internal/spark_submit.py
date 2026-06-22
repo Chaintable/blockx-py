@@ -28,12 +28,12 @@ import re
 import time
 import uuid
 
-from blockx.bundle import NO_BUNDLE_FILE, bundle_height_range
+from blockx._bundle import NO_BUNDLE_FILE, bundle_height_range
 from blockx._internal.io import current_io, split_s3_uri as _split_s3
 from blockx._internal.operator_sql import operator_dedup_keys, operator_to_where
 from blockx._internal.spark_query import build_bundle_query, spark_table_identifier
 
-# NO_BUNDLE_FILE 哨兵定义在 blockx.bundle，这里 re-export 兼容旧 import 路径。
+# NO_BUNDLE_FILE 哨兵定义在 blockx._bundle，这里 re-export 兼容旧 import 路径。
 # _split_s3 从 blockx._internal.io re-export，兼容旧 import 路径（debug 脚本用）。
 # 所有 boto3 / emr / pyiceberg 调用都搬到 blockx._internal.io（IO 边界层），本模块只剩
 # 编排：决定过滤哪些源、拼 SQL、布局输出路径、解析 bundle→文件映射、轮询策略、resolver。

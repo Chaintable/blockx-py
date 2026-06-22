@@ -83,7 +83,7 @@ class FunctionInvokeError(Exception):
 
 def _encode_args(args) -> bytes:
     """业务参数 → JSON array 原始 bytes（datetime/bytes 兜底复用 call_config._json_default）。"""
-    from blockx.call_config import _json_default
+    from blockx._call_config import _json_default
     return json.dumps(list(args), ensure_ascii=False, default=_json_default).encode("utf-8")
 
 

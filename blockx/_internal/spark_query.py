@@ -8,7 +8,7 @@ bundle 计算：高度 0 → bundle 0；否则 (height-1) DIV 1000 + 1（见 bun
 表名带点（chaintable.block.eth）必须反引号包裹，否则 spark 按 库.表 拆分。
 """
 
-from blockx.bundle import BUNDLE_SIZE
+from blockx._bundle import BUNDLE_SIZE
 from blockx._internal.iceberg import _default_namespace
 
 # runner 的 SparkSession 里把 Glue catalog 注册成这个别名（见冒烟 job / v0.2-main 配方）

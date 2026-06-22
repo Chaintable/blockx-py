@@ -1,22 +1,26 @@
-"""blockx — 任务层（v1 骨架，Phase 0）."""
+"""blockx — 任务层（v1 骨架，Phase 0）.
 
-from blockx.call_config import (
+公共 API 从包根导入（`from blockx import ...`）。实现模块以下划线开头
+（`_call_config` / `_handler` / `_task` / `_backfill` / `_bundle`），不对外暴露。
+`function` 模块保持暴露：worker 函数体内用 `function.call(...)` 同步子调用。
+"""
+
+from blockx._call_config import (
     BlockTableCallConfig,
     CallListCallConfig,
     BlockBundleCallConfig,
     BlockBundleCallConfigTemplate,
 )
-from blockx.handler import (
+from blockx._handler import (
     BlockWriteHandler,
     ReturnValueResultHandler,
     BlockBundleWriteResultHandler,
     BlockBundleWriteResultHandlerTemplate,
 )
-from blockx.task import TaskBuilder, Task, TaskResult
+from blockx._task import TaskBuilder, Task, TaskResult
 from blockx.function import Function
-from blockx.backfill import backfill_block_bundles, BackfillSummary
-from blockx.bundle import bundle_height_range
-from blockx import bundle
+from blockx._backfill import backfill_block_bundles, BackfillSummary
+from blockx._bundle import bundle_height_range
 
 __all__ = [
     "BlockTableCallConfig",
@@ -34,7 +38,6 @@ __all__ = [
     "backfill_block_bundles",
     "BackfillSummary",
     "bundle_height_range",
-    "bundle",
 ]
 
 

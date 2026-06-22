@@ -22,7 +22,7 @@ min/max 统计裁剪，正好命中该 bundle 的那一个文件。
 import os
 from functools import lru_cache
 
-from blockx.bundle import NO_BUNDLE_FILE
+from blockx._bundle import NO_BUNDLE_FILE
 
 _CATALOG_ENV = "BLOCKX_ICEBERG_CATALOG"
 _REGION_ENV = "BLOCKX_ICEBERG_REGION"

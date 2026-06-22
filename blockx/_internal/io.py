@@ -282,6 +282,6 @@ def resolve_bundle_file(table_name: str, bundle_number: int) -> str:
     bundle→高度区间换算（bundle_height_range）在这里完成，IO 边界（resolve_data_file）只收
     高度区间、不碰 bundle 概念。供 __init__ 公共导出 / call_config / spark_submit 调用。
     """
-    from blockx.bundle import bundle_height_range
+    from blockx._bundle import bundle_height_range
     lo, hi = bundle_height_range(bundle_number)
     return current_io().resolve_data_file(table_name, lo, hi)
