@@ -28,9 +28,9 @@ _DEFAULT_COORD = "chaintables-coordinator-dev-28755dcd3c9ee0a3.elb.ap-northeast-
 # 环境拿到的是集群内网地址、客户端不可达；目前只有一个 worker，先 hardcode 到 worker ELB。
 # 后续 worker 可达 / 多 worker 时改回「以 coordinator 返回的 worker_addr 为准」。
 _DEFAULT_WORKER = "chaintables-blockx-worker-dev-fdb83af559ffc5b8.elb.ap-northeast-1.amazonaws.com:80"
-# sync-invoker：独立部署的同步函数调用服务（gRPC unary 直打实例）。dev 部署在 dev2。
+# sync-invoker：独立部署的同步函数调用服务（gRPC unary）。dev k8s 单独一个 ELB，统一 :80。
 # 可用 BLOCKX_SYNC_INVOKER_ADDR 覆盖。见 docs/function_invoker/sync_invoker.md。
-_DEFAULT_SYNC_INVOKER = "172.24.163.216:9180"
+_DEFAULT_SYNC_INVOKER = "chaintables-sync-invoker-dev-3ae7c71d945bdf99.elb.ap-northeast-1.amazonaws.com:80"
 
 # 兼容老变量名 BLOCKX_ENDPOINT —— 老脚本可能用它指 coordinator
 _LEGACY_ENV = "BLOCKX_ENDPOINT"
@@ -174,7 +174,7 @@ def worker_channel(addr: str = None) -> "grpc.Channel":
 
 
 def sync_invoker_channel(addr: str = None) -> "grpc.Channel":
-    """连 sync-invoker 同步函数调用服务（默认 dev2，BLOCKX_SYNC_INVOKER_ADDR 覆盖）。带 retry + x-instance-id 拦截器。"""
+    """连 sync-invoker 同步函数调用服务（默认 dev k8s ELB，BLOCKX_SYNC_INVOKER_ADDR 覆盖）。带 retry + x-instance-id 拦截器。"""
     channel = grpc.insecure_channel(
         _resolve(addr, _SYNC_INVOKER_ENV, _DEFAULT_SYNC_INVOKER), options=_CHANNEL_OPTIONS
     )
