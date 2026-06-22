@@ -23,8 +23,8 @@ from typing import Optional, Any
 
 from blockx._grpc_client import blockx as _client
 
-from blockx.call_config import BlockTableCallConfig
-from blockx.handler import BlockWriteHandler
+from blockx._call_config import BlockTableCallConfig
+from blockx._handler import BlockWriteHandler
 
 
 # 服务端 plugin_name 通常 == handler.to_proto_type()。匹配不到回退第一条非空 plugin。
