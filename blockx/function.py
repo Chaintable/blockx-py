@@ -24,7 +24,8 @@ import time
 from typing import Any, Optional
 
 # 普通调用 timeout（秒）默认值；gRPC RPC deadline 比业务 deadline 多留一点 buffer。
-_DEFAULT_TIMEOUT = 30.0
+# 注意：blockx sync-invoker 当前业务 deadline 上限是 5s，默认值不要超过它。
+_DEFAULT_TIMEOUT = 5.0
 _RPC_TIMEOUT_BUFFER = 5.0
 
 
