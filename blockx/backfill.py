@@ -120,7 +120,7 @@ def backfill_block_bundles(
         retry:   单 bundle 失败重试次数（默认 2，即最多尝试 3 次）。
         timeout: 单 task submit 超时（秒）；None 用底层默认。
         resolver: resolver(table_name, number) -> bundleBucket(完整文件路径)；
-                  None 时用 blockx._internal.iceberg.resolve_bundle_file（连 Glue iceberg 解析）。
+                  None 时用 blockx._internal.io.resolve_bundle_file（连 Glue iceberg 解析）。
         spark_threshold: bundle 数阈值（默认 1000）。bundle 数 >= 此值 **且** config 带
                   operator 时，先用 spark 预过滤（Phase 2）；否则一律走 Phase 1（iceberg
                   解析 + operator 透传给后端 duckdb-go）。测试时可设小值强制走 spark 路径。

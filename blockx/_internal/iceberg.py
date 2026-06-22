@@ -22,7 +22,7 @@ min/max 统计裁剪，正好命中该 bundle 的那一个文件。
 import os
 from functools import lru_cache
 
-from blockx.bundle import NO_BUNDLE_FILE, bundle_height_range
+from blockx.bundle import NO_BUNDLE_FILE
 
 _CATALOG_ENV = "BLOCKX_ICEBERG_CATALOG"
 _REGION_ENV = "BLOCKX_ICEBERG_REGION"
@@ -54,21 +54,25 @@ def _load_table(namespace: str, table_name: str, catalog: str, region: str):
     return cat.load_table((namespace, table_name))
 
 
-def resolve_bundle_file(
+def resolve_data_file(
     table_name: str,
-    bundle_number: int,
+    lo_height: int,
+    hi_height: int,
     *,
     namespace: str = None,
     catalog: str = None,
     region: str = None,
 ) -> str:
-    """返回 trigger 表该 bundle 在当前 snapshot 的 data 文件 S3 路径。
+    """返回 trigger 表在 [lo_height, hi_height] 区间、当前 snapshot 的唯一 data 文件 S3 路径。
+
+    只收**区块高度区间**（bundle→区间换算在 SDK 侧 io.resolve_bundle_file 里完成，这里不碰
+    bundle 概念）。一个 bundle 的高度区间天然只命中一个文件（iceberg 按文件 min/max 统计裁剪）。
 
     - 正好 1 个 live 文件 → 返回该文件路径。
-    - 0 个 → 该 bundle 没有 data 文件，当作**空 bundle** → 返回 NO_BUNDLE_FILE 哨兵
+    - 0 个 → 该区间没有 data 文件，当作**空 bundle** → 返回 NO_BUNDLE_FILE 哨兵
       （后端空写 hash + 共识高度，不报错）。组长定调：没文件就当没数据；真正回填
       「不存在的 block」由 blockdb 写入时自己算不出 hash 提前报错，这里不预判。
-    - >1 个 → 单 snapshot 内每 bundle 应只 1 个 live 文件，多个是异常 → 抛错。
+    - >1 个 → 单 snapshot 内该区间应只 1 个 live 文件，多个是异常 → 抛错。
     """
     namespace = namespace or _default_namespace()
     if not namespace:
@@ -87,17 +91,16 @@ def resolve_bundle_file(
     from pyiceberg.expressions import And, GreaterThanOrEqual, LessThanOrEqual
 
     tbl = _load_table(namespace, table_name, catalog, region)
-    lo, hi = bundle_height_range(bundle_number)
     expr = And(
-        GreaterThanOrEqual("block_height", lo),
-        LessThanOrEqual("block_height", hi),
+        GreaterThanOrEqual("block_height", lo_height),
+        LessThanOrEqual("block_height", hi_height),
     )
     files = [t.file.file_path for t in tbl.scan(row_filter=expr).plan_files()]
     if not files:
         return NO_BUNDLE_FILE  # 没文件 = 空 bundle，后端空写
     if len(files) > 1:
         raise RuntimeError(
-            f"{table_name} bundle {bundle_number} 单 snapshot 应只 1 个 live data "
-            f"文件，实得 {len(files)}：{files}"
+            f"{table_name} 高度区间 [{lo_height}, {hi_height}] 单 snapshot 应只 1 个 live "
+            f"data 文件，实得 {len(files)}：{files}"
         )
     return files[0]

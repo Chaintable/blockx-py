@@ -7,13 +7,17 @@
 
 操作集 = Go proxy 服务要实现的**最小契约**（每个对应一项现有功能）：
 
-  resolve_bundle_file(table, bundle) -> str   # iceberg/Glue 解析（含其内部 S3 metadata 读）
+  resolve_data_file(table, lo_height, hi_height) -> str   # iceberg/Glue：按区块高度区间命中当前 snapshot 的唯一 data 文件
   put_object(uri, data: bytes)                 # 写临时文件（runner.py / query.sql）
   list_objects(prefix_uri) -> list[str]        # 列 spark 输出目录（读 S3，返回 s3:// uri）
   delete_prefix(prefix_uri)                    # 删 staging 目录（清理）
   submit_spark_job(name, entry_point_uri, args) -> job_id   # EMR-on-EKS 提交
   describe_job(job_id) -> {"state", "reason"}  # EMR job 状态轮询
   cancel_job(job_id)                           # EMR job 取消（超时兜底）
+
+注：resolve_data_file 只收**区块高度区间** (lo, hi)，不收 bundle 号 —— bundle→高度区间的
+换算（bundle_height_range）是 SDK 本地纯算术，在边界**之上**完成，proxy 无需懂 bundle 语义。
+SDK 侧便捷入口 resolve_bundle_file(table, bundle_number) 负责换算后再调本操作。
 
 实现选择：
   默认 = _LocalIO：直接 boto3 / pyiceberg，用 dev 机 instance role 凭证（当前 dev 形态）。
@@ -89,7 +93,7 @@ class BundleIO:
     业务代码只依赖这 7 个方法的语义，不关心底下是 boto3 还是 UDS。
     """
 
-    def resolve_bundle_file(self, table_name: str, bundle_number: int) -> str:
+    def resolve_data_file(self, table_name: str, lo_height: int, hi_height: int) -> str:
         raise NotImplementedError
 
     def put_object(self, uri: str, data: bytes) -> None:
@@ -133,10 +137,10 @@ class _LocalIO(BundleIO):
             self._emr = boto3.client("emr-containers", region_name=_region())
         return self._emr
 
-    def resolve_bundle_file(self, table_name, bundle_number):
+    def resolve_data_file(self, table_name, lo_height, hi_height):
         # 本地后端在 iceberg.py（单测直接打它 + monkeypatch；故按模块属性 call-time 取）
         from blockx._internal import iceberg
-        return iceberg.resolve_bundle_file(table_name, bundle_number)
+        return iceberg.resolve_data_file(table_name, lo_height, hi_height)
 
     def put_object(self, uri, data):
         bucket, key = split_s3_uri(uri)
@@ -225,8 +229,8 @@ class _ProxyIO(BundleIO):
             f"（socket={self._sock!r}）当前请用默认 _LocalIO：不要设 {_PROXY_ENV}。"
         )
 
-    def resolve_bundle_file(self, *a, **k):
-        self._todo("resolve_bundle_file")
+    def resolve_data_file(self, *a, **k):
+        self._todo("resolve_data_file")
 
     def put_object(self, *a, **k):
         self._todo("put_object")
@@ -273,5 +277,11 @@ def _default_io() -> BundleIO:
 
 
 def resolve_bundle_file(table_name: str, bundle_number: int) -> str:
-    """便捷入口：经当前 IO 实现解析 bundle 文件路径（供 __init__ 公共导出 / 业务调用）。"""
-    return current_io().resolve_bundle_file(table_name, bundle_number)
+    """便捷入口（SDK 侧，IO 边界之上）：bundle 号 → 高度区间 → 经当前 IO 实现解析文件路径。
+
+    bundle→高度区间换算（bundle_height_range）在这里完成，IO 边界（resolve_data_file）只收
+    高度区间、不碰 bundle 概念。供 __init__ 公共导出 / call_config / spark_submit 调用。
+    """
+    from blockx.bundle import bundle_height_range
+    lo, hi = bundle_height_range(bundle_number)
+    return current_io().resolve_data_file(table_name, lo, hi)

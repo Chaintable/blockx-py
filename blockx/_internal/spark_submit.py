@@ -188,6 +188,9 @@ def _make_resolver(maps: dict):
     def resolver(table_name, number):
         if table_name in maps:
             return maps[table_name].get(number) or NO_BUNDLE_FILE
-        return current_io().resolve_bundle_file(table_name, number)
+        # 未被 spark 过滤的表照旧走 iceberg 解析；经 SDK 侧 io.resolve_bundle_file
+        # （它负责 bundle→高度区间换算后再调 IO 边界的 resolve_data_file）
+        from blockx._internal import io as _io
+        return _io.resolve_bundle_file(table_name, number)
 
     return resolver

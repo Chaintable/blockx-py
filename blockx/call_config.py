@@ -236,13 +236,12 @@ class BlockBundleCallConfigTemplate:
     def for_bundle(self, number: int, resolver=None) -> BlockBundleCallConfig:
         """实例化带 number 的 config。
 
-        resolver(table_name, number) -> bundleBucket(完整文件路径)。默认经 IO 边界层
-        blockx._internal.io.current_io().resolve_bundle_file（懒导入，避免硬依赖 pyiceberg；
-        将来 IO 走 proxy 时此处零改动）。
+        resolver(table_name, number) -> bundleBucket(完整文件路径)。默认用 SDK 侧
+        blockx._internal.io.resolve_bundle_file（懒导入，避免硬依赖 pyiceberg；它负责
+        bundle→高度区间换算后再调 IO 边界 resolve_data_file，将来走 proxy 时此处零改动）。
         """
         if resolver is None:
-            from blockx._internal.io import current_io
-            resolver = current_io().resolve_bundle_file
+            from blockx._internal.io import resolve_bundle_file as resolver
         resolved = []
         for s in self.triggerSources:
             table = s.get("table")
