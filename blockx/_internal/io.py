@@ -75,15 +75,17 @@ def _region() -> str:
 
 
 def _spark_submit_params() -> str:
-    instances = os.environ.get("BLOCKX_SPARK_EXECUTOR_INSTANCES", "2")
-    memory = os.environ.get("BLOCKX_SPARK_EXECUTOR_MEMORY", "4G")
-    cores = os.environ.get("BLOCKX_SPARK_EXECUTOR_CORES", "2")
+    # 仅 LocalIO（dev 直连）用；proxy 侧自己定默认。默认值调大以应对大区间回填
+    # （nodegroup 是 8xlarge=32vCPU/128G，留足余量）；可经 env 覆盖。
+    instances = os.environ.get("BLOCKX_SPARK_EXECUTOR_INSTANCES", "4")
+    memory = os.environ.get("BLOCKX_SPARK_EXECUTOR_MEMORY", "8G")
+    cores = os.environ.get("BLOCKX_SPARK_EXECUTOR_CORES", "4")
     return (
         f"--packages {_ICEBERG_PACKAGES} "
         f"--conf spark.executor.instances={instances} "
         f"--conf spark.executor.memory={memory} "
         f"--conf spark.executor.cores={cores} "
-        f"--conf spark.driver.cores=1"
+        f"--conf spark.driver.cores=2"
     )
 
 

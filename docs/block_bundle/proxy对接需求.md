@@ -34,7 +34,11 @@
 
 **还要一起定的几点**：
 1. **socket / 协议**：bundle 这层是「操作级」RPC（不是 blockdb 那种 gRPC 方法转发）。复用同一个 UDS、还是单独 socket？协议用 gRPC 还是别的？SDK 侧切换 env 暂定 `BLOCKX_BUNDLE_IO_PROXY`（故意和 blockdb 的 `PROXY_SOCKET_PATH` 分开，避免设了就误切到未实现的 ProxyIO），最终名以约定为准。
-2. **EMR infra 常量归谁**：虚拟集群 id、execution role、镜像、release label、spark 参数等（现写在 `io.py` 顶部）建议放 **Go 服务侧**持有，`submit_spark_job` 只收 `(name, entry_uri, args)`，最省事也最贴「最小服务」。
+2. **部署/环境配置全归 proxy（已定）**：原则——SDK→proxy 的调用只带「每次调用的数据」（`s3://` URI、表名+高度、job 名/args、job id）；所有部署配置由 **Go proxy 侧持有**，不上 wire。
+   - **bucket**：不单独传，藏在 SDK 拼好的 `s3://bucket/key` URI 里（staging 桶 = SDK env `BLOCKX_SPARK_STAGING`，默认 `s3://chaintable-emr/spark_staging`）；proxy 从 URI 取 bucket。
+   - **EMR infra（image / executionRole / virtualClusterId / releaseLabel / logUri）**：proxy 自己配，`submit_spark_job` 只收 `(name, entry_uri, args)`，不带这些。
+   - **spark executor sizing（instances / memory / cores / driver.cores）**：**也归 proxy 默认值**，不在 `submit_spark_job` 参数里；proxy 设一套合理的（建议比 SDK 的 dev 值大）默认即可，将来可按高度区间大小自动调。SDK 的 `io.py::_spark_submit_params` 那套（现 4 instances×8G×4 cores，env 可覆盖）只用于 LocalIO dev 直连，不约束 proxy。
+   - **iceberg catalog/namespace/region + AWS region/凭证**：proxy 持有（当前 catalog=`lakehouse`、namespace=`chaintable_dev`、region=`ap-northeast-1`）；`resolve_data_file(table, lo, hi)` 不带 namespace。
 3. **`NO_BUNDLE_FILE` 哨兵**：`resolve_data_file` 在高度区间内命中 0 文件时返回字符串 `"NO_BUNDLE_FILE"`（不是报错），Go 侧要保持同样语义。
 4. **凭证**：Go 服务侧持有 AWS 凭证（S3/Glue/EMR），发布代码无凭证。
 5. **超时/轮询策略留在 SDK**：`describe_job` 只回状态，轮询间隔/超时/超时即 cancel 的逻辑在 SDK（`spark_submit._wait_job`），Go 侧不用管。
