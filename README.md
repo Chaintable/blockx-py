@@ -22,13 +22,23 @@ pip install git+https://github.com/Chaintable/blockdb-py.git@main
 
 ## 配置
 
-通过环境变量指向 dev / staging / prod 集群：
+SDK **默认连生产环境**，零配置即可用。需要连 dev/test 时，设一个环境变量即可：
 
 ```bash
-export BLOCKX_COORDINATOR_ADDR=172.24.163.216:8080   # Coordinator
-export BLOCKDB_HOST=172.24.163.216                   # blockdb 集群（给 blockdb-py 用）
-export BLOCKDB_CLIENT_MODE=real                       # real / mock
+export BLOCKX_ENV=dev         # 只切 blockx-py
+# 或
+export CHAINTABLE_ENV=dev     # 共享变量：blockx-py / blockdb-py 一起切（本包专属 BLOCKX_ENV 优先）
 ```
+
+- 取值不分大小写：`prod` / `production` → 生产（默认）；`dev` / `test` / `testing` / `staging` → dev/test。
+- 不设置即生产；给到无法识别的值会直接报错，不会静默连错环境。
+- coordinator / worker / sync-invoker 生产 endpoint 已内置为默认值。
+
+endpoint 解析优先级（高 → 低）：
+
+1. 显式参数（如 `worker_addr`）
+2. 单服务覆盖 `BLOCKX_COORDINATOR_ADDR` / `BLOCKX_WORKER_ADDR` / `BLOCKX_SYNC_INVOKER_ADDR`（临时调试用）
+3. `BLOCKX_ENV` / `CHAINTABLE_ENV` 选定环境的默认 ELB
 
 也支持运行时切 mock 模式（`from blockx._grpc_client import mode; mode.set_mock(True)`）。
 
