@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=60.0.0"]
+requires = ["setuptools>=64", "setuptools-scm>=8"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "blockx-py"
-version = "0.1.0.dev0"
+dynamic = ["version"]
 description = "ChainTable blockX Python SDK"
 readme = "README.md"
 license = { text = "MIT" }
@@ -28,3 +28,8 @@ dependencies = [
 where = ["."]
 include = ["blockx", "blockx.*"]
 exclude = ["test*", "dev*"]
+
+# 版本由 git tag 自动派生（打 vX.Y.Z 即发版），不再手维护静态 version。
+# 从 git 安装（pip install git+...@vX.Y.Z）时带着 .git，能解析到准确 tag。
+[tool.setuptools_scm]
+fallback_version = "0.0.0+unknown"
