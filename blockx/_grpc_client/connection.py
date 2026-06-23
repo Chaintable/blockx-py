@@ -6,7 +6,8 @@
         → WorkerService.WatchTasks / GetTaskResult at worker_addr
 
 endpoint 解析顺序：
-  显式参数 > 环境变量 BLOCKX_COORDINATOR_ADDR / BLOCKX_WORKER_ADDR > 默认值
+  显式参数 > 环境变量 BLOCKX_COORDINATOR_ADDR / BLOCKX_WORKER_ADDR / BLOCKX_SYNC_INVOKER_ADDR
+  > BLOCKX_ENV / CHAINTABLE_ENV 选定环境的默认地址（默认 prod；设 =dev 切回 dev/test）
 """
 
 import logging
@@ -22,15 +23,52 @@ _COORD_ENV = "BLOCKX_COORDINATOR_ADDR"
 _WORKER_ENV = "BLOCKX_WORKER_ADDR"
 _SYNC_INVOKER_ENV = "BLOCKX_SYNC_INVOKER_ADDR"
 
-# dev k8s：coordinator / worker 各一个 ELB，统一 :80 暴露 gRPC。可用对应环境变量覆盖。
-_DEFAULT_COORD = "chaintables-coordinator-dev-28755dcd3c9ee0a3.elb.ap-northeast-1.amazonaws.com:80"
-# TODO(临时, dev k8s): 正常流程 worker_addr 由 coordinator.ReserveWorkerSlot 返回，但 dev
-# 环境拿到的是集群内网地址、客户端不可达；目前只有一个 worker，先 hardcode 到 worker ELB。
-# 后续 worker 可达 / 多 worker 时改回「以 coordinator 返回的 worker_addr 为准」。
-_DEFAULT_WORKER = "chaintables-blockx-worker-dev-fdb83af559ffc5b8.elb.ap-northeast-1.amazonaws.com:80"
-# sync-invoker：独立部署的同步函数调用服务（gRPC unary）。dev k8s 单独一个 ELB，统一 :80。
-# 可用 BLOCKX_SYNC_INVOKER_ADDR 覆盖。见 docs/function_invoker/sync_invoker.md。
-_DEFAULT_SYNC_INVOKER = "chaintables-sync-invoker-dev-3ae7c71d945bdf99.elb.ap-northeast-1.amazonaws.com:80"
+# ─── 环境选择 ────────────────────────────────────────────────────────────────
+# 默认连生产环境（_PROD）。要切回 dev/test，设环境变量：
+#   BLOCKX_ENV=dev      —— 仅本包切 dev
+#   CHAINTABLE_ENV=dev  —— 共享变量，blockx-py / blockdb-py 一起切（本包专属变量优先）
+# 取值不分大小写：prod/production → 生产；dev/test/testing/staging → dev/test。
+_ENV_VAR = "BLOCKX_ENV"
+_SHARED_ENV_VAR = "CHAINTABLE_ENV"
+_PROD_TOKENS = frozenset({"prod", "production"})
+_DEV_TOKENS = frozenset({"dev", "test", "testing", "staging"})
+
+
+def _env() -> str:
+    """返回 'prod' 或 'dev'（默认 prod）。每次解析现读，便于进程内临时切换 / 测试。"""
+    raw = (os.environ.get(_ENV_VAR) or os.environ.get(_SHARED_ENV_VAR) or "prod").strip().lower()
+    if raw in _PROD_TOKENS:
+        return "prod"
+    if raw in _DEV_TOKENS:
+        return "dev"
+    raise ValueError(
+        f"未知 {_ENV_VAR}/{_SHARED_ENV_VAR} 取值 {raw!r}；"
+        f"prod 用 {sorted(_PROD_TOKENS)}，dev/test 用 {sorted(_DEV_TOKENS)}"
+    )
+
+
+# 生产环境（默认）：coordinator / worker / sync-invoker 各一个 ELB，统一 :80。
+# 见 docs/生产环境/chaintable引擎侧生产环境配置.md。
+_PROD = {
+    "coord":        "blockx-coordinator-20ab999670379bc0.elb.ap-northeast-1.amazonaws.com:80",
+    "worker":       "blockx-worker-11c6960bd596e55d.elb.ap-northeast-1.amazonaws.com:80",
+    "sync_invoker": "blockx-sync-invoker-e6269644b6f01850.elb.ap-northeast-1.amazonaws.com:80",
+}
+# dev/test 环境（dev k8s ELB，统一 :80）：设 BLOCKX_ENV=dev 启用。
+# TODO(临时, dev k8s): worker 正常应取 coordinator.ReserveWorkerSlot 返回的 worker_addr，
+# 但 dev 拿到的是集群内网地址、客户端不可达；目前只有一个 worker，先 hardcode 到 worker ELB
+# （见 task.py submit_and_wait 内同一 TODO）。
+_DEV = {
+    "coord":        "chaintables-coordinator-dev-28755dcd3c9ee0a3.elb.ap-northeast-1.amazonaws.com:80",
+    "worker":       "chaintables-blockx-worker-dev-fdb83af559ffc5b8.elb.ap-northeast-1.amazonaws.com:80",
+    "sync_invoker": "chaintables-sync-invoker-dev-3ae7c71d945bdf99.elb.ap-northeast-1.amazonaws.com:80",
+}
+_DEFAULTS_BY_ENV = {"prod": _PROD, "dev": _DEV}
+
+
+def _default(key: str) -> str:
+    """env 选定环境下某服务（coord / worker / sync_invoker）的默认地址。"""
+    return _DEFAULTS_BY_ENV[_env()][key]
 
 # 兼容老变量名 BLOCKX_ENDPOINT —— 老脚本可能用它指 coordinator
 _LEGACY_ENV = "BLOCKX_ENDPOINT"
@@ -161,22 +199,27 @@ def _resolve(addr, env_var, default):
     return os.environ.get(env_var) or os.environ.get(_LEGACY_ENV) or default
 
 
+def default_worker_addr() -> str:
+    """env 选定环境的 worker 默认地址（BLOCKX_WORKER_ADDR / BLOCKX_ENDPOINT 可覆盖）。"""
+    return _resolve(None, _WORKER_ENV, _default("worker"))
+
+
 def coordinator_channel(addr: str = None) -> "grpc.Channel":
-    """连 coordinator（默认 dev k8s 的 coordinator ELB）。带 retry + x-instance-id 拦截器。"""
-    channel = grpc.insecure_channel(_resolve(addr, _COORD_ENV, _DEFAULT_COORD), options=_CHANNEL_OPTIONS)
+    """连 coordinator（默认生产 coordinator ELB；BLOCKX_ENV=dev 切 dev）。带 retry + x-instance-id 拦截器。"""
+    channel = grpc.insecure_channel(_resolve(addr, _COORD_ENV, _default("coord")), options=_CHANNEL_OPTIONS)
     return _intercepted(channel)
 
 
 def worker_channel(addr: str = None) -> "grpc.Channel":
     """连 worker。addr 来自 coordinator.ReserveWorkerSlot 的 worker_addr。带 retry + x-instance-id 拦截器。"""
-    channel = grpc.insecure_channel(_resolve(addr, _WORKER_ENV, _DEFAULT_WORKER), options=_CHANNEL_OPTIONS)
+    channel = grpc.insecure_channel(_resolve(addr, _WORKER_ENV, _default("worker")), options=_CHANNEL_OPTIONS)
     return _intercepted(channel)
 
 
 def sync_invoker_channel(addr: str = None) -> "grpc.Channel":
-    """连 sync-invoker 同步函数调用服务（默认 dev k8s ELB，BLOCKX_SYNC_INVOKER_ADDR 覆盖）。带 retry + x-instance-id 拦截器。"""
+    """连 sync-invoker 同步函数调用服务（默认生产 ELB；BLOCKX_ENV=dev 切 dev，BLOCKX_SYNC_INVOKER_ADDR 覆盖）。带 retry + x-instance-id 拦截器。"""
     channel = grpc.insecure_channel(
-        _resolve(addr, _SYNC_INVOKER_ENV, _DEFAULT_SYNC_INVOKER), options=_CHANNEL_OPTIONS
+        _resolve(addr, _SYNC_INVOKER_ENV, _default("sync_invoker")), options=_CHANNEL_OPTIONS
     )
     return _intercepted(channel)
 
