@@ -39,12 +39,14 @@ from blockx._internal.spark_query import build_bundle_query, spark_table_identif
 # 编排：决定过滤哪些源、拼 SQL、布局输出路径、解析 bundle→文件映射、轮询策略、resolver。
 
 _STAGING_ENV = "BLOCKX_SPARK_STAGING"
-# spark 过滤产物的临时落地桶，按环境切（与 iceberg namespace / endpoint 同一开关）。
+# spark 过滤产物的临时落地前缀，按环境切（与 iceberg namespace / endpoint 同一开关）。
+# 收在 block-sdk/ 命名空间下（与 blockdb/ 前缀并列），便于按前缀 scoped 授权 / 配 lifecycle。
 # prod 写 chaintable-datalake-prod（prod 数据留在 prod 桶），dev 写 chaintable-emr。
-# 注：prod 桶的 spark_staging/ 需 ① EMR 执行角色有写权限 ② 配 1 天 lifecycle 兜底。
+# 注：该 block-sdk/staging 前缀需 SRE ① 给 EMR 执行角色授 Put/List/Get/Delete
+# ② 配 1 天 lifecycle 兜底（cleanup 正常会删，lifecycle 防进程崩溃留孤儿）。
 _STAGING_BY_ENV = {
-    "prod": "s3://chaintable-datalake-prod/spark_staging",
-    "dev": "s3://chaintable-emr/spark_staging",
+    "prod": "s3://chaintable-datalake-prod/block-sdk/staging",
+    "dev": "s3://chaintable-emr/block-sdk/staging",
 }
 
 
