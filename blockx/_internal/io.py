@@ -217,40 +217,113 @@ class _LocalIO(BundleIO):
 
 
 class _ProxyIO(BundleIO):
-    """占位：经 UDS 打到 Go proxy 服务。Go 服务上线 + 约定协议后实现这 7 个方法。
+    """经 UDS 打到 Go proxy 服务（emulator-proxy）的 gRPC 客户端。
 
-    方法签名即与 _LocalIO 完全一致的契约，业务侧无需任何改动即可切换。
+    proxy 暴露两个 gRPC service：S3（put/list/delete）、EMRContainers（start/describe/
+    cancel）。部署配置都在 proxy 侧（bucket 经 s3:// uri 传，EMR cluster/role/image/log 由
+    proxy 硬编码），SDK 只发每调用数据 + spark_submit_parameters（含 iceberg --packages，
+    proxy 原样转发）。方法签名与 _LocalIO 完全一致，业务侧切换零改动。
+
+    注：proxy 暂无 iceberg/Glue 解析 RPC，故 resolve_data_file 未实现（未来 proxy 加 RPC
+    后接入）；当前 proxy 路径只覆盖 spark 预过滤（put/submit/describe/list/delete）。
     """
+
+    # proxy JobRunState 枚举名 → AWS 风格大写（_wait_job 按 AWS 串判终态）。
+    _STATE_MAP = {
+        "Pending": "PENDING",
+        "Submitted": "SUBMITTED",
+        "Running": "RUNNING",
+        "Failed": "FAILED",
+        "Cancelled": "CANCELLED",
+        "CancelPending": "CANCEL_PENDING",
+        "Completed": "COMPLETED",
+    }
 
     def __init__(self, socket_path: str):
         self._sock = socket_path
+        self._chan = None
+        self._s3 = None
+        self._emr = None
 
-    def _todo(self, op):
+    def _stubs(self):
+        if self._chan is None:
+            import grpc
+            from blockx._internal._proxy_grpc import (
+                s3_pb2_grpc,
+                emr_containers_pb2_grpc,
+            )
+            # 文件系统 UDS：unix:<abs-path>（无 authority）
+            self._chan = grpc.insecure_channel(f"unix:{self._sock}")
+            self._s3 = s3_pb2_grpc.S3Stub(self._chan)
+            self._emr = emr_containers_pb2_grpc.EMRContainersStub(self._chan)
+        return self._s3, self._emr
+
+    def resolve_data_file(self, table_name, lo_height, hi_height):
         raise NotImplementedError(
-            f"_ProxyIO.{op} 未实现：等 Go proxy 服务上线 + 约定 UDS 协议后接入。"
-            f"（socket={self._sock!r}）当前请用默认 _LocalIO：不要设 {_PROXY_ENV}。"
+            "proxy 暂无 iceberg/Glue resolve RPC（当前只代理 S3 + EMRContainers）；"
+            "resolve_data_file 待 proxy 增加对应 RPC 后接入。"
         )
 
-    def resolve_data_file(self, *a, **k):
-        self._todo("resolve_data_file")
+    def put_object(self, uri, data):
+        from blockx._internal._proxy_grpc import s3_pb2
+        bucket, key = split_s3_uri(uri)
+        s3, _ = self._stubs()
+        s3.PutObject(s3_pb2.PutObjectRequest(bucket=bucket, key=key, body=data))
 
-    def put_object(self, *a, **k):
-        self._todo("put_object")
+    def list_objects(self, prefix_uri):
+        from blockx._internal._proxy_grpc import s3_pb2
+        bucket, prefix = split_s3_uri(prefix_uri)
+        s3, _ = self._stubs()
+        resp = s3.ListObjects(s3_pb2.ListObjectRequest(bucket=bucket, prefix=prefix))
+        return [f"s3://{bucket}/{o.key}" for o in resp.contents]
 
-    def list_objects(self, *a, **k):
-        self._todo("list_objects")
+    def delete_prefix(self, prefix_uri):
+        from blockx._internal._proxy_grpc import s3_pb2
+        bucket, prefix = split_s3_uri(prefix_uri)
+        s3, _ = self._stubs()
+        resp = s3.ListObjects(s3_pb2.ListObjectRequest(bucket=bucket, prefix=prefix))
+        objs = [s3_pb2.ObjectIdentifier(key=o.key) for o in resp.contents]
+        for i in range(0, len(objs), 1000):
+            batch = objs[i:i + 1000]
+            s3.DeleteObjects(
+                s3_pb2.DeleteObjectsRequest(
+                    bucket=bucket, delete=s3_pb2.Delete(objects=batch)
+                )
+            )
 
-    def delete_prefix(self, *a, **k):
-        self._todo("delete_prefix")
+    def submit_spark_job(self, name, entry_point_uri, args):
+        from blockx._internal._proxy_grpc import emr_containers_pb2 as e
+        _, emr = self._stubs()
+        resp = emr.StartJobRun(
+            e.StartJobRunRequest(
+                name=name,
+                spark_submit_job_driver=e.SparkSubmitJobDriver(
+                    entry_point=entry_point_uri,
+                    entry_point_arguments=list(args),
+                    spark_submit_parameters=_spark_submit_params(),
+                ),
+            )
+        )
+        return resp.id
 
-    def submit_spark_job(self, *a, **k):
-        self._todo("submit_spark_job")
+    def describe_job(self, job_id):
+        from blockx._internal._proxy_grpc import emr_containers_pb2 as e
+        _, emr = self._stubs()
+        jr = emr.DescribeJobRun(e.DescribeJobRunRequest(id=job_id)).job_run
+        state = self._STATE_MAP.get(
+            e.JobRunState.Name(jr.state), e.JobRunState.Name(jr.state).upper()
+        )
+        # FailureReason 枚举无 "none" 值（0=InternalError），仅 FAILED 时才有意义；
+        # CANCELLED/正常态不带它，避免误显 "InternalError"。
+        reason = jr.state_details or ""
+        if state == "FAILED":
+            reason = f"{e.FailureReason.Name(jr.failure_reason)} {reason}".strip()
+        return {"state": state, "reason": reason}
 
-    def describe_job(self, *a, **k):
-        self._todo("describe_job")
-
-    def cancel_job(self, *a, **k):
-        self._todo("cancel_job")
+    def cancel_job(self, job_id):
+        from blockx._internal._proxy_grpc import emr_containers_pb2 as e
+        _, emr = self._stubs()
+        emr.CancelJobRun(e.CancelJobRunRequest(id=job_id))
 
 
 # ── provider 选择（默认 LocalIO；set_io_provider 注入；env 切 ProxyIO） ──
