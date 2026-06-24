@@ -24,7 +24,6 @@ infra 常量沿用已验证的冒烟配方（2026-06-10，job 000000037lh440ok2c
 """
 
 import os
-import re
 import time
 import uuid
 
@@ -57,9 +56,6 @@ def _staging_base() -> str:
 _DEFAULT_SPARK_TIMEOUT = 3600.0  # spark job 等待上限（秒）
 _POLL_INTERVAL = 15.0
 
-_BUNDLE_KEY_RE = re.compile(r"/bundle=(\d+)/[^/]+$")
-
-
 def _wait_job(io, job_id: str, timeout: float) -> None:
     """轮询 spark job 到终态（编排策略，IO 走 io.describe_job / io.cancel_job）。"""
     deadline = time.monotonic() + timeout
@@ -81,25 +77,6 @@ def _wait_job(io, job_id: str, timeout: float) -> None:
                 f"spark filter job {job_id} 超时（>{timeout:.0f}s，state={s}），已发 cancel"
             )
         time.sleep(_POLL_INTERVAL)
-
-
-def _bundle_file_map(uris) -> dict:
-    """spark 输出 uri 列表 → {bundle_number: s3 文件路径}。每 bundle 必须 <=1 个文件。"""
-    found = {}
-    for uri in uris:
-        if not uri.endswith(".parquet"):
-            continue  # _SUCCESS 等
-        m = _BUNDLE_KEY_RE.search(uri)
-        if not m:
-            continue
-        n = int(m.group(1))
-        found.setdefault(n, []).append(uri)
-    multi = {n: fs for n, fs in found.items() if len(fs) > 1}
-    if multi:
-        raise RuntimeError(
-            f"spark 输出每 bundle 应只有 1 个文件（runner repartition 保证），异常：{multi}"
-        )
-    return {n: fs[0] for n, fs in found.items()}
 
 
 def run_spark_filter(config, start_bundle_id: int, end_bundle_id: int, *, timeout=None):
@@ -164,21 +141,23 @@ def run_spark_filter(config, start_bundle_id: int, end_bundle_id: int, *, timeou
         jobs.append((table_name, job_id, output_uri))
 
     wait = float(timeout) if timeout else _DEFAULT_SPARK_TIMEOUT
-    maps = {}
+    # 只记每张被过滤表的产物前缀 <task>/<table>/；逐 bundle 精确 prefix list 在 resolver 里
+    # 按需做（每 bundle 一次、各回 1 个文件），不一次列整目录——后者 >1000 文件要分页。
+    outputs = {}  # table_name -> output_uri
     for table_name, job_id, output_uri in jobs:
         _wait_job(io, job_id, wait)
-        maps[table_name] = _bundle_file_map(io.list_objects(output_uri))
+        outputs[table_name] = output_uri
 
     stripped_sources = []
     for s in sources:
         ns = dict(s)
         t = ns.get("table")
-        if (getattr(t, "name", t) or "") in maps:
+        if (getattr(t, "name", t) or "") in outputs:
             ns.pop("operator", None)
         stripped_sources.append(ns)
     stripped = type(config)(triggerSources=stripped_sources)
 
-    resolver = _make_resolver(maps)
+    resolver = _make_resolver(outputs)
 
     def cleanup():
         io.delete_prefix(f"{task_prefix_uri}/")
@@ -188,19 +167,39 @@ def run_spark_filter(config, start_bundle_id: int, end_bundle_id: int, *, timeou
     return stripped, resolver
 
 
-def _make_resolver(maps: dict):
-    """spark 产物映射 → bundleBucket resolver（拆出来便于单测）。
+def _resolve_bundle_output(output_uri: str, number: int) -> str:
+    """逐 bundle 精确 prefix list spark 产物，返回该 bundle 的唯一 parquet（无则 NO_BUNDLE_FILE）。
 
-    被过滤表：命中 → spark 产物文件；缺失（过滤后 0 行，spark 不建空分区目录）→
-    NO_BUNDLE_FILE，当空 bundle 提交。未被过滤的表照旧 iceberg 解析（iceberg 0 文件
-    也返回 NO_BUNDLE_FILE）。
+    prefix 精确到 <output>/bundle=N/（带尾 /，普通 S3 纯字符串前缀匹配，不会误中 bundle=N0…），
+    每次只回该 bundle 的 1 个文件——故无需分页（一次 list 永远 <=1000）。spark 过滤后 0 行的
+    bundle 不建分区目录 → list 空 → NO_BUNDLE_FILE（当空 bundle 提交，不报错）。
+    """
+    prefix = f"{output_uri.rstrip('/')}/bundle={number}/"
+    files = [u for u in current_io().list_objects(prefix) if u.endswith(".parquet")]
+    if not files:
+        return NO_BUNDLE_FILE
+    if len(files) > 1:
+        raise RuntimeError(
+            f"spark 输出 bundle={number} 应只 1 个 parquet（runner repartition 保证），"
+            f"实得 {len(files)}：{files}"
+        )
+    return files[0]
+
+
+def _make_resolver(outputs: dict):
+    """spark 产物前缀映射 → bundleBucket resolver（拆出来便于单测）。
+
+    被过滤表：逐 bundle 精确 list 其产物前缀 → 命中那 1 个 parquet；缺失（过滤后 0 行，
+    spark 不建空分区目录）→ NO_BUNDLE_FILE，当空 bundle 提交。未被过滤的表照旧 iceberg
+    解析（iceberg 0 文件也返回 NO_BUNDLE_FILE）。
     组长定调：没文件就当没数据、不报错——所以这里不再区分「真空」vs「未同步」，
     一律 NO_BUNDLE_FILE；真正回填不存在的 block 由 blockdb 写入时自己报错。
     """
 
     def resolver(table_name, number):
-        if table_name in maps:
-            return maps[table_name].get(number) or NO_BUNDLE_FILE
+        output_uri = outputs.get(table_name)
+        if output_uri is not None:
+            return _resolve_bundle_output(output_uri, number)
         # 未被 spark 过滤的表照旧走 iceberg 解析；经 SDK 侧 io.resolve_bundle_file
         # （它负责 bundle→高度区间换算后再调 IO 边界的 resolve_data_file）
         from blockx._internal import io as _io
