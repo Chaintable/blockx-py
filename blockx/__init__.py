@@ -5,6 +5,13 @@
 `function` 模块保持暴露：worker 函数体内用 `function.call(...)` 同步子调用。
 """
 
+from importlib.metadata import version as _pkg_version, PackageNotFoundError
+
+try:
+    __version__ = _pkg_version("blockx-py")
+except PackageNotFoundError:  # 源码树里没装时（未 build）
+    __version__ = "0+unknown"
+
 from blockx._call_config import (
     BlockTableCallConfig,
     CallListCallConfig,
@@ -23,6 +30,7 @@ from blockx._backfill import backfill_block_bundles, BackfillSummary
 from blockx._bundle import bundle_height_range
 
 __all__ = [
+    "__version__",
     "BlockTableCallConfig",
     "CallListCallConfig",
     "BlockBundleCallConfig",
