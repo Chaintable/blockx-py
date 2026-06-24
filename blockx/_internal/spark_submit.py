@@ -39,7 +39,18 @@ from blockx._internal.spark_query import build_bundle_query, spark_table_identif
 # 编排：决定过滤哪些源、拼 SQL、布局输出路径、解析 bundle→文件映射、轮询策略、resolver。
 
 _STAGING_ENV = "BLOCKX_SPARK_STAGING"
-_DEFAULT_STAGING = "s3://chaintable-emr/spark_staging"
+# spark 过滤产物的临时落地桶，按环境切（与 iceberg namespace / endpoint 同一开关）。
+# prod 写 chaintable-datalake-prod（prod 数据留在 prod 桶），dev 写 chaintable-emr。
+# 注：prod 桶的 spark_staging/ 需 ① EMR 执行角色有写权限 ② 配 1 天 lifecycle 兜底。
+_STAGING_BY_ENV = {
+    "prod": "s3://chaintable-datalake-prod/spark_staging",
+    "dev": "s3://chaintable-emr/spark_staging",
+}
+
+
+def _staging_base() -> str:
+    from blockx._env import blockx_env
+    return os.environ.get(_STAGING_ENV) or _STAGING_BY_ENV[blockx_env()]
 
 _DEFAULT_SPARK_TIMEOUT = 3600.0  # spark job 等待上限（秒）
 _POLL_INTERVAL = 15.0
@@ -122,7 +133,7 @@ def run_spark_filter(config, start_bundle_id: int, end_bundle_id: int, *, timeou
     lo = bundle_height_range(start_bundle_id)[0]
     hi = bundle_height_range(end_bundle_id)[1]
 
-    staging = os.environ.get(_STAGING_ENV, _DEFAULT_STAGING).rstrip("/")
+    staging = _staging_base().rstrip("/")
     task_id = f"bundlebf-{uuid.uuid4().hex[:12]}"
     task_prefix_uri = f"{staging}/{task_id}"
     _split_s3(task_prefix_uri)  # 早失败：staging 必须是合法 s3:// uri

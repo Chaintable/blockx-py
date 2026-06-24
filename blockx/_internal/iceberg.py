@@ -13,8 +13,12 @@ min/max 统计裁剪，正好命中该 bundle 的那一个文件。
 凭证。配置（都有默认值 / 可从 env 推导）：
   catalog 别名 : env BLOCKX_ICEBERG_CATALOG，默认 "lakehouse"（Glue 下只是本地别名）
   region       : env BLOCKX_ICEBERG_REGION / AWS_DEFAULT_REGION，默认 "ap-northeast-1"
-  namespace    : env BLOCKX_ICEBERG_NAMESPACE，或从 BLOCKX_BUNDLE_BUCKET 末段推导
-                 （如 s3://chaintable-emr/warehouse/chaintable_dev → chaintable_dev）
+  namespace    : env BLOCKX_ICEBERG_NAMESPACE > 从 BLOCKX_BUNDLE_BUCKET 末段推导 >
+                 按环境默认（prod=chaintable_prod / dev=chaintable_dev，见 blockx/_env.py：
+                 默认 prod，BLOCKX_ENV/CHAINTABLE_ENV=dev 切 dev，与 endpoint 同步）。
+                 catalog/region prod 与 dev 一致 —— 表的 S3 位置（prod 在
+                 chaintable-datalake-prod、dev 在 chaintable-emr）由 Glue 内部记录，
+                 resolve 不需要知道桶，只认 namespace。
 
 依赖：pyiceberg[glue] + s3fs（懒导入；未装时给清晰报错）。
 """
@@ -32,13 +36,20 @@ _BUCKET_ENV = "BLOCKX_BUNDLE_BUCKET"
 _DEFAULT_CATALOG = "lakehouse"
 _DEFAULT_REGION = "ap-northeast-1"
 
+# 按环境的 Glue namespace 默认（与 endpoint 同一个 BLOCKX_ENV/CHAINTABLE_ENV 开关）。
+_NAMESPACE_BY_ENV = {"prod": "chaintable_prod", "dev": "chaintable_dev"}
+
 
 def _default_namespace() -> str:
+    # 优先级：显式 BLOCKX_ICEBERG_NAMESPACE > BLOCKX_BUNDLE_BUCKET 末段 > 环境默认（prod/dev）。
     ns = os.environ.get(_NAMESPACE_ENV)
     if ns:
         return ns
     base = os.environ.get(_BUCKET_ENV, "").rstrip("/")
-    return base.rsplit("/", 1)[-1] if base else ""
+    if base:
+        return base.rsplit("/", 1)[-1]
+    from blockx._env import blockx_env
+    return _NAMESPACE_BY_ENV[blockx_env()]
 
 
 @lru_cache(maxsize=None)
