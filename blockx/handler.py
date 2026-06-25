@@ -18,6 +18,56 @@ def _env_debug() -> bool:
     return os.environ.get("BLOCKDB_DEBUG", "").lower() in ("1", "true", "yes", "on")
 
 
+# condition.policy 别名 → wire 枚举值（PascalCase，对齐后端）。
+# 接受裸的 UpdateIfSmaller / UpdateIfLarger，也接受与 blockdb-py
+# upsert_rows(condition=("col","if_smaller")) 一致的 if_smaller / smaller 写法。
+_POLICY_ALIASES = {
+    "updateifsmaller": "UpdateIfSmaller",
+    "ifsmaller": "UpdateIfSmaller",
+    "smaller": "UpdateIfSmaller",
+    "updateiflarger": "UpdateIfLarger",
+    "iflarger": "UpdateIfLarger",
+    "larger": "UpdateIfLarger",
+}
+
+
+def _normalize_policy(policy) -> str:
+    key = "".join(ch for ch in str(policy).lower() if ch.isalnum())
+    if key not in _POLICY_ALIASES:
+        raise ValueError(
+            "condition.policy 只能是 UpdateIfSmaller / UpdateIfLarger"
+            f"（或别名 if_smaller / if_larger），收到 {policy!r}"
+        )
+    return _POLICY_ALIASES[key]
+
+
+def _normalize_condition(condition):
+    """condition → {"column", "policy"} | None。
+
+    接受三种写法：
+      - None                      → None（wire 里完全没有 condition 字段）
+      - (column, policy)           tuple / list
+      - {"column":.., "policy":..} dict
+    """
+    if condition is None:
+        return None
+    if isinstance(condition, dict):
+        column = condition.get("column")
+        policy = condition.get("policy")
+    elif isinstance(condition, (tuple, list)) and len(condition) == 2:
+        column, policy = condition
+    else:
+        raise ValueError(
+            "condition 需为 (column, policy) 或 {'column':.., 'policy':..}，"
+            f"收到 {condition!r}"
+        )
+    if not column:
+        raise ValueError("condition.column 不能为空")
+    if column == "id":
+        raise ValueError("condition.column 不能是主键 'id'")
+    return {"column": column, "policy": _normalize_policy(policy)}
+
+
 class BlockWriteHandler:
     def __init__(self, targetTable=None, block=None, debug=None):
         self.targetTable = getattr(targetTable, "name", targetTable) if targetTable else ""
@@ -55,3 +105,47 @@ class ReturnValueResultHandler:
 
     def to_proto_type(self) -> str:
         return "ReturnValueResultHandler"
+
+
+class TableUpsertsResultHandler:
+    """对应 task resultHandler.type = "TableUpsertsResultHandler"。
+
+    异步批量把 function 返回的 dict upsert 进一张【普通表（L1）】——补齐
+    trigger 是 block table、目标是普通表的链路（BlockWriteHandler 只能写
+    block table / L2，写不了 L1）。
+
+    wire schema：
+        {"targetTable": str,
+         "condition"?: {"column": str, "policy": "UpdateIfSmaller"|"UpdateIfLarger"}}
+
+    condition 可选：
+      - 不传 → wire 里完全没有 condition 字段，普通 upsert（按 id 覆盖）。
+      - 传了 → 条件更新：只有新值在该列上比库里现存值更小 / 更大才覆盖，
+        天然适配乱序 / 重放写入的幂等（与 blockdb-py
+        upsert_rows(condition=("col","if_smaller")) 同一套语义）。
+
+    condition 写法（任选其一，policy 大小写 / if_ 前缀都兼容）：
+        condition=("ts", "UpdateIfSmaller")
+        condition=("ts", "if_smaller")
+        condition={"column": "ts", "policy": "UpdateIfLarger"}
+    """
+
+    def __init__(self, targetTable=None, condition=None, debug=None):
+        self.targetTable = getattr(targetTable, "name", targetTable) if targetTable else ""
+        # 构造时即规整 + 校验，错误尽早暴露在用户的建表代码里
+        self.condition = _normalize_condition(condition)
+        self.debug = _env_debug() if debug is None else bool(debug)
+
+    def to_dict(self) -> dict:
+        d = {"targetTable": self.targetTable}
+        if self.condition is not None:
+            d["condition"] = dict(self.condition)
+        if self.debug:
+            d["debug"] = True
+        return d
+
+    def to_proto_config(self) -> bytes:
+        return _json_dumps(self.to_dict())
+
+    def to_proto_type(self) -> str:
+        return "TableUpsertsResultHandler"

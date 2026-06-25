@@ -12,6 +12,7 @@ from blockx import (
     CallListCallConfig,
     BlockWriteHandler,
     ReturnValueResultHandler,
+    TableUpsertsResultHandler,
     TaskBuilder,
     Task,
     TaskResult,
@@ -120,6 +121,44 @@ from blockx import ReturnValueResultHandler
 
 ---
 
+## `TableUpsertsResultHandler` — 写普通表（L1）结果处理器
+
+```python
+from blockx import TableUpsertsResultHandler
+```
+
+把 function 返回的 dict 异步批量 upsert 进一张**普通表（L1）**。补齐 trigger 是 block table、
+目标是普通表的链路（`BlockWriteHandler` 只能写 block table / L2）。不需要 `block`。
+
+### `TableUpsertsResultHandler(targetTable=None, condition=None, debug=None)`
+
+| 参数 | 类型 | 说明 |
+|------|------|------|
+| `targetTable` | `str \| Table` | 写入目标普通表名 |
+| `condition` | `tuple \| dict \| None` | 可选条件更新策略；不传则普通 upsert（按 id 覆盖） |
+| `debug` | `bool \| None` | 调试开关（None 时读 `BLOCKDB_DEBUG` 环境变量） |
+
+**`condition` 写法**（任选其一）：
+
+```python
+condition=("first_seen_at", "UpdateIfSmaller")            # tuple
+condition={"column": "first_seen_at", "policy": "UpdateIfLarger"}  # dict
+```
+
+- policy 取 `UpdateIfSmaller` / `UpdateIfLarger`；兼容 `if_smaller` / `if_larger` / `smaller` / `larger`。
+- 列不能为空、不能是主键 `id`；非法值在**构造时**即抛 `ValueError`。
+- 序列化时 `condition` 仅在传了的情况下出现在 wire JSON 里（不传则字段完全缺席）。
+
+### 方法
+
+| 方法 | 返回 | 说明 |
+|------|------|------|
+| `to_dict()` | `dict` | 序列化：`{"targetTable", "condition"?}` |
+| `to_proto_config()` | `bytes` | JSON bytes |
+| `to_proto_type()` | `str` | 返回 `"TableUpsertsResultHandler"` |
+
+---
+
 ## `TaskBuilder` / `Task` — 任务构造与提交
 
 ```python
@@ -136,7 +175,7 @@ from blockx import TaskBuilder, Task
 |------|------|------|
 | `task_id` | `str` | 内部生成的 uuid（每次 build 全新） |
 | `call_config` | `BlockTableCallConfig \| CallListCallConfig` | 调用配置 |
-| `handler` | `BlockWriteHandler \| ReturnValueResultHandler` | 结果处理器 |
+| `handler` | `BlockWriteHandler \| TableUpsertsResultHandler \| ReturnValueResultHandler` | 结果处理器 |
 
 ### `Task.submit(...)` → `TaskResult`
 
@@ -226,7 +265,7 @@ from blockx import callFunction
 |------|------|------|
 | 输入 | `Subscribe.listen()` 推区块 | `blockdb.scan()` 拉历史数据 |
 | CallConfig | `BlockTableCallConfig` | `CallListCallConfig` |
-| Handler | `BlockWriteHandler` | `BlockWriteHandler` 或 `ReturnValueResultHandler` |
+| Handler | `BlockWriteHandler`（写 L2）/ `TableUpsertsResultHandler`（写 L1） | `BlockWriteHandler` 或 `ReturnValueResultHandler` |
 | 单 task 触发 | 一个 block | 一段 callList |
 | 并发 | 单流按 block 顺序 | ThreadPool 多 task 并行 |
 
