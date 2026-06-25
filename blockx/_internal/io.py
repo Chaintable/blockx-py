@@ -219,13 +219,11 @@ class _LocalIO(BundleIO):
 class _ProxyIO(BundleIO):
     """经 UDS 打到 Go proxy 服务（emulator-proxy）的 gRPC 客户端。
 
-    proxy 暴露两个 gRPC service：S3（put/list/delete）、EMRContainers（start/describe/
-    cancel）。部署配置都在 proxy 侧（bucket 经 s3:// uri 传，EMR cluster/role/image/log 由
-    proxy 硬编码），SDK 只发每调用数据 + spark_submit_parameters（含 iceberg --packages，
-    proxy 原样转发）。方法签名与 _LocalIO 完全一致，业务侧切换零改动。
-
-    注：proxy 暂无 iceberg/Glue 解析 RPC，故 resolve_data_file 未实现（未来 proxy 加 RPC
-    后接入）；当前 proxy 路径只覆盖 spark 预过滤（put/submit/describe/list/delete）。
+    proxy 暴露三个 gRPC service：S3（put/list/delete）、EMRContainers（start/describe/
+    cancel）、Glue（ResolveDataFiles）。部署配置都在 proxy 侧（bucket 经 s3:// uri 传，EMR
+    cluster/role/image/log 硬编码，iceberg namespace 经 ICEBERG_NAMESPACE 启动配置），SDK
+    只发每调用数据 + spark_submit_parameters（含 iceberg --packages，proxy 原样转发）。方法
+    签名与 _LocalIO 完全一致，业务侧切换零改动——7 个 op 全覆盖。
     """
 
     # proxy JobRunState 枚举名 → AWS 风格大写（_wait_job 按 AWS 串判终态）。
@@ -244,6 +242,7 @@ class _ProxyIO(BundleIO):
         self._chan = None
         self._s3 = None
         self._emr = None
+        self._glue = None
 
     def _stubs(self):
         if self._chan is None:
@@ -251,18 +250,38 @@ class _ProxyIO(BundleIO):
             from blockx._internal._proxy_grpc import (
                 s3_pb2_grpc,
                 emr_containers_pb2_grpc,
+                glue_pb2_grpc,
             )
             # 文件系统 UDS：unix:<abs-path>（无 authority）
             self._chan = grpc.insecure_channel(f"unix:{self._sock}")
             self._s3 = s3_pb2_grpc.S3Stub(self._chan)
             self._emr = emr_containers_pb2_grpc.EMRContainersStub(self._chan)
+            self._glue = glue_pb2_grpc.GlueStub(self._chan)
         return self._s3, self._emr
 
     def resolve_data_file(self, table_name, lo_height, hi_height):
-        raise NotImplementedError(
-            "proxy 暂无 iceberg/Glue resolve RPC（当前只代理 S3 + EMRContainers）；"
-            "resolve_data_file 待 proxy 增加对应 RPC 后接入。"
+        # proxy 侧 Glue.ResolveDataFiles = _load_table + scan(block_height 区间).plan_files()，
+        # 回 file_paths 列表；0/1/>1 的语义判定在 SDK 这边（与 _LocalIO/iceberg.py 一致）。
+        # namespace 是 proxy 启动配置（ICEBERG_NAMESPACE），不经 wire 传。
+        from blockx._internal._proxy_grpc import glue_pb2
+        from blockx._bundle import NO_BUNDLE_FILE
+        self._stubs()
+        resp = self._glue.ResolveDataFiles(
+            glue_pb2.ResolveDataFilesRequest(
+                table_name=table_name,
+                low_block_height=lo_height,
+                high_block_height=hi_height,
+            )
         )
+        files = list(resp.file_paths)
+        if not files:
+            return NO_BUNDLE_FILE  # 没文件 = 空 bundle，后端空写
+        if len(files) > 1:
+            raise RuntimeError(
+                f"{table_name} 高度区间 [{lo_height}, {hi_height}] 单 snapshot 应只 1 个 live "
+                f"data 文件，实得 {len(files)}：{files}"
+            )
+        return files[0]
 
     def put_object(self, uri, data):
         from blockx._internal._proxy_grpc import s3_pb2
