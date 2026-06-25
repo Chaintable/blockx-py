@@ -8,7 +8,11 @@ except PackageNotFoundError:  # 源码树里没装时（未 build）
     __version__ = "0+unknown"
 
 from blockx.call_config import BlockTableCallConfig, CallListCallConfig
-from blockx.handler import BlockWriteHandler, ReturnValueResultHandler
+from blockx.handler import (
+    BlockWriteHandler,
+    ReturnValueResultHandler,
+    TableUpsertsResultHandler,
+)
 from blockx.task import TaskBuilder, Task, TaskResult
 from blockx.function import Function
 
@@ -18,6 +22,7 @@ __all__ = [
     "CallListCallConfig",
     "BlockWriteHandler",
     "ReturnValueResultHandler",
+    "TableUpsertsResultHandler",
     "TaskBuilder",
     "Task",
     "TaskResult",
