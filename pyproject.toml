@@ -22,18 +22,26 @@ dependencies = [
     "grpcio>=1.68.0",
     "grpcio-tools>=1.68.0",
     "protobuf>=5.29.0",
-    "pyiceberg[glue]>=0.7.0",
-    "s3fs>=2024.0.0",
 ]
 
 [project.optional-dependencies]
-# 兼容旧安装命令；bundle resolver 依赖已进入默认 dependencies。
+# 仅本地直连 Glue/Iceberg 解析 bundle 文件时需要；proxy 模式不需要。
 iceberg = [
+    "pyiceberg[glue]>=0.7.0",
+    "s3fs>=2024.0.0",
 ]
+# 兼容按功能名安装本地 bundle resolver 的命令。
 bundle = [
+    "pyiceberg[glue]>=0.7.0",
+    "s3fs>=2024.0.0",
 ]
-# Phase 2 spark 预过滤（blockx/spark_submit.py）：提交 EMR-on-EKS + 读写 staging
+# 仅本地提交 Phase 2 spark 预过滤任务时需要；proxy 模式不需要。
 spark = [
+    "boto3>=1.28",
+]
+local-bundle = [
+    "pyiceberg[glue]>=0.7.0",
+    "s3fs>=2024.0.0",
     "boto3>=1.28",
 ]
 
