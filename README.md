@@ -5,7 +5,7 @@ ChainTable blockX Python SDK —— 任务层。
 ## 包
 
 - `blockx/` —— 用户 API：`BlockTableCallConfig` / `BlockWriteHandler` /
-  `TaskBuilder` / `Task` / `TaskResult` / `Function`
+  `TableUpsertsResultHandler` / `TaskBuilder` / `Task` / `TaskResult` / `Function`
 - `blockx/_grpc_client/` —— 内部 gRPC 客户端（Coordinator + Worker），用户一般不直接 import
 
 ## 安装
@@ -94,6 +94,35 @@ for table_id, block in sub.listen():
 `task.submit()` 走完整流程：`Coordinator.ReserveWorkerSlot` → `Worker.SubmitTask` →
 `Worker.WatchTasks`（兜底 `GetTaskResult` 轮询）。`task_id` 由 SDK 内部 uuid 生成，
 用户不需要也不能传。
+
+§1.2 写入【普通表（L1）】：`TableUpsertsResultHandler`
+
+`BlockWriteHandler` 只能写 block table（L2）。当 trigger 是 block table、但目标是一张
+**普通表**时，换用 `TableUpsertsResultHandler`——把函数返回的 dict 异步批量 upsert 进 L1 表。
+它不需要 `block`（L1 写入没有区块上下文），只填 `targetTable`：
+
+```python
+from blockx import BlockTableCallConfig, TableUpsertsResultHandler, TaskBuilder
+
+# 普通 upsert：按主键 id 覆盖
+handler = TableUpsertsResultHandler(targetTable='token.token_transfer.eth')
+```
+
+**可选的条件更新（`condition`）**——只有新值在某列上比库里现存值更小 / 更大才覆盖，
+乱序 / 重放写入下天然幂等（与 `blockdb-py` 的 `upsert_rows(condition=...)` 同一套语义）：
+
+```python
+# 只保留更早的 first_seen_at：晚到的更大时间戳不会覆盖
+handler = TableUpsertsResultHandler(
+    targetTable='token.token_transfer.eth',
+    condition=('first_seen_at', 'UpdateIfSmaller'),   # 或 'UpdateIfLarger'
+)
+```
+
+- `condition` **可选**：不传则 wire 里完全没有这个字段，就是普通 upsert。
+- policy 取 `UpdateIfSmaller` / `UpdateIfLarger`；也兼容 `if_smaller` / `if_larger` / `smaller` / `larger` 等写法。
+- `condition` 列不能为空、不能是主键 `id`，非法值在构造 handler 时立即报错。
+- 整条任务的搭法和 §1.1 完全一样，只是把 handler 从 `BlockWriteHandler` 换成 `TableUpsertsResultHandler`。
 
 ## 已知约束 / 注意事项
 

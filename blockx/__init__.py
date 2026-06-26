@@ -23,6 +23,7 @@ from blockx._handler import (
     ReturnValueResultHandler,
     BlockBundleWriteResultHandler,
     BlockBundleWriteResultHandlerTemplate,
+    TableUpsertsResultHandler,
 )
 from blockx._task import TaskBuilder, Task, TaskResult
 from blockx.function import Function
@@ -39,6 +40,7 @@ __all__ = [
     "ReturnValueResultHandler",
     "BlockBundleWriteResultHandler",
     "BlockBundleWriteResultHandlerTemplate",
+    "TableUpsertsResultHandler",
     "TaskBuilder",
     "Task",
     "TaskResult",
