@@ -27,13 +27,13 @@ MAX_FAILURE_DETAIL_LINES = 5
 
 
 def _default_progress(done: int, total: int, bundle_id: int, ok: bool) -> None:
-    """默认进度：约每 1%（至少每个）打一行到 stderr。
+    """默认进度：约每 1%（至少每个）打一行到 stdout。
 
     用换行而非 \\r —— notebook 输出单元对 \\r 覆盖支持不一致，逐行更稳。最多 ~100 行。
     """
     step = max(1, total // 100)
     if done == total or done % step == 0:
-        print(f"[backfill] 已完成 {done}/{total} bundle", file=sys.stderr, flush=True)
+        print(f"[backfill] 已完成 {done}/{total} bundle", flush=True)
 
 
 def _config_has_operator(config) -> bool:
@@ -171,8 +171,8 @@ def backfill_block_bundles(
                   resolver 把被过滤的表映射到 spark 输出文件 / "NO_BUNDLE_FILE"。None 时懒导入
                   blockx.spark_submit.run_spark_filter。
         progress: 进度回调。大区间（成百上千 bundle）回填耗时长，默认会打印进度避免“干等”：
-                  - None（默认）：打印简明进度到 stderr —— spark 预过滤阶段标记 + 每完成约 1%
-                    的 bundle 计数；spark job 状态另由 spark_submit 打到 stderr。
+                  - None（默认）：打印简明进度到 stdout —— spark 预过滤阶段标记 + 每完成约 1%
+                    的 bundle 计数；spark job 状态另由 spark_submit 打到 stdout。
                   - callable：每个 bundle 完成时调用 progress(done, total, bundle_id, ok)，
                     自行决定如何显示（此时不打默认 bundle 进度行）。
                   - 想静默：传 progress=lambda *a: None。
@@ -197,7 +197,7 @@ def backfill_block_bundles(
             print(
                 f"[backfill] spark 预过滤 {bundle_count} 个 bundle"
                 f"（{start_bundle_id}-{end_bundle_id}），提交 EMR job 并等待完成…",
-                file=sys.stderr, flush=True,
+                flush=True,
             )
         runner = _resolve_spark_runner(spark_runner)
         new_config, new_resolver = runner(
