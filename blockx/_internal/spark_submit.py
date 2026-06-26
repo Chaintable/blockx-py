@@ -60,7 +60,7 @@ _POLL_INTERVAL = 15.0
 def _wait_job(io, job_id: str, timeout: float) -> None:
     """轮询 spark job 到终态（编排策略，IO 走 io.describe_job / io.cancel_job）。
 
-    每轮把状态打到 stderr（spark 是整条回填里最长的一段静默，几分钟级别），让用户能看到
+    每轮把状态打到 stdout（spark 是整条回填里最长的一段静默，几分钟级别），让用户能看到
     进度；状态没变就不重复刷，只在变化时打一行。
     """
     deadline = time.monotonic() + timeout
@@ -75,7 +75,7 @@ def _wait_job(io, job_id: str, timeout: float) -> None:
         if s != last_state or polls % 4 == 0:
             print(
                 f"[backfill] spark job {job_id}: {s}（已等 {time.monotonic() - t0:.0f}s）",
-                file=sys.stderr, flush=True,
+                flush=True,
             )
             last_state = s
         if s == "COMPLETED":
@@ -157,7 +157,7 @@ def run_spark_filter(config, start_bundle_id: int, end_bundle_id: int, *, timeou
         print(
             f"[backfill] spark 预过滤 {table_name}（bundle {start_bundle_id}-{end_bundle_id}）"
             f"：job {job_id} 已提交，等待完成…",
-            file=sys.stderr, flush=True,
+            flush=True,
         )
         jobs.append((table_name, job_id, output_uri))
 
