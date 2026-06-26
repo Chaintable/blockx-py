@@ -20,7 +20,7 @@ min/max 统计裁剪，正好命中该 bundle 的那一个文件。
                  chaintable-datalake-prod、dev 在 chaintable-emr）由 Glue 内部记录，
                  resolve 不需要知道桶，只认 namespace。
 
-依赖：pyiceberg[glue] + s3fs（懒导入；未装时给清晰报错）。
+依赖：pyiceberg[glue] + s3fs（默认随 blockx-py 安装；异常环境下给清晰报错）。
 """
 
 import os
@@ -57,12 +57,17 @@ def _load_table(namespace: str, table_name: str, catalog: str, region: str):
     try:
         from pyiceberg.catalog import load_catalog
     except ImportError as e:  # pragma: no cover - 环境缺依赖时的提示
-        raise RuntimeError(
-            "需要 pyiceberg 解析 bundle 文件：pip install 'pyiceberg[glue]' s3fs"
-        ) from e
+        raise _missing_pyiceberg_error() from e
     cat = load_catalog(catalog, **{"type": "glue", "glue.region": region})
     # 表名带点（chaintable.block.eth），iceberg identifier 必须用 tuple 传，避免按点拆分
     return cat.load_table((namespace, table_name))
+
+
+def _missing_pyiceberg_error() -> RuntimeError:
+    return RuntimeError(
+        "需要 pyiceberg 解析 bundle 文件：请升级/重装 blockx-py，"
+        "或手动安装 pip install 'pyiceberg[glue]' s3fs"
+    )
 
 
 def resolve_data_file(
@@ -99,7 +104,10 @@ def resolve_data_file(
         or _DEFAULT_REGION
     )
 
-    from pyiceberg.expressions import And, GreaterThanOrEqual, LessThanOrEqual
+    try:
+        from pyiceberg.expressions import And, GreaterThanOrEqual, LessThanOrEqual
+    except ImportError as e:  # pragma: no cover - 环境缺依赖时的提示
+        raise _missing_pyiceberg_error() from e
 
     tbl = _load_table(namespace, table_name, catalog, region)
     expr = And(

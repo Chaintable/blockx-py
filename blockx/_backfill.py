@@ -22,6 +22,7 @@ from blockx._task import TaskBuilder
 DEFAULT_CONCURRENCY = 10
 DEFAULT_RETRY = 2
 DEFAULT_SPARK_THRESHOLD = 1000  # bundle 数 >= 此值 且有 operator 时，走 spark 预过滤
+MAX_FAILURE_DETAIL_LINES = 5
 
 
 def _config_has_operator(config) -> bool:
@@ -45,6 +46,19 @@ def _resolve_spark_runner(spark_runner):
 
 
 @dataclass
+class BackfillFailure:
+    """单个 bundle 的失败明细。"""
+
+    bundle_id: int
+    code: str
+    message: str = ""
+
+    def __str__(self) -> str:
+        msg = f": {self.message}" if self.message else ""
+        return f"bundle {self.bundle_id}: {self.code}{msg}"
+
+
+@dataclass
 class BackfillSummary:
     """backfill_block_bundles 的汇总结果。"""
 
@@ -53,6 +67,7 @@ class BackfillSummary:
     failed: int = 0
     failed_bundles: List[int] = field(default_factory=list)
     failure_codes: Counter = field(default_factory=Counter)
+    failure_details: List[BackfillFailure] = field(default_factory=list)
     wall_seconds: float = 0.0
 
     @property
@@ -71,6 +86,14 @@ class BackfillSummary:
             shown = self.failed_bundles[:20]
             more = "" if len(self.failed_bundles) <= 20 else f" ...(+{len(self.failed_bundles) - 20})"
             lines.append(f"  失败 bundle = {shown}{more}")
+            if self.failure_details:
+                lines.append("  失败详情样例:")
+                for detail in self.failure_details[:MAX_FAILURE_DETAIL_LINES]:
+                    lines.append(f"    - {detail}")
+                if len(self.failure_details) > MAX_FAILURE_DETAIL_LINES:
+                    lines.append(
+                        f"    ...(+{len(self.failure_details) - MAX_FAILURE_DETAIL_LINES})"
+                    )
         lines.append("=" * 56)
         return "\n".join(lines)
 
@@ -83,6 +106,7 @@ def _run_one(bundle_id, config, handler, resolver, retry, timeout):
     解析放进 worker 线程，让多 bundle 的 iceberg 解析也并发。
     """
     last_code = "UNKNOWN"
+    last_message = ""
     for _ in range(retry + 1):
         try:
             call_config = config.for_bundle(bundle_id, resolver=resolver)
@@ -90,11 +114,17 @@ def _run_one(bundle_id, config, handler, resolver, retry, timeout):
             task = TaskBuilder.build(call_config=call_config, handler=result_handler)
             result = task.submit(timeout=timeout)
             if bool(result.task_result.success):
-                return (bundle_id, True, None)
+                return (bundle_id, True, None, "")
             last_code = getattr(result.task_result, "failure_code", "") or "UNKNOWN"
+            last_message = (
+                getattr(result.task_result, "failure_message", "")
+                or getattr(result.task_result, "message", "")
+                or ""
+            )
         except Exception as e:  # noqa: BLE001 —— 解析/提交任意异常都计入失败码，继续重试
             last_code = f"EXC:{type(e).__name__}"
-    return (bundle_id, False, last_code)
+            last_message = str(e)
+    return (bundle_id, False, last_code, last_message)
 
 
 def backfill_block_bundles(
@@ -164,13 +194,16 @@ def backfill_block_bundles(
                 for n in bundle_ids
             ]
             for fut in as_completed(futs):
-                bundle_id, ok, code = fut.result()
+                bundle_id, ok, code, message = fut.result()
                 if ok:
                     summary.succeeded += 1
                 else:
                     summary.failed += 1
                     summary.failed_bundles.append(bundle_id)
                     summary.failure_codes[code] += 1
+                    summary.failure_details.append(
+                        BackfillFailure(bundle_id, code, message)
+                    )
     finally:
         # spark staging 目录在全部 task 提交完后即可删（lifecycle 1 天兜底崩溃情形）
         if cleanup is not None:
@@ -181,4 +214,5 @@ def backfill_block_bundles(
 
     summary.wall_seconds = time.monotonic() - t0
     summary.failed_bundles.sort()
+    summary.failure_details.sort(key=lambda d: d.bundle_id)
     return summary
