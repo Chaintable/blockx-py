@@ -53,7 +53,7 @@ _ICEBERG_PACKAGES = (
 # 切到 proxy 实现的 env；不设则用 LocalIO。
 # 故意与 blockdb 的 PROXY_SOCKET_PATH 分开：blockdb 走 gRPC-over-UDS 方法转发，bundle
 # 这层是「操作级」RPC，避免设了 blockdb 代理就误切到 bundle IO proxy。
-_PROXY_ENV = "BLOCKX_BUNDLE_IO_PROXY"
+_PROXY_ENV = "PROXY_SOCKET_PATH"
 
 
 def split_s3_uri(uri: str):
