@@ -108,12 +108,11 @@ source 选块方式：用 `filter_rows` 拿一个已存在的 block（`block_hei
 用户写的代码：
 
 ```python
-from blockdb import BlockTable, Column
-from blockdb.operator import filter as op_filter
+from blockdb import BlockTable, Column, Operator
 from blockx import BlockTableCallConfig, BlockWriteHandler, TaskBuilder
 
 src = BlockTable("chaintable.trace.eth")
-operator = op_filter(Column('value') > 0)        # → substrait AST
+operator = Operator().filter(Column('value') > 0)        # → substrait AST
 
 cc = BlockTableCallConfig(block=block, triggerSources=[
     dict(table=src,
@@ -184,11 +183,10 @@ assert result.task_result.success
 用户写的代码（与 2A 同结构，只换 operator）：
 
 ```python
-from blockdb import BlockTable, Column
-from blockdb.operator import deduplicate
+from blockdb import BlockTable, Column, Operator
 
 src = BlockTable("chaintable.trace.eth")
-operator = deduplicate(Column('block_id'))       # 同 block 的行 block_id 全相同 → 留 1 行
+operator = Operator().deduplicate(Column('block_id'))    # 同 block 的行 block_id 全相同 → 留 1 行
 
 cc = BlockTableCallConfig(block=block, triggerSources=[
     dict(table=src,

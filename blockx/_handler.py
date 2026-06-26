@@ -11,7 +11,7 @@ debug 解析：显式 True/False 优先；未传（None）时读 env `BLOCKDB_DE
 
 import os
 
-from blockx.call_config import _block_to_dict, _json_dumps
+from blockx._call_config import _block_to_dict, _json_dumps
 
 
 def _env_debug() -> bool:
@@ -105,6 +105,52 @@ class ReturnValueResultHandler:
 
     def to_proto_type(self) -> str:
         return "ReturnValueResultHandler"
+
+
+class BlockBundleWriteResultHandler:
+    """对应 task resultHandler.type = "BlockBundleWriteResultHandler"。
+
+    对接 blockdb UpsertBlockBundle：按 bundle 一次写入 + 更新 bundle hash / 共识高度区间。
+
+    wire schema（见 docs/block_bundle/block_bundle文档.md）：
+        {"targetTable": str, "blockBundle": {"number": n}}
+    """
+
+    def __init__(self, targetTable=None, number=None, debug=None):
+        self.targetTable = getattr(targetTable, "name", targetTable) if targetTable else ""
+        self.number = number
+        self.debug = _env_debug() if debug is None else bool(debug)
+
+    def to_dict(self) -> dict:
+        d = {
+            "targetTable": self.targetTable,
+            "blockBundle": {"number": self.number},
+        }
+        if self.debug:
+            d["debug"] = True
+        return d
+
+    def to_proto_config(self) -> bytes:
+        return _json_dumps(self.to_dict())
+
+    def to_proto_type(self) -> str:
+        return "BlockBundleWriteResultHandler"
+
+
+class BlockBundleWriteResultHandlerTemplate:
+    """无 number 的 BlockBundleWriteResultHandler 模板。
+
+    用户填 targetTable，backfill_block_bundles 对每个 bundle 调 for_bundle(n) 实例化。
+    """
+
+    def __init__(self, targetTable=None, debug=None):
+        self.targetTable = targetTable
+        self.debug = debug
+
+    def for_bundle(self, number: int) -> BlockBundleWriteResultHandler:
+        return BlockBundleWriteResultHandler(
+            targetTable=self.targetTable, number=number, debug=self.debug,
+        )
 
 
 class TableUpsertsResultHandler:

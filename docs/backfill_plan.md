@@ -124,9 +124,9 @@ class ReturnValueResultHandler:
 ### A.5 `__init__.py` re-export
 
 ```python
-from blockx.call_config import BlockTableCallConfig, CallListCallConfig
-from blockx.handler import BlockWriteHandler, ReturnValueResultHandler
-from blockx.task import TaskBuilder, Task, TaskResult
+from blockx._call_config import BlockTableCallConfig, CallListCallConfig
+from blockx._handler import BlockWriteHandler, ReturnValueResultHandler
+from blockx._task import TaskBuilder, Task, TaskResult
 ```
 
 ### A.6 测试 1：`repro_batch_backfill_returnvalue.py`

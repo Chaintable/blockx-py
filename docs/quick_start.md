@@ -270,18 +270,19 @@ print(result)
 
 ## 示例 5：使用 Operator 管道做数据预处理
 
-结合 `blockdb.operator`，在 triggerSources 中附加 filter/deduplicate 管道。
+结合 `Operator` 管道，在 triggerSources 中附加 filter/deduplicate 预处理。
 
 ```python
-from blockdb import Column, BlockTable
-from blockdb.operator import filter as op_filter
+from blockdb import Column, BlockTable, Operator
 from blockx import BlockTableCallConfig, BlockWriteHandler, TaskBuilder
 
 trace_table = BlockTable("chaintable.trace.eth")
 
 # 构造 Operator 管道：过滤 value > 0 的 Transfer 事件，按 tx_id 去重
+# 注意：条件要合并进一个 filter（用 &），不支持级联 .filter(A).filter(B)
 op = (
-    op_filter((Column("value") > 0) & (Column("name") == "Transfer"))
+    Operator()
+    .filter((Column("value") > 0) & (Column("name") == "Transfer"))
     .deduplicate(Column("tx_id"))
 )
 
