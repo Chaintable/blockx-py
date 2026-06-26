@@ -11,6 +11,7 @@ Phase 1：bundleBucket 恒指 trigger 表的 S3 副本，不走 spark 预处理�
 原样透传到 config（后端 duckdb-go 处理小规模），阈值/spark 决策见 Phase 2/3。
 """
 
+import sys
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -23,6 +24,16 @@ DEFAULT_CONCURRENCY = 10
 DEFAULT_RETRY = 2
 DEFAULT_SPARK_THRESHOLD = 1000  # bundle 数 >= 此值 且有 operator 时，走 spark 预过滤
 MAX_FAILURE_DETAIL_LINES = 5
+
+
+def _default_progress(done: int, total: int, bundle_id: int, ok: bool) -> None:
+    """默认进度：约每 1%（至少每个）打一行到 stderr。
+
+    用换行而非 \\r —— notebook 输出单元对 \\r 覆盖支持不一致，逐行更稳。最多 ~100 行。
+    """
+    step = max(1, total // 100)
+    if done == total or done % step == 0:
+        print(f"[backfill] 已完成 {done}/{total} bundle", file=sys.stderr, flush=True)
 
 
 def _config_has_operator(config) -> bool:
@@ -139,6 +150,7 @@ def backfill_block_bundles(
     resolver=None,
     spark_threshold: int = DEFAULT_SPARK_THRESHOLD,
     spark_runner=None,
+    progress=None,
 ) -> BackfillSummary:
     """对 [start_bundle_id, end_bundle_id]（闭区间）每个 bundle 提交一个 blockX task。
 
@@ -158,6 +170,12 @@ def backfill_block_bundles(
                   (config_for_submit, resolver)：config_for_submit 是 operator 已剥离的模板，
                   resolver 把被过滤的表映射到 spark 输出文件 / "NO_BUNDLE_FILE"。None 时懒导入
                   blockx.spark_submit.run_spark_filter。
+        progress: 进度回调。大区间（成百上千 bundle）回填耗时长，默认会打印进度避免“干等”：
+                  - None（默认）：打印简明进度到 stderr —— spark 预过滤阶段标记 + 每完成约 1%
+                    的 bundle 计数；spark job 状态另由 spark_submit 打到 stderr。
+                  - callable：每个 bundle 完成时调用 progress(done, total, bundle_id, ok)，
+                    自行决定如何显示（此时不打默认 bundle 进度行）。
+                  - 想静默：传 progress=lambda *a: None。
 
     Returns:
         BackfillSummary：成功/失败计数、失败 bundle 列表、失败码分布、墙钟耗时。
@@ -169,11 +187,18 @@ def backfill_block_bundles(
     if concurrency < 1:
         raise ValueError(f"concurrency 必须 >= 1，收到 {concurrency}")
 
+    on_progress = _default_progress if progress is None else progress
     bundle_count = end_bundle_id - start_bundle_id + 1
     # Phase 2 决策：bundle 数过阈值 + 有 operator → spark 预过滤，结果换进 config/resolver。
     # spark job 失败 → runner 抛 RuntimeError，整批 abort（不进 per-bundle 重试）。
     cleanup = None
     if _config_has_operator(config) and bundle_count >= spark_threshold:
+        if progress is None:
+            print(
+                f"[backfill] spark 预过滤 {bundle_count} 个 bundle"
+                f"（{start_bundle_id}-{end_bundle_id}），提交 EMR job 并等待完成…",
+                file=sys.stderr, flush=True,
+            )
         runner = _resolve_spark_runner(spark_runner)
         new_config, new_resolver = runner(
             config, start_bundle_id, end_bundle_id, timeout=timeout
@@ -193,6 +218,7 @@ def backfill_block_bundles(
                 pool.submit(_run_one, n, config, handler, resolver, retry, timeout)
                 for n in bundle_ids
             ]
+            done = 0
             for fut in as_completed(futs):
                 bundle_id, ok, code, message = fut.result()
                 if ok:
@@ -204,6 +230,12 @@ def backfill_block_bundles(
                     summary.failure_details.append(
                         BackfillFailure(bundle_id, code, message)
                     )
+                done += 1
+                if on_progress is not None:
+                    try:
+                        on_progress(done, summary.total, bundle_id, ok)
+                    except Exception:  # noqa: BLE001 —— 进度回调异常不影响回填
+                        pass
     finally:
         # spark staging 目录在全部 task 提交完后即可删（lifecycle 1 天兜底崩溃情形）
         if cleanup is not None:

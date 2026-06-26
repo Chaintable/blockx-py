@@ -24,6 +24,7 @@ infra 常量沿用已验证的冒烟配方（2026-06-10，job 000000037lh440ok2c
 """
 
 import os
+import sys
 import time
 import uuid
 
@@ -57,11 +58,26 @@ _DEFAULT_SPARK_TIMEOUT = 3600.0  # spark job 等待上限（秒）
 _POLL_INTERVAL = 15.0
 
 def _wait_job(io, job_id: str, timeout: float) -> None:
-    """轮询 spark job 到终态（编排策略，IO 走 io.describe_job / io.cancel_job）。"""
+    """轮询 spark job 到终态（编排策略，IO 走 io.describe_job / io.cancel_job）。
+
+    每轮把状态打到 stderr（spark 是整条回填里最长的一段静默，几分钟级别），让用户能看到
+    进度；状态没变就不重复刷，只在变化时打一行。
+    """
     deadline = time.monotonic() + timeout
+    t0 = time.monotonic()
+    last_state = None
+    polls = 0
     while True:
         state = io.describe_job(job_id)
         s = state["state"]
+        polls += 1
+        # 状态变化打一行；RUNNING 期可长达几分钟，故每 4 轮（~60s）补个心跳，让用户看到还活着
+        if s != last_state or polls % 4 == 0:
+            print(
+                f"[backfill] spark job {job_id}: {s}（已等 {time.monotonic() - t0:.0f}s）",
+                file=sys.stderr, flush=True,
+            )
+            last_state = s
         if s == "COMPLETED":
             return
         if s in ("FAILED", "CANCELLED", "CANCEL_PENDING"):
@@ -138,6 +154,11 @@ def run_spark_filter(config, start_bundle_id: int, end_bundle_id: int, *, timeou
         if dedup_keys:  # deduplicate step → runner 第 3 个参数
             args.append(",".join(dedup_keys))
         job_id = io.submit_spark_job(f"{task_id}-{i}", runner_uri, args)
+        print(
+            f"[backfill] spark 预过滤 {table_name}（bundle {start_bundle_id}-{end_bundle_id}）"
+            f"：job {job_id} 已提交，等待完成…",
+            file=sys.stderr, flush=True,
+        )
         jobs.append((table_name, job_id, output_uri))
 
     wait = float(timeout) if timeout else _DEFAULT_SPARK_TIMEOUT
