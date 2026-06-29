@@ -49,7 +49,7 @@ endpoint 解析优先级（高 → 低）：
 ```python
 from blockx import BlockTableCallConfig, BlockWriteHandler, TaskBuilder
 from blockdb import BlockTable
-from blockdb.block_table import Subscribe   # L2 Subscribe（区分 blockdb.table.Subscribe）
+from blockdb import Subscribe   # L2 Subscribe
 
 
 def trace_to_token_transfer(record, chain_id):
