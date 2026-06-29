@@ -97,6 +97,23 @@ def _resolve_func(t: dict) -> dict:
     return out
 
 
+def _normalize_operator(op):
+    """统一 operator 字段，避免 filter() 的 JSON 字符串被再 json.dumps 一次而双重编码。
+
+    接受三种写法，结果一致（都嵌成 wire 里的嵌套对象）：
+      - filter() 输出的 JSON 字符串       → json.loads 解析回 dict
+      - 已 json.loads 过 / 手写的 dict     → 原样（保持既有可用写法不变）
+      - 带 to_dict() 的对象（如 Operator） → 调 to_dict()
+    """
+    if not op:
+        return None
+    if hasattr(op, "to_dict"):
+        return op.to_dict()
+    if isinstance(op, str):
+        return json.loads(op)
+    return op
+
+
 def _trigger_to_dict(t: dict) -> dict:
     table = t.get("table")
     table_name = getattr(table, "name", table) if table is not None else ""
@@ -105,8 +122,9 @@ def _trigger_to_dict(t: dict) -> dict:
     if "code" not in entry:  # 服务端解析需要 code 字段；空 source 也补一个
         entry["code"] = {"sourceCode": ""}
     entry["params"] = list(t.get("params") or [])
-    if t.get("operator"):
-        entry["operator"] = t["operator"]
+    op = _normalize_operator(t.get("operator"))
+    if op is not None:
+        entry["operator"] = op
     return entry
 
 
@@ -186,9 +204,9 @@ def _bundle_trigger_to_dict(t: dict) -> dict:
 
     entry["param"] = list(t.get("params") or t.get("param") or [])
 
-    op = t.get("operator")
-    if op:
-        entry["operator"] = op.to_dict() if hasattr(op, "to_dict") else op
+    op = _normalize_operator(t.get("operator"))
+    if op is not None:
+        entry["operator"] = op
     return entry
 
 
