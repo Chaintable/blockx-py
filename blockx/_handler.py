@@ -174,6 +174,11 @@ class TableUpsertsResultHandler:
         condition=("ts", "UpdateIfSmaller")
         condition=("ts", "if_smaller")
         condition={"column": "ts", "policy": "UpdateIfLarger"}
+
+    L2 → L1 回填：本 handler 与 bundle 无关（配置不带 number），可直接把同一个
+    实例传给 backfill_block_bundles —— 源仍按 bundle 切分读 L2，每个 bundle 的
+    function 结果 upsert 进同一张 L1 表（多 bundle 并发写靠 id 覆盖 + condition
+    幂等）。backfill 逐 bundle 调 for_bundle(n)，这里直接返回自身。
     """
 
     def __init__(self, targetTable=None, condition=None, debug=None):
@@ -192,6 +197,11 @@ class TableUpsertsResultHandler:
 
     def to_proto_config(self) -> bytes:
         return _json_dumps(self.to_dict())
+
+    def for_bundle(self, number: int) -> "TableUpsertsResultHandler":
+        """与 bundle 无关，逐 bundle 复用同一份配置；返回自身以满足 backfill 的
+        handler.for_bundle(n) 协议（对照 BlockBundleWriteResultHandlerTemplate）。"""
+        return self
 
     def to_proto_type(self) -> str:
         return "TableUpsertsResultHandler"
