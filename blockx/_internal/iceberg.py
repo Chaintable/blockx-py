@@ -65,8 +65,8 @@ def _load_table(namespace: str, table_name: str, catalog: str, region: str):
 
 def _missing_pyiceberg_error() -> RuntimeError:
     return RuntimeError(
-        "当前未启用 BLOCKX_BUNDLE_IO_PROXY，SDK 会使用本地 Glue/Iceberg resolver；"
-        "请设置 BLOCKX_BUNDLE_IO_PROXY 走 proxy，或安装本地依赖："
+        "当前未设置 PROXY_SOCKET_PATH，SDK 会使用本地 Glue/Iceberg resolver；"
+        "请设置 PROXY_SOCKET_PATH 走 proxy，或安装本地依赖："
         "pip install 'blockx-py[iceberg]'"
     )
 

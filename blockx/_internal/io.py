@@ -3,7 +3,7 @@
 设计目的：把所有 boto3 / pyiceberg / AWS 调用收拢到这一层。业务模块
 （spark_submit / call_config / backfill）只调 ``current_io().<op>(...)``，**绝不**直接
 碰 boto3 / pyiceberg。发布环境整层切到走 UDS 的 Go proxy 服务时，只需通过
-``BLOCKX_BUNDLE_IO_PROXY`` 选择 _ProxyIO，其余业务代码零改动。
+``PROXY_SOCKET_PATH`` 选择 _ProxyIO，其余业务代码零改动。
 
 操作集 = Go proxy 服务要实现的**最小契约**（每个对应一项现有功能）：
 
@@ -22,7 +22,7 @@ SDK 侧便捷入口 resolve_bundle_file(table, bundle_number) 负责换算后再
 实现选择：
   默认 = _LocalIO：直接 boto3 / pyiceberg，用 dev 机 instance role 凭证（当前 dev 形态）。
   proxy = _ProxyIO：经 UDS 打到 emulator-proxy 的 S3 / EMRContainers / Glue gRPC service。
-         置 env BLOCKX_BUNDLE_IO_PROXY=/path/to/proxy.sock 后启用。
+         置 env PROXY_SOCKET_PATH=/path/to/proxy.sock 后启用（与 gRPC 主链路 / blockdb 同一 socket）。
   set_io_provider(p) 注入（测试 / 显式切换，传 None 复位）；current_io() 取当前实现。
 
 注：spark_runner.py 跑在 EMR 集群上、不在本进程，其 IO 不经这一层（归 EMR 自身出网）。
@@ -51,8 +51,9 @@ _ICEBERG_PACKAGES = (
 )
 
 # 切到 proxy 实现的 env；不设则用 LocalIO。
-# 故意与 blockdb 的 PROXY_SOCKET_PATH 分开：blockdb 走 gRPC-over-UDS 方法转发，bundle
-# 这层是「操作级」RPC，避免设了 blockdb 代理就误切到 bundle IO proxy。
+# 与 blockdb / blockx gRPC 主链路统一用同一个 PROXY_SOCKET_PATH：emulator-proxy 是单个 UDS
+# 上按 gRPC 方法路径多路复用所有 service（blockdb / blockx / S3 / EMRContainers / Glue），
+# 所以一个 socket、一个开关即可全切。bundle 这层走 S3/EMR/Glue 三个「操作级」service。
 _PROXY_ENV = "PROXY_SOCKET_PATH"
 
 

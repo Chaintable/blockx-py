@@ -207,6 +207,60 @@ def _intercepted_channel(addr: str) -> "grpc.Channel":
     )
 
 
+# ─── 临时方案：经 UDS 走 emulator / notebook 执行引擎的 proxy（与 blockdb-py 对齐） ──
+# 链路：sdk --UDS--> proxy --TCP--> blockx(coordinator / worker / sync-invoker)。设了
+# PROXY_SOCKET_PATH（例如 /var/task/proxy.sock）时，三个服务全部打到这一个 socket，由
+# proxy 按 gRPC 方法路径 /blockx.<Service>/<Method> 转发到各后端，所以单个 socket 就能承载
+# 全部服务。与 blockdb-py connection.py 的 _target() 同款（blockdb 用同名 PROXY_SOCKET_PATH）。
+#
+# target 优先级（每个服务一致）：
+#   显式 addr 参数 > 服务专属 env(BLOCKX_*_ADDR / 兼容 BLOCKX_ENDPOINT) > PROXY_SOCKET_PATH
+#   > BLOCKX_ENV / CHAINTABLE_ENV 选定环境的默认 ELB。
+# 即「显式指定的地址优先于 proxy」，proxy 只在没有任何显式地址时兜底接管，接管时三个服务全走它。
+#
+# worker 两跳：coordinator.ReserveWorkerSlot 返回的 slot.worker_addr 是集群内网地址、客户端
+# 不可达。proxy 开启时由 submit_and_wait 改用 proxy_target()（见 task.py），让 worker 调用也
+# 走这一个 socket，proxy 再按方法路径 /blockx.WorkerService/* 转发到 worker。
+# TODO(多 worker): dev / emulator 目前仅一个 worker，proxy 直接转发即可；未来多 worker 需把
+# slot.worker_addr 透传给 proxy（如 metadata header）以路由到 slot 真正所在的 pod。
+_PROXY_ENV = "PROXY_SOCKET_PATH"
+
+
+def proxy_target():
+    """设了 PROXY_SOCKET_PATH 时返回 gRPC UDS target ``unix:<sock>``，否则 None。"""
+    sock = os.environ.get(_PROXY_ENV)
+    return f"unix:{sock}" if sock else None
+
+
+# 每个 service 的路由只打印一次：channel 按地址缓存，但首次解析时记一条便于排查走没走 proxy。
+_logged_services: set = set()
+
+
+def _log_route(service: str, target: str, via: str) -> None:
+    if service in _logged_services:
+        return
+    _logged_services.add(service)
+    print(f"[blockx] channel service={service} via={via} target={target}", flush=True)
+
+
+def _target(service: str, addr, env_var: str, default: str) -> str:
+    """解析某服务实际要拨的 gRPC target，并记一次路由日志。优先级见上方说明。"""
+    override = os.environ.get(env_var) or os.environ.get(_LEGACY_ENV)
+    if addr:
+        # 调用方传入的显式地址。task.py 在 proxy 开启时会把 worker 的 addr 设为 unix:<sock>，
+        # 据前缀把 via 标成 proxy(UDS) 方便日志辨认。
+        target = addr
+        via = "proxy(UDS)" if addr.startswith("unix:") else "explicit"
+    elif override:
+        target, via = override, "env"
+    elif proxy_target():
+        target, via = proxy_target(), "proxy(UDS)"
+    else:
+        target, via = default, "elb"
+    _log_route(service, target, via)
+    return target
+
+
 def _resolve(addr, env_var, default):
     if addr:
         return addr
@@ -229,18 +283,18 @@ def worker_addr_override():
 
 
 def coordinator_channel(addr: str = None) -> "grpc.Channel":
-    """连 coordinator（默认生产 coordinator ELB；BLOCKX_ENV=dev 切 dev）。带 retry + x-instance-id 拦截器；按地址缓存复用。"""
-    return _intercepted_channel(_resolve(addr, _COORD_ENV, _default("coord")))
+    """连 coordinator（默认生产 coordinator ELB；BLOCKX_ENV=dev 切 dev；PROXY_SOCKET_PATH 经 UDS 走 proxy）。带 retry + x-instance-id 拦截器；按地址缓存复用。"""
+    return _intercepted_channel(_target("coord", addr, _COORD_ENV, _default("coord")))
 
 
 def worker_channel(addr: str = None) -> "grpc.Channel":
-    """连 worker。addr 来自 coordinator.ReserveWorkerSlot 的 worker_addr。带 retry + x-instance-id 拦截器；按地址缓存复用。"""
-    return _intercepted_channel(_resolve(addr, _WORKER_ENV, _default("worker")))
+    """连 worker。addr 来自 coordinator.ReserveWorkerSlot 的 worker_addr（proxy 开启时为 unix:<sock>）。带 retry + x-instance-id 拦截器；按地址缓存复用。"""
+    return _intercepted_channel(_target("worker", addr, _WORKER_ENV, _default("worker")))
 
 
 def sync_invoker_channel(addr: str = None) -> "grpc.Channel":
-    """连 sync-invoker 同步函数调用服务（默认生产 ELB；BLOCKX_ENV=dev 切 dev，BLOCKX_SYNC_INVOKER_ADDR 覆盖）。带 retry + x-instance-id 拦截器；按地址缓存复用。"""
-    return _intercepted_channel(_resolve(addr, _SYNC_INVOKER_ENV, _default("sync_invoker")))
+    """连 sync-invoker 同步函数调用服务（默认生产 ELB；BLOCKX_ENV=dev 切 dev，BLOCKX_SYNC_INVOKER_ADDR 覆盖；PROXY_SOCKET_PATH 经 UDS 走 proxy）。带 retry + x-instance-id 拦截器；按地址缓存复用。"""
+    return _intercepted_channel(_target("sync_invoker", addr, _SYNC_INVOKER_ENV, _default("sync_invoker")))
 
 
 # 旧名保留：直连 worker 的简易入口（不推荐，留给 mock / 旧脚本）
