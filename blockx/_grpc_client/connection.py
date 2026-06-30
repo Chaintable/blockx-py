@@ -14,6 +14,7 @@ import logging
 import os
 import random
 import time
+from functools import lru_cache
 
 import grpc
 
@@ -189,8 +190,21 @@ _RETRY_INTERCEPTOR = _RetryInterceptor()
 _INTERCEPTORS = (_RETRY_INTERCEPTOR, _INSTANCE_ID_INTERCEPTOR)
 
 
-def _intercepted(channel) -> "grpc.Channel":
-    return grpc.intercept_channel(channel, *_INTERCEPTORS)
+@lru_cache(maxsize=None)
+def _intercepted_channel(addr: str) -> "grpc.Channel":
+    """按地址缓存并复用 gRPC channel（含拦截器链）。
+
+    gRPC channel 线程安全、设计为长期共享。早前每次 RPC 都 grpc.insecure_channel(...)
+    新建一个、用完即弃不 close，回填轮询（每 ~1s 一次 GetTaskResult）+ 上千 bundle ×
+    每 task 3 个 channel 会把 C-core 后台 polling 线程 / HTTP2 握手反复拉起销毁，CPU 飙高
+    （内存不显——churn 而非堆积）。按地址缓存后整个进程对每个 endpoint 只建一个 channel。
+
+    x-instance-id 拦截器是 call-time 现读 INSTANCE_ID 环境变量的，复用 channel 不影响其
+    继续随环境变量变化生效。
+    """
+    return grpc.intercept_channel(
+        grpc.insecure_channel(addr, options=_CHANNEL_OPTIONS), *_INTERCEPTORS
+    )
 
 
 def _resolve(addr, env_var, default):
@@ -215,23 +229,18 @@ def worker_addr_override():
 
 
 def coordinator_channel(addr: str = None) -> "grpc.Channel":
-    """连 coordinator（默认生产 coordinator ELB；BLOCKX_ENV=dev 切 dev）。带 retry + x-instance-id 拦截器。"""
-    channel = grpc.insecure_channel(_resolve(addr, _COORD_ENV, _default("coord")), options=_CHANNEL_OPTIONS)
-    return _intercepted(channel)
+    """连 coordinator（默认生产 coordinator ELB；BLOCKX_ENV=dev 切 dev）。带 retry + x-instance-id 拦截器；按地址缓存复用。"""
+    return _intercepted_channel(_resolve(addr, _COORD_ENV, _default("coord")))
 
 
 def worker_channel(addr: str = None) -> "grpc.Channel":
-    """连 worker。addr 来自 coordinator.ReserveWorkerSlot 的 worker_addr。带 retry + x-instance-id 拦截器。"""
-    channel = grpc.insecure_channel(_resolve(addr, _WORKER_ENV, _default("worker")), options=_CHANNEL_OPTIONS)
-    return _intercepted(channel)
+    """连 worker。addr 来自 coordinator.ReserveWorkerSlot 的 worker_addr。带 retry + x-instance-id 拦截器；按地址缓存复用。"""
+    return _intercepted_channel(_resolve(addr, _WORKER_ENV, _default("worker")))
 
 
 def sync_invoker_channel(addr: str = None) -> "grpc.Channel":
-    """连 sync-invoker 同步函数调用服务（默认生产 ELB；BLOCKX_ENV=dev 切 dev，BLOCKX_SYNC_INVOKER_ADDR 覆盖）。带 retry + x-instance-id 拦截器。"""
-    channel = grpc.insecure_channel(
-        _resolve(addr, _SYNC_INVOKER_ENV, _default("sync_invoker")), options=_CHANNEL_OPTIONS
-    )
-    return _intercepted(channel)
+    """连 sync-invoker 同步函数调用服务（默认生产 ELB；BLOCKX_ENV=dev 切 dev，BLOCKX_SYNC_INVOKER_ADDR 覆盖）。带 retry + x-instance-id 拦截器；按地址缓存复用。"""
+    return _intercepted_channel(_resolve(addr, _SYNC_INVOKER_ENV, _default("sync_invoker")))
 
 
 # 旧名保留：直连 worker 的简易入口（不推荐，留给 mock / 旧脚本）

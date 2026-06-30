@@ -20,7 +20,7 @@ import coordinator_pb2_grpc  # noqa: E402
 from blockx._grpc_client import connection  # noqa: E402
 
 DEFAULT_TTL_MS = 30_000
-DEFAULT_POLL_INTERVAL = 0.2
+DEFAULT_POLL_INTERVAL = 1.0
 DEFAULT_TIMEOUT = 60.0
 DEFAULT_RESERVE_TIMEOUT = 30.0
 DEFAULT_RESERVE_RETRY_INTERVAL = 0.1
