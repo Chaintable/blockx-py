@@ -81,13 +81,21 @@ def _spark_submit_params() -> str:
     instances = os.environ.get("BLOCKX_SPARK_EXECUTOR_INSTANCES", "4")
     memory = os.environ.get("BLOCKX_SPARK_EXECUTOR_MEMORY", "8G")
     cores = os.environ.get("BLOCKX_SPARK_EXECUTOR_CORES", "4")
-    return (
-        f"--packages {_ICEBERG_PACKAGES} "
-        f"--conf spark.executor.instances={instances} "
-        f"--conf spark.executor.memory={memory} "
-        f"--conf spark.executor.cores={cores} "
-        f"--conf spark.driver.cores=2"
-    )
+    parts = [
+        f"--packages {_ICEBERG_PACKAGES}",
+        f"--conf spark.executor.instances={instances}",
+        f"--conf spark.executor.memory={memory}",
+        f"--conf spark.executor.cores={cores}",
+        "--conf spark.driver.cores=2",
+    ]
+    # 设了 BLOCKX_SPARK_POD_TEMPLATE（如 s3://chaintable-emr/test-pod-template.yaml）时，
+    # 把 executor 钉到专用节点池（节点带 dedicated=aws-emr-test NoSchedule 污点，pod template
+    # 内含对应 toleration+nodeSelector）。不设则不加，executor 走共享节点（默认行为不变）。
+    # 注意：用专用池前需先扩容该节点组（见 code/scripts/emr_spark.sh），否则作业会一直 Pending。
+    pod_template = os.environ.get("BLOCKX_SPARK_POD_TEMPLATE")
+    if pod_template:
+        parts.append(f"--conf spark.kubernetes.executor.podTemplateFile={pod_template}")
+    return " ".join(parts)
 
 
 class BundleIO:
