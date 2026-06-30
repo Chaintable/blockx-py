@@ -137,8 +137,12 @@ def submit_and_wait(task_input,
         # 发往 coordinator 返回的 worker_addr —— slot 真正所在的 worker pod。多 worker 下
         # 必须发到这台：若经 worker ELB 轮询会打到别的 pod，那台没有这个 slot，SubmitTask
         # 报 FAILED_PRECONDITION "slot not in ALLOCATED state"。
-        # 仍保留显式 override（BLOCKX_WORKER_ADDR / BLOCKX_ENDPOINT）给 dev / proxy / 集群外联调。
-        worker = connection.worker_addr_override() or slot.worker_addr
+        # 仍保留显式 override（BLOCKX_WORKER_ADDR / BLOCKX_ENDPOINT）给 dev / 集群外联调。
+        # PROXY_SOCKET_PATH 开启时改用 proxy 的 UDS target：slot.worker_addr 是集群内网地址、
+        # 客户端不可达，让 worker 调用也走 proxy（proxy 按方法路径转发到 worker）。
+        worker = (connection.worker_addr_override()
+                  or connection.proxy_target()
+                  or slot.worker_addr)
 
     proto_task = _to_proto_task_input(task_input)
     submit_task(proto_task, slot_id, worker_addr=worker)
