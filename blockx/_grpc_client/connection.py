@@ -204,6 +204,16 @@ def default_worker_addr() -> str:
     return _resolve(None, _WORKER_ENV, _default("worker"))
 
 
+def worker_addr_override():
+    """显式 worker 地址覆盖（BLOCKX_WORKER_ADDR / BLOCKX_ENDPOINT）；都没设返回 None。
+
+    coordinator 路径下：默认发往 ReserveWorkerSlot 返回的 slot.worker_addr（slot 真正所在的
+    worker pod），仅在显式 override 时改发别处（dev / proxy / 集群外联调）。与 default_worker_addr
+    的区别：这里不回退到 worker ELB 默认值，没 override 就返回 None 让调用方用 slot.worker_addr。
+    """
+    return os.environ.get(_WORKER_ENV) or os.environ.get(_LEGACY_ENV)
+
+
 def coordinator_channel(addr: str = None) -> "grpc.Channel":
     """连 coordinator（默认生产 coordinator ELB；BLOCKX_ENV=dev 切 dev）。带 retry + x-instance-id 拦截器。"""
     channel = grpc.insecure_channel(_resolve(addr, _COORD_ENV, _default("coord")), options=_CHANNEL_OPTIONS)

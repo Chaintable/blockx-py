@@ -134,11 +134,11 @@ def submit_and_wait(task_input,
         slot = reserve_worker_slot(task_id, coordinator_addr=coordinator_addr,
                                     timeout=timeout)
         slot_id = slot.slot_id
-        # TODO(临时, dev k8s): 正常应 worker = slot.worker_addr，但 coordinator 返回的是
-        # worker pod 的集群内网地址，开发环境客户端不可达。目前只有一个 worker，先忽略返回
-        # 值、hardcode 到 worker ELB（connection.default_worker_addr() / BLOCKX_WORKER_ADDR）。
-        # 后续 worker 可达 / 多 worker 时删掉本行，恢复 worker = slot.worker_addr。
-        worker = connection.default_worker_addr()
+        # 发往 coordinator 返回的 worker_addr —— slot 真正所在的 worker pod。多 worker 下
+        # 必须发到这台：若经 worker ELB 轮询会打到别的 pod，那台没有这个 slot，SubmitTask
+        # 报 FAILED_PRECONDITION "slot not in ALLOCATED state"。
+        # 仍保留显式 override（BLOCKX_WORKER_ADDR / BLOCKX_ENDPOINT）给 dev / proxy / 集群外联调。
+        worker = connection.worker_addr_override() or slot.worker_addr
 
     proto_task = _to_proto_task_input(task_input)
     submit_task(proto_task, slot_id, worker_addr=worker)
