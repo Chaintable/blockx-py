@@ -60,18 +60,17 @@ def _block_to_dict(block) -> dict:
 
 
 def _callable_to_source(func) -> str:
-    """把 python callable 源码取出来，把函数定义重命名为 `_`。
+    """把 python callable 源码取出来 + 加一行 `_ = <name>` 别名.
 
-    服务端约定以名为 `_` 的函数为入口（见 docs/blockx-grpc-tutorial.md）。
-    直接把 def <name>( 改成 def _(，避免 `_ = <name>` 赋值方案——
-    代码审计器把顶层 `_` 赋值当常量、要求必须是字面量，会拒绝函数引用。
+    服务端约定以名为 `_` 的函数为入口（见 docs/blockx-grpc-tutorial.md
+    sample task），所以原函数叫什么名都补一个别名指过去；遇到本来就叫
+    `_` 的就跳过。
     """
-    import re
     src = inspect.getsource(func)
     src = textwrap.dedent(src)
     name = getattr(func, "__name__", "")
     if name and name != "_":
-        src = re.sub(rf'\bdef\s+{re.escape(name)}\s*\(', 'def _(', src, count=1)
+        src = src.rstrip() + f"\n\n_ = {name}\n"
     return src
 
 
