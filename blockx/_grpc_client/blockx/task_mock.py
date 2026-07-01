@@ -75,12 +75,6 @@ class MockReserveResponse:
     slot_id: str = ""
 
 
-def request_task_slot(task_id: str, ttl_ms: int = 0, worker_addr: str = None):
-    global _slot_seq
-    _slot_seq += 1
-    return MockSlotResponse(slot_id=f"mock-slot-{_slot_seq}", state="ACCEPTED")
-
-
 def reserve_worker_slot(task_id: str, coordinator_addr: str = None, **_):
     global _slot_seq
     _slot_seq += 1
@@ -111,9 +105,9 @@ def watch_tasks(task_ids, worker_addr: str = None, rpc_timeout=None,
 
 def submit_and_wait(task_input, poll_interval: float = 0.0, timeout: float = 0.0,
                     ttl_ms: int = 0, coordinator_addr: str = None,
-                    worker_addr: str = None, use_watch: bool = True):
+                    use_watch: bool = True):
     task_id = getattr(task_input, "task_id", "mock-task")
-    slot = request_task_slot(task_id, ttl_ms)
+    slot = reserve_worker_slot(task_id)
     submit_task(task_input, slot.slot_id)
     resp = get_task_result(task_id)
     if resp.result is None or getattr(resp, "state", "") == "":

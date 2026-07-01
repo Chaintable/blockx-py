@@ -74,16 +74,6 @@ def reserve_worker_slot(task_id: str,
         time.sleep(retry_interval)
 
 
-# ---------- worker (direct) ----------
-
-def request_task_slot(task_id: str, ttl_ms: int = DEFAULT_TTL_MS,
-                       worker_addr: str = None):
-    stub = blockx_pb2_grpc.WorkerServiceStub(connection.worker_channel(worker_addr))
-    return stub.RequestTaskSlot(
-        blockx_pb2.RequestTaskSlotRequest(task_id=task_id, ttl_ms=ttl_ms)
-    )
-
-
 def submit_task(task_input, slot_id: str, worker_addr: str = None,
                 rpc_timeout: float = 10.0, slot_worker_addr: str = None):
     """提交 task 到 worker。
@@ -131,48 +121,30 @@ def submit_and_wait(task_input,
                     timeout: float = DEFAULT_TIMEOUT,
                     ttl_ms: int = DEFAULT_TTL_MS,
                     coordinator_addr: str = None,
-                    worker_addr: str = None,
                     use_watch: bool = True):
     """三段：Coordinator.ReserveWorkerSlot → Worker.SubmitTask → Watch/Poll.
 
-    传入 worker_addr 时跳过 coordinator，直接 Worker.RequestTaskSlot（旧路径）。
+    所有连接经 UDS proxy（PROXY_SOCKET_PATH 必须设置）。
+    proxy 按 x-blockx-worker-addr header 把 worker RPC 路由到 slot 所在 pod。
     """
     task_id = task_input.task_id
 
-    if worker_addr:
-        slot = request_task_slot(task_id, ttl_ms=ttl_ms, worker_addr=worker_addr)
-        slot_id = slot.slot_id
-        worker = worker_addr
-        slot_worker_addr = None  # 直连 worker，channel 已拨到目标 pod，无需路由 header
-    else:
-        slot = reserve_worker_slot(task_id, coordinator_addr=coordinator_addr,
-                                    timeout=timeout)
-        slot_id = slot.slot_id
-        # 发往 coordinator 返回的 worker_addr —— slot 真正所在的 worker pod。多 worker 下
-        # 必须发到这台：若经 worker ELB 轮询会打到别的 pod，那台没有这个 slot，SubmitTask
-        # 报 FAILED_PRECONDITION "slot not in ALLOCATED state"。
-        # 仍保留显式 override（BLOCKX_WORKER_ADDR / BLOCKX_ENDPOINT）给 dev / 集群外联调。
-        # PROXY_SOCKET_PATH 开启时改用 proxy 的 UDS target：slot.worker_addr 是集群内网地址、
-        # 客户端不可达，让 worker 调用也走 proxy（proxy 按方法路径转发到 worker）。
-        worker = (connection.worker_addr_override()
-                  or connection.proxy_target()
-                  or slot.worker_addr)
-        # proxy / override 场景下 worker 不再是 slot 所在 pod（是 UDS socket 或 ELB），
-        # dial 地址已丢失 pod 信息。把 slot.worker_addr 透传进 x-blockx-worker-addr header，
-        # 让 proxy 据此路由到该 pod。直连（worker == slot.worker_addr）时 header 冗余但无害。
-        # 后续 GetTaskResult / WatchTasks 同样是 pod-local，须带同一 header 回到同台 pod。
-        slot_worker_addr = slot.worker_addr
+    slot = reserve_worker_slot(task_id, coordinator_addr=coordinator_addr, timeout=timeout)
+    slot_id = slot.slot_id
+    # slot.worker_addr 是 slot 所在 pod 的集群内网地址，经 x-blockx-worker-addr header
+    # 透传给 proxy，由 proxy 直连到该 pod（避免 ELB 轮询打到别的 pod 触发
+    # FAILED_PRECONDITION "slot not in ALLOCATED state"）。
+    slot_worker_addr = slot.worker_addr
 
     proto_task = _to_proto_task_input(task_input)
-    submit_task(proto_task, slot_id, worker_addr=worker, slot_worker_addr=slot_worker_addr)
+    submit_task(proto_task, slot_id, slot_worker_addr=slot_worker_addr)
 
     deadline = time.monotonic() + timeout if timeout and timeout > 0 else None
 
     if use_watch:
         try:
             stream_timeout = max(timeout, 1.0) if timeout and timeout > 0 else None
-            for upd in watch_tasks([task_id], worker_addr=worker,
-                                    rpc_timeout=stream_timeout,
+            for upd in watch_tasks([task_id], rpc_timeout=stream_timeout,
                                     slot_worker_addr=slot_worker_addr):
                 if upd.error:
                     raise RuntimeError(f"task {task_id} unknown to worker: {upd.error}")
@@ -184,7 +156,7 @@ def submit_and_wait(task_input,
             pass
 
     while True:
-        resp = get_task_result(task_id, worker_addr=worker, slot_worker_addr=slot_worker_addr)
+        resp = get_task_result(task_id, slot_worker_addr=slot_worker_addr)
         state = getattr(resp, "state", "")
         if resp.HasField("result") or state in _TERMINAL_STATES:
             return resp
