@@ -75,37 +75,33 @@ class MockReserveResponse:
     slot_id: str = ""
 
 
-def reserve_worker_slot(task_id: str, coordinator_addr: str = None, **_):
+def reserve_worker_slot(task_id: str, **_):
     global _slot_seq
     _slot_seq += 1
     return MockReserveResponse(
         task_id=task_id,
-        worker_addr=coordinator_addr or "mock-worker:50051",
+        worker_addr="mock-worker:50051",
         slot_id=f"mock-slot-{_slot_seq}",
     )
 
 
-def submit_task(task_input, slot_id: str, worker_addr: str = None,
-                slot_worker_addr: str = None):
+def submit_task(task_input, slot_id: str, slot_worker_addr: str = None):
     _submitted.append(task_input)
     return MockSubmitResponse(state="ACCEPTED")
 
 
-def get_task_result(task_id: str, worker_addr: str = None,
-                    slot_worker_addr: str = None):
+def get_task_result(task_id: str, slot_worker_addr: str = None):
     if _next_results:
         return _next_results.pop(0)
     return MockGetTaskResultResponse(task_id=task_id)
 
 
-def watch_tasks(task_ids, worker_addr: str = None, rpc_timeout=None,
-                slot_worker_addr: str = None):
+def watch_tasks(task_ids, rpc_timeout=None, slot_worker_addr: str = None):
     return iter([])
 
 
 def submit_and_wait(task_input, poll_interval: float = 0.0, timeout: float = 0.0,
-                    ttl_ms: int = 0, coordinator_addr: str = None,
-                    use_watch: bool = True):
+                    ttl_ms: int = 0, use_watch: bool = True):
     task_id = getattr(task_input, "task_id", "mock-task")
     slot = reserve_worker_slot(task_id)
     submit_task(task_input, slot.slot_id)

@@ -1,8 +1,11 @@
 """Real 实现：通过 Coordinator 分配 + WorkerService 提交 / 等待结果.
 
-submit_and_wait 流程（推荐路径，见 docs/blockx-grpc-tutorial.md）：
+所有连接经 UDS proxy（PROXY_SOCKET_PATH 必须设置），未设时 raise RuntimeError。
+
+submit_and_wait 流程：
   1. CoordinatorService.ReserveWorkerSlot(task_id) → {worker_addr, slot_id}
-  2. WorkerService.SubmitTask(task=TaskInput, slot_id=...) at worker_addr
+  2. WorkerService.SubmitTask(task=TaskInput, slot_id=...) via proxy
+     proxy 按 x-blockx-worker-addr header 路由到 slot 所在 pod
   3. 终态：优先 WatchTasks（推荐），否则 GetTaskResult 轮询
 
 DTO -> proto 转换在这里完成（上层只持有 dataclass DTO，不依赖 pb2）。
@@ -49,13 +52,10 @@ def _to_proto_task_input(dto) -> "blockx_pb2.TaskInput":
 # ---------- coordinator ----------
 
 def reserve_worker_slot(task_id: str,
-                        coordinator_addr: str = None,
                         timeout: float = DEFAULT_RESERVE_TIMEOUT,
                         retry_interval: float = DEFAULT_RESERVE_RETRY_INTERVAL):
     """连 coordinator 获取 (worker_addr, slot_id). 没拿到 slot 会重试到 timeout."""
-    stub = coordinator_pb2_grpc.CoordinatorServiceStub(
-        connection.coordinator_channel(coordinator_addr)
-    )
+    stub = coordinator_pb2_grpc.CoordinatorServiceStub(connection.coordinator_channel())
     deadline = time.monotonic() + timeout
     last_err = None
     while True:
@@ -74,17 +74,16 @@ def reserve_worker_slot(task_id: str,
         time.sleep(retry_interval)
 
 
-def submit_task(task_input, slot_id: str, worker_addr: str = None,
-                rpc_timeout: float = 10.0, slot_worker_addr: str = None):
-    """提交 task 到 worker。
+# ---------- worker ----------
 
-    worker_addr:      实际拨号的传输地址（channel target）—— 直连时是 pod，proxy 开启时是
-                      UDS socket，override 时是 worker ELB。
-    slot_worker_addr: slot 真正所在的 worker pod 地址（coordinator 返回的 slot.worker_addr）。
-                      经 x-blockx-worker-addr header 透传，供 proxy 路由到该 pod（见
-                      connection.worker_route_metadata）。两者仅在直连时相等。
+def submit_task(task_input, slot_id: str,
+                rpc_timeout: float = 10.0, slot_worker_addr: str = None):
+    """提交 task 到 worker via proxy。
+
+    slot_worker_addr: coordinator 返回的 slot.worker_addr（slot 所在 pod 的集群内网地址），
+                      经 x-blockx-worker-addr header 透传，proxy 据此路由到该 pod。
     """
-    stub = blockx_pb2_grpc.WorkerServiceStub(connection.worker_channel(worker_addr))
+    stub = blockx_pb2_grpc.WorkerServiceStub(connection.worker_channel())
     proto_task = task_input if not hasattr(task_input, "function_call_config") or \
         isinstance(task_input, blockx_pb2.TaskInput) else _to_proto_task_input(task_input)
     return stub.SubmitTask(
@@ -94,9 +93,9 @@ def submit_task(task_input, slot_id: str, worker_addr: str = None,
     )
 
 
-def get_task_result(task_id: str, worker_addr: str = None,
+def get_task_result(task_id: str,
                     rpc_timeout: float = 5.0, slot_worker_addr: str = None):
-    stub = blockx_pb2_grpc.WorkerServiceStub(connection.worker_channel(worker_addr))
+    stub = blockx_pb2_grpc.WorkerServiceStub(connection.worker_channel())
     return stub.GetTaskResult(
         blockx_pb2.GetTaskResultRequest(task_id=task_id),
         timeout=rpc_timeout,
@@ -104,9 +103,8 @@ def get_task_result(task_id: str, worker_addr: str = None,
     )
 
 
-def watch_tasks(task_ids, worker_addr: str = None,
-                rpc_timeout: float = None, slot_worker_addr: str = None):
-    stub = blockx_pb2_grpc.WorkerServiceStub(connection.worker_channel(worker_addr))
+def watch_tasks(task_ids, rpc_timeout: float = None, slot_worker_addr: str = None):
+    stub = blockx_pb2_grpc.WorkerServiceStub(connection.worker_channel())
     req = blockx_pb2.WatchTasksRequest(task_ids=list(task_ids))
     return stub.WatchTasks(
         req, timeout=rpc_timeout,
@@ -120,16 +118,15 @@ def submit_and_wait(task_input,
                     poll_interval: float = DEFAULT_POLL_INTERVAL,
                     timeout: float = DEFAULT_TIMEOUT,
                     ttl_ms: int = DEFAULT_TTL_MS,
-                    coordinator_addr: str = None,
                     use_watch: bool = True):
-    """三段：Coordinator.ReserveWorkerSlot → Worker.SubmitTask → Watch/Poll.
+    """三段：Coordinator.ReserveWorkerSlot → Worker.SubmitTask → Watch/Poll。
 
     所有连接经 UDS proxy（PROXY_SOCKET_PATH 必须设置）。
     proxy 按 x-blockx-worker-addr header 把 worker RPC 路由到 slot 所在 pod。
     """
     task_id = task_input.task_id
 
-    slot = reserve_worker_slot(task_id, coordinator_addr=coordinator_addr, timeout=timeout)
+    slot = reserve_worker_slot(task_id, timeout=timeout)
     slot_id = slot.slot_id
     # slot.worker_addr 是 slot 所在 pod 的集群内网地址，经 x-blockx-worker-addr header
     # 透传给 proxy，由 proxy 直连到该 pod（避免 ELB 轮询打到别的 pod 触发
@@ -152,7 +149,6 @@ def submit_and_wait(task_input,
                     return _adapt_update_to_get_result(upd)
             # 流意外结束，落到轮询兜底
         except Exception:
-            # 转 fallback 轮询
             pass
 
     while True:

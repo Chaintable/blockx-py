@@ -131,7 +131,7 @@ def _intercepted_channel(addr: str) -> "grpc.Channel":
 
 
 # ─── UDS proxy ───────────────────────────────────────────────────────────────
-# Legacy direct endpoints (不再用于代码，proxy 会用到；留此备查 / 调试时手动指定 addr 参数):
+# Legacy direct endpoints (不再用于代码；proxy 启动脚本 rpm/emulator-proxy 里有完整配置):
 #   prod coordinator:   blockx-coordinator-20ab999670379bc0.elb.ap-northeast-1.amazonaws.com:80
 #   prod worker ELB:    blockx-worker-11c6960bd596e55d.elb.ap-northeast-1.amazonaws.com:80
 #   prod sync-invoker:  blockx-sync-invoker-e6269644b6f01850.elb.ap-northeast-1.amazonaws.com:80
@@ -149,40 +149,37 @@ def proxy_target() -> "str | None":
     return f"unix:{sock}" if sock else None
 
 
-def _log_route(service: str, target: str, via: str) -> None:
+def _log_route(service: str, target: str) -> None:
     if service in _logged_services:
         return
     _logged_services.add(service)
-    print(f"[blockx] channel service={service} via={via} target={target}", flush=True)
+    print(f"[blockx] channel service={service} via=proxy(UDS) target={target}", flush=True)
 
 
-def _target(service: str, addr) -> str:
-    if addr:
-        via = "proxy(UDS)" if str(addr).startswith("unix:") else "explicit"
-        _log_route(service, addr, via)
-        return addr
+def _proxy_channel(service: str) -> "grpc.Channel":
+    """返回经 UDS proxy 的 channel；PROXY_SOCKET_PATH 未设时 raise。"""
     pt = proxy_target()
-    if pt:
-        _log_route(service, pt, "proxy(UDS)")
-        return pt
-    raise RuntimeError(
-        "PROXY_SOCKET_PATH not set; blockx only supports proxy connections. "
-        "Set PROXY_SOCKET_PATH to the proxy Unix socket path."
-    )
+    if not pt:
+        raise RuntimeError(
+            "PROXY_SOCKET_PATH not set; blockx only supports proxy connections. "
+            "Set PROXY_SOCKET_PATH to the proxy Unix socket path."
+        )
+    _log_route(service, pt)
+    return _intercepted_channel(pt)
 
 
-def coordinator_channel(addr: str = None) -> "grpc.Channel":
-    return _intercepted_channel(_target("coord", addr))
+def coordinator_channel() -> "grpc.Channel":
+    return _proxy_channel("coord")
 
 
-def worker_channel(addr: str = None) -> "grpc.Channel":
-    return _intercepted_channel(_target("worker", addr))
+def worker_channel() -> "grpc.Channel":
+    return _proxy_channel("worker")
 
 
-def sync_invoker_channel(addr: str = None) -> "grpc.Channel":
-    return _intercepted_channel(_target("sync_invoker", addr))
+def sync_invoker_channel() -> "grpc.Channel":
+    return _proxy_channel("sync_invoker")
 
 
 # 旧名保留：留给 mock / 旧脚本
-def blockx_channel(endpoint: str = None) -> "grpc.Channel":
-    return worker_channel(endpoint)
+def blockx_channel() -> "grpc.Channel":
+    return worker_channel()
