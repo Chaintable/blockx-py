@@ -32,17 +32,20 @@ def request_task_slot(task_id, ttl_ms=_DEFAULT_TTL_MS, worker_addr=None):
     return _task().request_task_slot(task_id, ttl_ms=ttl_ms, worker_addr=worker_addr)
 
 
-def submit_task(task_input, slot_id, worker_addr=None):
-    return _task().submit_task(task_input, slot_id, worker_addr=worker_addr)
+def submit_task(task_input, slot_id, worker_addr=None, route_worker_addr=None):
+    return _task().submit_task(task_input, slot_id, worker_addr=worker_addr,
+                                route_worker_addr=route_worker_addr)
 
 
-def get_task_result(task_id, worker_addr=None):
-    return _task().get_task_result(task_id, worker_addr=worker_addr)
+def get_task_result(task_id, worker_addr=None, route_worker_addr=None):
+    return _task().get_task_result(task_id, worker_addr=worker_addr,
+                                    route_worker_addr=route_worker_addr)
 
 
-def watch_tasks(task_ids, worker_addr=None, rpc_timeout=None):
+def watch_tasks(task_ids, worker_addr=None, rpc_timeout=None, route_worker_addr=None):
     return _task().watch_tasks(task_ids, worker_addr=worker_addr,
-                                rpc_timeout=rpc_timeout)
+                                rpc_timeout=rpc_timeout,
+                                route_worker_addr=route_worker_addr)
 
 
 def submit_and_wait(task_input, poll_interval=None, timeout=None, ttl_ms=None,
