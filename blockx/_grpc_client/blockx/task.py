@@ -13,6 +13,7 @@ DTO -> proto 转换在这里完成（上层只持有 dataclass DTO，不依赖 p
 
 import time
 
+import grpc  # noqa: E402
 import blockx._grpc_client as grpc_client  # noqa: F401  # pb2 path 注入
 
 import blockx_pb2  # noqa: E402
@@ -127,6 +128,11 @@ def submit_and_wait(task_input,
     task_id = task_input.task_id
 
     slot = reserve_worker_slot(task_id, timeout=timeout)
+    if not slot.worker_addr:
+        raise RuntimeError(
+            f"coordinator returned empty worker_addr for slot {slot.slot_id}, "
+            f"task {task_id}; cannot route worker RPCs to the correct pod"
+        )
     slot_id = slot.slot_id
     # slot.worker_addr 是 slot 所在 pod 的集群内网地址，经 x-blockx-worker-addr header
     # 透传给 proxy，由 proxy 直连到该 pod（避免 ELB 轮询打到别的 pod 触发
@@ -148,7 +154,9 @@ def submit_and_wait(task_input,
                 if upd.is_terminal or upd.state in _TERMINAL_STATES:
                     return _adapt_update_to_get_result(upd)
             # 流意外结束，落到轮询兜底
-        except Exception:
+        except grpc.RpcError:
+            # gRPC 传输层错误（连接断开/超时等）→ fallback 到 get_task_result 轮询。
+            # 业务语义错误（RuntimeError）放行，让调用方直接看到。
             pass
 
     while True:
