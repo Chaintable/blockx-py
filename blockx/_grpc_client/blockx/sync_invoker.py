@@ -1,4 +1,4 @@
-"""Real 实现：sync-invoker 同步函数调用（gRPC unary 直打实例）。
+"""Real 实现：sync-invoker 同步函数调用（gRPC unary via proxy）。
 
 一次 Invoke = function_id + args_json → 同一次 RPC 返回
 result_json / call_id / 归因时长。接入契约见 docs/function_invoker/sync_invoker.md，
@@ -18,21 +18,21 @@ from blockx._grpc_client import connection  # noqa: E402
 _CALL_ID_TRAILER = "x-blockx-sync-call-id"
 
 
-def _stub(addr=None):
+def _stub():
     return sync_invoker_pb2_grpc.SyncInvokerServiceStub(
-        connection.sync_invoker_channel(addr)
+        connection.sync_invoker_channel()
     )
 
 
 def invoke(function_id: str, args_json: bytes, deadline_unix_ms: int,
-           addr: str = None, rpc_timeout: float = None):
+           rpc_timeout: float = None):
     """Open-API 路径：执行 function_id，返回 InvokeResponse（不含 stdout/stderr）。"""
     req = sync_invoker_pb2.InvokeRequest(
         function_id=function_id,
         args_json=args_json or b"",
         deadline_unix_ms=int(deadline_unix_ms or 0),
     )
-    return _stub(addr).Invoke(req, timeout=rpc_timeout)
+    return _stub().Invoke(req, timeout=rpc_timeout)
 
 
 def failure_code_name(code) -> str:
