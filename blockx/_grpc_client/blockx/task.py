@@ -85,34 +85,42 @@ def request_task_slot(task_id: str, ttl_ms: int = DEFAULT_TTL_MS,
 
 
 def submit_task(task_input, slot_id: str, worker_addr: str = None,
-                rpc_timeout: float = 10.0, route_worker_addr: str = None):
+                rpc_timeout: float = 10.0, slot_worker_addr: str = None):
+    """提交 task 到 worker。
+
+    worker_addr:      实际拨号的传输地址（channel target）—— 直连时是 pod，proxy 开启时是
+                      UDS socket，override 时是 worker ELB。
+    slot_worker_addr: slot 真正所在的 worker pod 地址（coordinator 返回的 slot.worker_addr）。
+                      经 x-blockx-worker-addr header 透传，供 proxy 路由到该 pod（见
+                      connection.worker_route_metadata）。两者仅在直连时相等。
+    """
     stub = blockx_pb2_grpc.WorkerServiceStub(connection.worker_channel(worker_addr))
     proto_task = task_input if not hasattr(task_input, "function_call_config") or \
         isinstance(task_input, blockx_pb2.TaskInput) else _to_proto_task_input(task_input)
     return stub.SubmitTask(
         blockx_pb2.SubmitTaskRequest(task=proto_task, slot_id=slot_id),
         timeout=rpc_timeout,
-        metadata=connection.worker_route_metadata(route_worker_addr),
+        metadata=connection.worker_route_metadata(slot_worker_addr),
     )
 
 
 def get_task_result(task_id: str, worker_addr: str = None,
-                    rpc_timeout: float = 5.0, route_worker_addr: str = None):
+                    rpc_timeout: float = 5.0, slot_worker_addr: str = None):
     stub = blockx_pb2_grpc.WorkerServiceStub(connection.worker_channel(worker_addr))
     return stub.GetTaskResult(
         blockx_pb2.GetTaskResultRequest(task_id=task_id),
         timeout=rpc_timeout,
-        metadata=connection.worker_route_metadata(route_worker_addr),
+        metadata=connection.worker_route_metadata(slot_worker_addr),
     )
 
 
 def watch_tasks(task_ids, worker_addr: str = None,
-                rpc_timeout: float = None, route_worker_addr: str = None):
+                rpc_timeout: float = None, slot_worker_addr: str = None):
     stub = blockx_pb2_grpc.WorkerServiceStub(connection.worker_channel(worker_addr))
     req = blockx_pb2.WatchTasksRequest(task_ids=list(task_ids))
     return stub.WatchTasks(
         req, timeout=rpc_timeout,
-        metadata=connection.worker_route_metadata(route_worker_addr),
+        metadata=connection.worker_route_metadata(slot_worker_addr),
     )
 
 
@@ -135,7 +143,7 @@ def submit_and_wait(task_input,
         slot = request_task_slot(task_id, ttl_ms=ttl_ms, worker_addr=worker_addr)
         slot_id = slot.slot_id
         worker = worker_addr
-        route = None  # 直连 worker，channel 已拨到目标 pod，无需路由 header
+        slot_worker_addr = None  # 直连 worker，channel 已拨到目标 pod，无需路由 header
     else:
         slot = reserve_worker_slot(task_id, coordinator_addr=coordinator_addr,
                                     timeout=timeout)
@@ -153,10 +161,10 @@ def submit_and_wait(task_input,
         # dial 地址已丢失 pod 信息。把 slot.worker_addr 透传进 x-blockx-worker-addr header，
         # 让 proxy 据此路由到该 pod。直连（worker == slot.worker_addr）时 header 冗余但无害。
         # 后续 GetTaskResult / WatchTasks 同样是 pod-local，须带同一 header 回到同台 pod。
-        route = slot.worker_addr
+        slot_worker_addr = slot.worker_addr
 
     proto_task = _to_proto_task_input(task_input)
-    submit_task(proto_task, slot_id, worker_addr=worker, route_worker_addr=route)
+    submit_task(proto_task, slot_id, worker_addr=worker, slot_worker_addr=slot_worker_addr)
 
     deadline = time.monotonic() + timeout if timeout and timeout > 0 else None
 
@@ -165,7 +173,7 @@ def submit_and_wait(task_input,
             stream_timeout = max(timeout, 1.0) if timeout and timeout > 0 else None
             for upd in watch_tasks([task_id], worker_addr=worker,
                                     rpc_timeout=stream_timeout,
-                                    route_worker_addr=route):
+                                    slot_worker_addr=slot_worker_addr):
                 if upd.error:
                     raise RuntimeError(f"task {task_id} unknown to worker: {upd.error}")
                 if upd.is_terminal or upd.state in _TERMINAL_STATES:
@@ -176,7 +184,7 @@ def submit_and_wait(task_input,
             pass
 
     while True:
-        resp = get_task_result(task_id, worker_addr=worker, route_worker_addr=route)
+        resp = get_task_result(task_id, worker_addr=worker, slot_worker_addr=slot_worker_addr)
         state = getattr(resp, "state", "")
         if resp.HasField("result") or state in _TERMINAL_STATES:
             return resp

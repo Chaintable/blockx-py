@@ -103,12 +103,12 @@ def _instance_id() -> str:
 _WORKER_ROUTE_HEADER = "x-blockx-worker-addr"
 
 
-def worker_route_metadata(worker_addr):
-    """构造把 worker RPC 路由到指定 pod 的 gRPC metadata（供 proxy 按 header 路由）。
+def worker_route_metadata(slot_worker_addr):
+    """构造把 worker RPC 路由到 slot 所在 pod 的 gRPC metadata（供 proxy 按 header 路由）。
 
-    worker_addr 为空 → 返回 []（无可路由信息，如直连 worker 的旧路径）。
+    slot_worker_addr 为空 → 返回 []（无可路由信息，如直连 worker 的旧路径）。
     """
-    return [(_WORKER_ROUTE_HEADER, worker_addr)] if worker_addr else []
+    return [(_WORKER_ROUTE_HEADER, slot_worker_addr)] if slot_worker_addr else []
 
 
 class _ClientCallDetails(grpc.ClientCallDetails):

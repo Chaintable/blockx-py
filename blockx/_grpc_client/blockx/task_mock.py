@@ -92,20 +92,20 @@ def reserve_worker_slot(task_id: str, coordinator_addr: str = None, **_):
 
 
 def submit_task(task_input, slot_id: str, worker_addr: str = None,
-                route_worker_addr: str = None):
+                slot_worker_addr: str = None):
     _submitted.append(task_input)
     return MockSubmitResponse(state="ACCEPTED")
 
 
 def get_task_result(task_id: str, worker_addr: str = None,
-                    route_worker_addr: str = None):
+                    slot_worker_addr: str = None):
     if _next_results:
         return _next_results.pop(0)
     return MockGetTaskResultResponse(task_id=task_id)
 
 
 def watch_tasks(task_ids, worker_addr: str = None, rpc_timeout=None,
-                route_worker_addr: str = None):
+                slot_worker_addr: str = None):
     return iter([])
 
 
