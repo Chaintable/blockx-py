@@ -93,6 +93,24 @@ def _instance_id() -> str:
     return os.environ.get(_INSTANCE_ID_ENV) or _INSTANCE_ID_DEFAULT
 
 
+# x-blockx-worker-addr：coordinator.ReserveWorkerSlot 返回的 slot 所在 worker pod 的集群内网
+# 地址。proxy 开启时 worker 的 RPC（SubmitTask/GetTaskResult/WatchTasks）全打到 proxy 的单一
+# socket、丢掉了目标 pod 信息，而这些 RPC 的 slot 是 pod-local 的 —— 打到别的 pod 会报
+# FAILED_PRECONDITION "slot not in ALLOCATED state"。SDK 把 slot.worker_addr 放进这个 header
+# 透传，由 proxy 据此路由到 slot 真正所在的 pod（见 blockx/task.py submit_and_wait；proxy 侧
+# 按此 header 路由的改动另行提交）。直连模式（无 proxy）下 SDK 已直接拨到该 pod，header 冗余
+# 但无害——worker 忽略未知 metadata。
+_WORKER_ROUTE_HEADER = "x-blockx-worker-addr"
+
+
+def worker_route_metadata(slot_worker_addr):
+    """构造把 worker RPC 路由到 slot 所在 pod 的 gRPC metadata（供 proxy 按 header 路由）。
+
+    slot_worker_addr 为空 → 返回 []（无可路由信息，如直连 worker 的旧路径）。
+    """
+    return [(_WORKER_ROUTE_HEADER, slot_worker_addr)] if slot_worker_addr else []
+
+
 class _ClientCallDetails(grpc.ClientCallDetails):
     def __init__(self, method, timeout, metadata, credentials, wait_for_ready):
         self.method = method
@@ -221,8 +239,11 @@ def _intercepted_channel(addr: str) -> "grpc.Channel":
 # worker 两跳：coordinator.ReserveWorkerSlot 返回的 slot.worker_addr 是集群内网地址、客户端
 # 不可达。proxy 开启时由 submit_and_wait 改用 proxy_target()（见 task.py），让 worker 调用也
 # 走这一个 socket，proxy 再按方法路径 /blockx.WorkerService/* 转发到 worker。
-# TODO(多 worker): dev / emulator 目前仅一个 worker，proxy 直接转发即可；未来多 worker 需把
-# slot.worker_addr 透传给 proxy（如 metadata header）以路由到 slot 真正所在的 pod。
+# 多 worker 路由：proxy 单条连到 worker ELB、按方法路径转发会被 ELB 轮询打到任意 pod，而
+# SubmitTask/GetTaskResult/WatchTasks 的 slot 是 pod-local 的，打错 pod 报
+# FAILED_PRECONDITION "slot not in ALLOCATED state"。SDK 侧已把 slot.worker_addr 放进
+# x-blockx-worker-addr header 透传（见 worker_route_metadata / task.py）；proxy 侧据此 header
+# 路由到对应 pod 的改动另行提交。
 _PROXY_ENV = "PROXY_SOCKET_PATH"
 
 
