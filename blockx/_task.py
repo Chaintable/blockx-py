@@ -151,8 +151,6 @@ class Task:
     def submit(self, poll_interval: Optional[float] = None,
                timeout: Optional[float] = None,
                ttl_ms: Optional[int] = None,
-               coordinator_addr: Optional[str] = None,
-               worker_addr: Optional[str] = None,
                use_watch: Optional[bool] = None) -> TaskResult:
         dto = self._to_dto()
         resp = _client.submit_and_wait(
@@ -160,8 +158,6 @@ class Task:
             poll_interval=poll_interval,
             timeout=timeout,
             ttl_ms=ttl_ms,
-            coordinator_addr=coordinator_addr,
-            worker_addr=worker_addr,
             use_watch=use_watch,
         )
         plugin_name = (self.handler.to_proto_type()
