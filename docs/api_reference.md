@@ -186,11 +186,11 @@ from blockx import TaskBuilder, Task
 | `poll_interval` | `float \| None` | None | 轮询间隔秒 |
 | `timeout` | `float \| None` | None | 超时秒 |
 | `ttl_ms` | `int \| None` | None | Slot TTL 毫秒 |
-| `coordinator_addr` | `str \| None` | None | 覆盖 Coordinator 地址 |
-| `worker_addr` | `str \| None` | None | 直连 Worker 地址 |
 | `use_watch` | `bool \| None` | None | 是否用 WatchTasks stream |
 
 **执行流程：** `Coordinator.ReserveWorkerSlot` → `Worker.SubmitTask` → `Worker.WatchTasks`（兜底 `GetTaskResult` 轮询）
+
+> **连接要求：** 所有 gRPC 调用须经 UDS proxy（设置 `PROXY_SOCKET_PATH` 环境变量）。未设时直接 `RuntimeError`，不再 fallback 直连 ELB 或 pod。
 
 ### `Task.to_dict() → dict`
 
