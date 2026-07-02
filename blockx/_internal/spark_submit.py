@@ -4,10 +4,11 @@ backfill_block_bundles 在「bundle 数 >= spark_threshold 且 config 带 operat
 run_spark_filter(config, start, end)，拿回 (operator 已剥离的 config, 新 resolver)，
 之后照常走 Phase 1 的滑动提交编排。
 
-流程（dev 直连模式；proxy 模式后续另做）：
+流程（spark 提交只走 proxy；dev 直连 spark 已停用）：
   1. 整个回填区间生成一条 SQL（blockx/_internal/spark_query.py），上传
-     <staging>/<task-id>/_query/<table>.sql；通用 runner（blockx/_internal/spark_runner.py）
-     上传 <staging>/<task-id>/runner.py —— 每次随任务上传，免版本漂移，随任务目录一起清。
+     <staging>/<task-id>/_query/<table>.sql。runner（blockx/_internal/spark_runner.py）不随
+     任务上传：它是手工部署到固定 S3 路径的产物，提交时 entryPoint 指向它（见 io.py
+     _SPARK_RUNNER_URI）；有改动时离线手工上传到那个固定路径。SDK 每任务只额外写这一份 SQL。
   2. 每条带 operator 的 trigger source 一个 EMR job：spark.sql 读 iceberg →
      repartition("bundle") 写 <staging>/<task-id>/<table>/bundle=N/（每 bundle 单文件）。
      输出路径让 bundle= 的上一级目录正好是 <table>，后端按此解析 trigger 表名。
@@ -133,12 +134,8 @@ def run_spark_filter(config, start_bundle_id: int, end_bundle_id: int, *, timeou
     task_prefix_uri = f"{staging}/{task_id}"
     _split_s3(task_prefix_uri)  # 早失败：staging 必须是合法 s3:// uri
 
-    # runner 随任务上传（几 KB），与任务目录同生命周期
-    runner_path = os.path.join(os.path.dirname(__file__), "spark_runner.py")
-    runner_uri = f"{task_prefix_uri}/runner.py"
-    with open(runner_path, "rb") as f:
-        io.put_object(runner_uri, f.read())
-
+    # runner 不再随任务上传：它是手工部署到固定 S3 路径的产物，entryPoint 在 IO 层指向它
+    # （io.py _SPARK_RUNNER_URI）。runner 有改动时离线手工上传到那个固定路径。
     jobs = []  # (table_name, job_id, output_uri)
     for seq, (i, s, where, dedup_keys) in enumerate(filtered):
         table_name = names[seq]
@@ -153,7 +150,7 @@ def run_spark_filter(config, start_bundle_id: int, end_bundle_id: int, *, timeou
         args = [query_uri, output_uri]
         if dedup_keys:  # deduplicate step → runner 第 3 个参数
             args.append(",".join(dedup_keys))
-        job_id = io.submit_spark_job(f"{task_id}-{i}", runner_uri, args)
+        job_id = io.submit_spark_job(f"{task_id}-{i}", args)
         print(
             f"[backfill] spark 预过滤 {table_name}（bundle {start_bundle_id}-{end_bundle_id}）"
             f"：job {job_id} 已提交，等待完成…",

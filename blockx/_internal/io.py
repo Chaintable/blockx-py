@@ -8,10 +8,10 @@
 操作集 = Go proxy 服务要实现的**最小契约**（每个对应一项现有功能）：
 
   resolve_data_file(table, lo_height, hi_height) -> str   # iceberg/Glue：按区块高度区间命中当前 snapshot 的唯一 data 文件
-  put_object(uri, data: bytes)                 # 写临时文件（runner.py / query.sql）
+  put_object(uri, data: bytes)                 # 写临时文件（query.sql）
   list_objects(prefix_uri) -> list[str]        # 列 spark 输出目录（读 S3，返回 s3:// uri）
   delete_prefix(prefix_uri)                    # 删 staging 目录（清理）
-  submit_spark_job(name, entry_point_uri, args) -> job_id   # EMR-on-EKS 提交
+  submit_spark_job(name, args) -> job_id       # EMR-on-EKS 提交（entryPoint=固定 runner URI，SDK 发；proxy 后续改为写死并忽略）
   describe_job(job_id) -> {"state", "reason"}  # EMR job 状态轮询
   cancel_job(job_id)                           # EMR job 取消（超时兜底）
 
@@ -30,24 +30,22 @@ SDK 侧便捷入口 resolve_bundle_file(table, bundle_number) 负责换算后再
 
 import os
 
-# ── EMR-on-EKS 提交所需的 infra 常量（从 spark_submit 迁来，属「连接配置」非业务） ──
-# 沿用已验证的冒烟配方（2026-06-10，job 000000037lh440ok2ct COMPLETED）。
-_VIRTUAL_CLUSTER = os.environ.get(
-    "BLOCKX_EMR_VIRTUAL_CLUSTER", "h9nhipv4kga01bgjj8lv5dgi2"
-)
-_EXECUTION_ROLE = os.environ.get(
-    "BLOCKX_EMR_EXECUTION_ROLE",
-    "arn:aws:iam::294354037686:role/ChainTableEMRJobExecutionRole",
-)
-_IMAGE = os.environ.get(
-    "BLOCKX_EMR_IMAGE",
-    "294354037686.dkr.ecr.ap-northeast-1.amazonaws.com/tispark-emr:3.2.3-6.11.0",
-)
-_RELEASE_LABEL = os.environ.get("BLOCKX_EMR_RELEASE_LABEL", "emr-6.11.0-latest")
-_LOG_URI = os.environ.get("BLOCKX_EMR_LOG_URI", "s3://chaintable-emr/log/")
+# EMR-on-EKS 的 cluster/role/image/log/runner entryPoint 等 infra 配置现由 proxy 侧
+# (emulator/proxy) 单独硬编码持有——SDK 不再直连 EMR，也不再复制这份配置，免双份漂移。
 _ICEBERG_PACKAGES = (
     "org.apache.iceberg:iceberg-spark-runtime-3.3_2.12:1.4.3,"
     "org.apache.iceberg:iceberg-aws-bundle:1.4.3"
+)
+
+# spark 提交/轮询/取消一律走 proxy，故 _LocalIO 的 dev 直连 spark 路径停用；设 PROXY_SOCKET_PATH 启用。
+_SPARK_PROXY_ONLY = "spark job 操作只走 proxy（设 PROXY_SOCKET_PATH）；_LocalIO 直连 spark 已停用"
+
+# spark job 的 entryPoint = 手工部署到固定 S3 路径的 runner（源见 spark_runner.py，不随任务上传）。
+# SDK 主动发这个固定值，兼容「仍透传 client entry」的当前 proxy —— 故 SDK 可独立先发布。
+# proxy 后续会改成写死并忽略此值，届时「禁止 client 指定执行脚本」的安全边界才真正落到 proxy 侧。
+_SPARK_RUNNER_URI = os.environ.get(
+    "BLOCKX_SPARK_RUNNER_URI",
+    "s3://chaintable-datalake-prod/block-sdk/runner/spark_runner.py",
 )
 
 # 切到 proxy 实现的 env；不设则用 LocalIO。
@@ -116,7 +114,7 @@ class BundleIO:
     def delete_prefix(self, prefix_uri: str) -> None:
         raise NotImplementedError
 
-    def submit_spark_job(self, name: str, entry_point_uri: str, args) -> str:
+    def submit_spark_job(self, name: str, args) -> str:
         raise NotImplementedError
 
     def describe_job(self, job_id: str) -> dict:
@@ -127,26 +125,20 @@ class BundleIO:
 
 
 class _LocalIO(BundleIO):
-    """dev 形态：直接 boto3 / pyiceberg，凭 dev 机 instance role 的 Glue+S3+EMR 权限。
+    """dev 形态：直接 boto3 / pyiceberg 读写 S3 + Glue，凭 dev 机 instance role 权限。
 
+    只覆盖 iceberg 解析 / S3 读写；spark job 三件套已停用（一律走 proxy）。
     boto3 client 懒建（构造本对象不触发 boto3/pyiceberg import，便于无依赖环境下 import）。
     """
 
     def __init__(self):
         self._s3 = None
-        self._emr = None
 
     def _s3c(self):
         if self._s3 is None:
             import boto3
             self._s3 = boto3.client("s3", region_name=_region())
         return self._s3
-
-    def _emrc(self):
-        if self._emr is None:
-            import boto3
-            self._emr = boto3.client("emr-containers", region_name=_region())
-        return self._emr
 
     def resolve_data_file(self, table_name, lo_height, hi_height):
         # 本地后端在 iceberg.py（单测直接打它 + monkeypatch；故按模块属性 call-time 取）
@@ -183,46 +175,15 @@ class _LocalIO(BundleIO):
         if batch:
             s3.delete_objects(Bucket=bucket, Delete={"Objects": batch})
 
-    def submit_spark_job(self, name, entry_point_uri, args):
-        resp = self._emrc().start_job_run(
-            name=name,
-            virtualClusterId=_VIRTUAL_CLUSTER,
-            executionRoleArn=_EXECUTION_ROLE,
-            releaseLabel=_RELEASE_LABEL,
-            jobDriver={
-                "sparkSubmitJobDriver": {
-                    "entryPoint": entry_point_uri,
-                    "entryPointArguments": list(args),
-                    "sparkSubmitParameters": _spark_submit_params(),
-                }
-            },
-            configurationOverrides={
-                "applicationConfiguration": [
-                    {
-                        "classification": "spark-defaults",
-                        "properties": {
-                            "spark.kubernetes.container.image": _IMAGE,
-                            "spark.dynamicAllocation.enabled": "false",
-                            "spark.kubernetes.executor.deleteOnTermination": "true",
-                        },
-                    }
-                ],
-                "monitoringConfiguration": {
-                    "s3MonitoringConfiguration": {"logUri": _LOG_URI}
-                },
-            },
-        )
-        return resp["id"]
+    # spark job 三件套（提交/轮询/取消）在直连模式下停用——一律走 proxy（见 _SPARK_PROXY_ONLY）。
+    def submit_spark_job(self, name, args):
+        raise NotImplementedError(_SPARK_PROXY_ONLY)
 
     def describe_job(self, job_id):
-        jr = self._emrc().describe_job_run(
-            virtualClusterId=_VIRTUAL_CLUSTER, id=job_id
-        )["jobRun"]
-        reason = f"{jr.get('failureReason', '')} {jr.get('stateDetails', '')}".strip()
-        return {"state": jr["state"], "reason": reason}
+        raise NotImplementedError(_SPARK_PROXY_ONLY)
 
     def cancel_job(self, job_id):
-        self._emrc().cancel_job_run(virtualClusterId=_VIRTUAL_CLUSTER, id=job_id)
+        raise NotImplementedError(_SPARK_PROXY_ONLY)
 
 
 class _ProxyIO(BundleIO):
@@ -231,8 +192,9 @@ class _ProxyIO(BundleIO):
     proxy 暴露三个 gRPC service：S3（put/list/delete）、EMRContainers（start/describe/
     cancel）、Glue（ResolveDataFiles）。部署配置都在 proxy 侧（bucket 经 s3:// uri 传，EMR
     cluster/role/image/log 硬编码，iceberg namespace 经 ICEBERG_NAMESPACE 启动配置），SDK
-    只发每调用数据 + spark_submit_parameters（含 iceberg --packages，proxy 原样转发）。方法
-    签名与 _LocalIO 完全一致，业务侧切换零改动——7 个 op 全覆盖。
+    只发每调用数据 + spark_submit_parameters（含 iceberg --packages，proxy 原样转发）。entryPoint
+    发固定 runner URI（_SPARK_RUNNER_URI，非客户端上传）——proxy 后续改成写死并忽略之，安全边界
+    最终落在 proxy 侧。方法签名与 _LocalIO 完全一致，业务侧切换零改动——7 个 op 全覆盖。
     """
 
     # proxy JobRunState 枚举名 → AWS 风格大写（_wait_job 按 AWS 串判终态）。
@@ -319,14 +281,16 @@ class _ProxyIO(BundleIO):
                 )
             )
 
-    def submit_spark_job(self, name, entry_point_uri, args):
+    def submit_spark_job(self, name, args):
+        # entry_point 发固定 runner URI（非客户端上传）：兼容当前透传 entry 的 proxy，故 SDK 可
+        # 独立先发布。proxy 后续改成写死并忽略此值，安全边界（禁 client 指定执行脚本）最终在 proxy。
         from blockx._internal._proxy_grpc import emr_containers_pb2 as e
         _, emr = self._stubs()
         resp = emr.StartJobRun(
             e.StartJobRunRequest(
                 name=name,
                 spark_submit_job_driver=e.SparkSubmitJobDriver(
-                    entry_point=entry_point_uri,
+                    entry_point=_SPARK_RUNNER_URI,
                     entry_point_arguments=list(args),
                     spark_submit_parameters=_spark_submit_params(),
                 ),
