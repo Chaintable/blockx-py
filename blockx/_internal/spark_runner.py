@@ -1,4 +1,8 @@
-"""通用 bundle filter runner —— 上传到 spark_staging 后由 EMR-on-EKS 执行，不被 SDK import。
+"""通用 bundle filter runner —— EMR-on-EKS 的固定 entryPoint；不被 SDK import。
+
+这份是「源」：改动后需手工上传到固定 S3 路径
+（s3://chaintable-datalake-prod/block-sdk/runner/spark_runner.py，= io.py _SPARK_RUNNER_URI），
+SDK 提交时用它作 entryPoint、不再随任务上传。argv/SQL 契约要保持稳定，因它与 SDK 版本解耦。
 
 argv: <query_s3_uri> <output_s3_uri> [dedup_keys]
   dedup_keys：可选，逗号分隔的列名；非空则按 ["bundle"] + 这些列 dropDuplicates
@@ -14,7 +18,7 @@ repartition("bundle") 让同一 bundle 的行落同一个 task → 每个 bundle
 剥掉，所以输出 parquet 的 schema 与 trigger 表源文件一致。
 
 iceberg/Glue 配置与 blockx v0.2-main filter_spark.py 同款，可 env 覆盖；jar 由提交
-方用 --packages 注入（见 blockx/_internal/spark_submit.py）。
+方用 --packages 注入（见 blockx/_internal/io.py 的 _spark_submit_params）。
 """
 
 import os
