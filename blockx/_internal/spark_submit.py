@@ -55,7 +55,7 @@ def _staging_base() -> str:
     from blockx._env import blockx_env
     return os.environ.get(_STAGING_ENV) or _STAGING_BY_ENV[blockx_env()]
 
-_DEFAULT_SPARK_TIMEOUT = 3600.0  # spark job 等待上限（秒）
+_DEFAULT_SPARK_TIMEOUT = 7200.0  # spark job 等待上限（秒，2h）；spark 过滤耗时长，给得比 task 宽
 _POLL_INTERVAL = 15.0
 
 def _wait_job(io, job_id: str, timeout: float) -> None:
