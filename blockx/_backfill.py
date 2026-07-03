@@ -200,8 +200,10 @@ def backfill_block_bundles(
                 flush=True,
             )
         runner = _resolve_spark_runner(spark_runner)
+        # 不复用 per-task 的 timeout —— 它是给单 bundle task.submit 的（几十秒级），若拿去当
+        # spark job 等待上限会把 EMR 过滤 job（分钟级）误 cancel。spark 用自己的内置默认。
         new_config, new_resolver = runner(
-            config, start_bundle_id, end_bundle_id, timeout=timeout
+            config, start_bundle_id, end_bundle_id
         )
         config = new_config
         if new_resolver is not None:  # None = operator 里没有可下推的过滤，照旧
