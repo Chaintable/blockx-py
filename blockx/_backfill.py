@@ -160,8 +160,7 @@ def backfill_block_bundles(
         handler: BlockBundleWriteResultHandlerTemplate（无 number），逐 bundle for_bundle(n)。
         concurrency: 滑动并发 in-flight task 数（默认 10）。
         retry:   单 bundle 失败重试次数（默认 2，即最多尝试 3 次）。
-        timeout: 单 task 在 worker 上的执行上限（秒）→ TaskInput.task_timeout_ms，由 worker
-                  enforce（到点 kill、返回 TIMED_OUT）；None 用 worker 默认。注意：这不是客户端等待时长。
+        timeout: 单 task submit 超时（秒）；None 用底层默认。
         resolver: resolver(table_name, number) -> bundleBucket(完整文件路径)；
                   None 时用 blockx._internal.io.resolve_bundle_file（连 Glue iceberg 解析）。
         spark_threshold: bundle 数阈值（默认 1000）。bundle 数 >= 此值 **且** config 带

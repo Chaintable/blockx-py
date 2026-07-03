@@ -11,7 +11,6 @@ submit_and_wait 流程：
 DTO -> proto 转换在这里完成（上层只持有 dataclass DTO，不依赖 pb2）。
 """
 
-import os
 import time
 
 import grpc  # noqa: E402
@@ -26,25 +25,16 @@ from blockx._grpc_client import connection  # noqa: E402
 
 DEFAULT_TTL_MS = 30_000
 DEFAULT_POLL_INTERVAL = 1.0
+DEFAULT_TIMEOUT = 60.0
 DEFAULT_RESERVE_TIMEOUT = 30.0
 DEFAULT_RESERVE_RETRY_INTERVAL = 0.1
-
-# submit 的 timeout 现在是「任务在 worker 上的执行上限」（秒）→ TaskInput.task_timeout_ms，
-# 由 worker enforce（到点 kill、返回 TIMED_OUT），不再是「客户端等多久」。
-# 客户端自己仍需一个等待上限，纯防 proxy/worker 异常时 SDK 永久挂死：SDK 走本地 UDS proxy，
-# gRPC keepalive 探不到上游死连接，app 层 deadline 是唯一防挂手段，所以不能无限等。
-#   - 有执行上限 T：客户端等 T + GRACE —— 留出 worker kill→发终态→过 proxy 的时间，让 worker 的
-#     TIMED_OUT 终态赢过客户端超时（否则拿不到干净的失败结果，只剩难看的 TimeoutError）。
-#   - 无执行上限（task_timeout_ms=0 走 worker 默认，SDK 不知其值）：退回固定 CEILING。
-CLIENT_WAIT_GRACE = 30.0
-CLIENT_WAIT_CEILING = float(os.environ.get("BLOCKX_TASK_CLIENT_WAIT_CEILING", "3600"))
 
 _TERMINAL_STATES = {"SUCCEEDED", "FAILED"}
 
 
 # ---------- proto helpers ----------
 
-def _to_proto_task_input(dto, task_timeout_ms: int = 0) -> "blockx_pb2.TaskInput":
+def _to_proto_task_input(dto) -> "blockx_pb2.TaskInput":
     fcc = blockx_pb2.FunctionCallConfig(
         type=getattr(dto.function_call_config, "type", "") or "",
         config=getattr(dto.function_call_config, "config", b"") or b"",
@@ -57,7 +47,6 @@ def _to_proto_task_input(dto, task_timeout_ms: int = 0) -> "blockx_pb2.TaskInput
         task_id=dto.task_id,
         function_call_config=fcc,
         result_handler=rh,
-        task_timeout_ms=int(task_timeout_ms or 0),  # 0 = worker 默认
     )
 
 
@@ -128,26 +117,17 @@ def watch_tasks(task_ids, rpc_timeout: float = None, slot_worker_addr: str = Non
 
 def submit_and_wait(task_input,
                     poll_interval: float = DEFAULT_POLL_INTERVAL,
-                    timeout: float = None,
+                    timeout: float = DEFAULT_TIMEOUT,
                     ttl_ms: int = DEFAULT_TTL_MS,
                     use_watch: bool = True):
     """三段：Coordinator.ReserveWorkerSlot → Worker.SubmitTask → Watch/Poll。
 
     所有连接经 UDS proxy（PROXY_SOCKET_PATH 必须设置）。
     proxy 按 x-blockx-worker-addr header 把 worker RPC 路由到 slot 所在 pod。
-
-    timeout：任务在 worker 上的执行上限（秒）→ TaskInput.task_timeout_ms，由 worker enforce；
-    None/<=0 用 worker 默认。客户端等待由此派生（见 CLIENT_WAIT_*），不单独暴露。
     """
     task_id = task_input.task_id
 
-    # timeout = 执行上限（秒）→ wire 的 task_timeout_ms（ms）；None/<=0 → 0＝worker 默认。
-    task_timeout_ms = int(timeout * 1000) if timeout and timeout > 0 else 0
-    # 客户端等待兜底：有执行上限用 T+grace，否则退回 ceiling（见常量注释）。
-    client_wait = (timeout + CLIENT_WAIT_GRACE) if timeout and timeout > 0 else CLIENT_WAIT_CEILING
-
-    # 抢 slot 是控制面开销，用它自己的 DEFAULT_RESERVE_TIMEOUT，不复用执行上限。
-    slot = reserve_worker_slot(task_id)
+    slot = reserve_worker_slot(task_id, timeout=timeout)
     if not slot.worker_addr:
         raise RuntimeError(
             f"coordinator returned empty worker_addr for slot {slot.slot_id}, "
@@ -159,14 +139,15 @@ def submit_and_wait(task_input,
     # FAILED_PRECONDITION "slot not in ALLOCATED state"）。
     slot_worker_addr = slot.worker_addr
 
-    proto_task = _to_proto_task_input(task_input, task_timeout_ms=task_timeout_ms)
+    proto_task = _to_proto_task_input(task_input)
     submit_task(proto_task, slot_id, slot_worker_addr=slot_worker_addr)
 
-    deadline = time.monotonic() + client_wait
+    deadline = time.monotonic() + timeout if timeout and timeout > 0 else None
 
     if use_watch:
         try:
-            for upd in watch_tasks([task_id], rpc_timeout=client_wait,
+            stream_timeout = max(timeout, 1.0) if timeout and timeout > 0 else None
+            for upd in watch_tasks([task_id], rpc_timeout=stream_timeout,
                                     slot_worker_addr=slot_worker_addr):
                 if upd.error:
                     raise RuntimeError(f"task {task_id} unknown to worker: {upd.error}")
@@ -183,12 +164,8 @@ def submit_and_wait(task_input,
         state = getattr(resp, "state", "")
         if resp.HasField("result") or state in _TERMINAL_STATES:
             return resp
-        if time.monotonic() >= deadline:
-            exec_desc = f"{timeout:.0f}s" if timeout and timeout > 0 else "worker default"
-            raise TimeoutError(
-                f"client gave up after {client_wait:.0f}s waiting for task {task_id} result "
-                f"(exec limit={exec_desc}; task may still be terminating on worker)"
-            )
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(f"task {task_id} did not finish in {timeout}s")
         time.sleep(poll_interval)
 
 
