@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0c\x62lockx.proto\x12\tworker.v1\"9\n\x16RequestTaskSlotRequest\x12\x0f\n\x07task_id\x18\x01 \x01(\t\x12\x0e\n\x06ttl_ms\x18\x02 \x01(\x03\"9\n\x17RequestTaskSlotResponse\x12\x0f\n\x07slot_id\x18\x01 \x01(\t\x12\r\n\x05state\x18\x02 \x01(\t\":\n\tBlockInfo\x12\n\n\x02id\x18\x01 \x01(\t\x12\x0e\n\x06height\x18\x02 \x01(\x04\x12\x11\n\ttimestamp\x18\x03 \x01(\x03\"2\n\x12\x46unctionCallConfig\x12\x0c\n\x04type\x18\x01 \x01(\t\x12\x0e\n\x06\x63onfig\x18\x02 \x01(\x0c\"-\n\rResultHandler\x12\x0c\n\x04type\x18\x01 \x01(\t\x12\x0e\n\x06\x63onfig\x18\x02 \x01(\x0c\"\xa4\x01\n\tTaskInput\x12\x0f\n\x07task_id\x18\x01 \x01(\t\x12;\n\x14\x66unction_call_config\x18\x02 \x01(\x0b\x32\x1d.worker.v1.FunctionCallConfig\x12\x30\n\x0eresult_handler\x18\x03 \x01(\x0b\x32\x18.worker.v1.ResultHandler\x12\x17\n\x0ftask_timeout_ms\x18\x04 \x01(\x03\"H\n\x11SubmitTaskRequest\x12\"\n\x04task\x18\x01 \x01(\x0b\x32\x14.worker.v1.TaskInput\x12\x0f\n\x07slot_id\x18\x02 \x01(\t\"#\n\x12SubmitTaskResponse\x12\r\n\x05state\x18\x01 \x01(\t\"\'\n\x14GetTaskResultRequest\x12\x0f\n\x07task_id\x18\x01 \x01(\t\"Z\n\x0cPluginResult\x12\x13\n\x0bplugin_name\x18\x01 \x01(\t\x12\x0f\n\x07success\x18\x02 \x01(\x08\x12\x14\n\x0c\x66\x61ilure_code\x18\x03 \x01(\t\x12\x0e\n\x06result\x18\x04 \x01(\x0c\"i\n\rExecuteResult\x12\x14\n\x0c\x66\x61ilure_code\x18\x01 \x01(\t\x12\x11\n\tretryable\x18\x02 \x01(\x08\x12/\n\x0eplugin_results\x18\x03 \x03(\x0b\x32\x17.worker.v1.PluginResult\"O\n\nTaskResult\x12\x0f\n\x07success\x18\x01 \x01(\x08\x12\x30\n\x0e\x65xecute_result\x18\x02 \x01(\x0b\x32\x18.worker.v1.ExecuteResult\"^\n\x15GetTaskResultResponse\x12\x0f\n\x07task_id\x18\x01 \x01(\t\x12\r\n\x05state\x18\x02 \x01(\t\x12%\n\x06result\x18\x03 \x01(\x0b\x32\x15.worker.v1.TaskResult\"%\n\x11WatchTasksRequest\x12\x10\n\x08task_ids\x18\x01 \x03(\t\"\xa2\x01\n\nTaskUpdate\x12\x0f\n\x07task_id\x18\x01 \x01(\t\x12\r\n\x05state\x18\x02 \x01(\t\x12\x13\n\x0bis_terminal\x18\x03 \x01(\x08\x12\x13\n\x0bworker_addr\x18\x04 \x01(\t\x12\x14\n\x0ctimestamp_ms\x18\x05 \x01(\x03\x12%\n\x06result\x18\x06 \x01(\x0b\x32\x15.worker.v1.TaskResult\x12\r\n\x05\x65rror\x18\x07 \x01(\t*\x8e\x02\n\tErrorCode\x12\x1a\n\x16\x45RROR_CODE_UNSPECIFIED\x10\x00\x12\x1f\n\x1b\x45RROR_CODE_INVALID_ARGUMENT\x10\x01\x12\x17\n\x13\x45RROR_CODE_INTERNAL\x10\x02\x12\x16\n\x12\x45RROR_CODE_NO_SLOT\x10\x03\x12\x1a\n\x16\x45RROR_CODE_UNAVAILABLE\x10\x04\x12\x1b\n\x17\x45RROR_CODE_INVALID_SLOT\x10\x05\x12\x18\n\x14\x45RROR_CODE_NOT_FOUND\x10\x06\x12!\n\x1d\x45RROR_CODE_NO_EXECUTABLE_SLOT\x10\x07\x12\x1d\n\x19\x45RROR_CODE_SLOT_UNCERTAIN\x10\x08\x32\xcd\x02\n\rWorkerService\x12X\n\x0fRequestTaskSlot\x12!.worker.v1.RequestTaskSlotRequest\x1a\".worker.v1.RequestTaskSlotResponse\x12I\n\nSubmitTask\x12\x1c.worker.v1.SubmitTaskRequest\x1a\x1d.worker.v1.SubmitTaskResponse\x12R\n\rGetTaskResult\x12\x1f.worker.v1.GetTaskResultRequest\x1a .worker.v1.GetTaskResultResponse\x12\x43\n\nWatchTasks\x12\x1c.worker.v1.WatchTasksRequest\x1a\x15.worker.v1.TaskUpdate0\x01\x42!Z\x1f\x62lockx/api/grpc/worker/workerpbb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0c\x62lockx.proto\x12\tworker.v1\"9\n\x16RequestTaskSlotRequest\x12\x0f\n\x07task_id\x18\x01 \x01(\t\x12\x0e\n\x06ttl_ms\x18\x02 \x01(\x03\"9\n\x17RequestTaskSlotResponse\x12\x0f\n\x07slot_id\x18\x01 \x01(\t\x12\r\n\x05state\x18\x02 \x01(\t\":\n\tBlockInfo\x12\n\n\x02id\x18\x01 \x01(\t\x12\x0e\n\x06height\x18\x02 \x01(\x04\x12\x11\n\ttimestamp\x18\x03 \x01(\x03\"2\n\x12\x46unctionCallConfig\x12\x0c\n\x04type\x18\x01 \x01(\t\x12\x0e\n\x06\x63onfig\x18\x02 \x01(\x0c\"-\n\rResultHandler\x12\x0c\n\x04type\x18\x01 \x01(\t\x12\x0e\n\x06\x63onfig\x18\x02 \x01(\x0c\"\x8b\x01\n\tTaskInput\x12\x0f\n\x07task_id\x18\x01 \x01(\t\x12;\n\x14\x66unction_call_config\x18\x02 \x01(\x0b\x32\x1d.worker.v1.FunctionCallConfig\x12\x30\n\x0eresult_handler\x18\x03 \x01(\x0b\x32\x18.worker.v1.ResultHandler\"H\n\x11SubmitTaskRequest\x12\"\n\x04task\x18\x01 \x01(\x0b\x32\x14.worker.v1.TaskInput\x12\x0f\n\x07slot_id\x18\x02 \x01(\t\"#\n\x12SubmitTaskResponse\x12\r\n\x05state\x18\x01 \x01(\t\"\'\n\x14GetTaskResultRequest\x12\x0f\n\x07task_id\x18\x01 \x01(\t\"Z\n\x0cPluginResult\x12\x13\n\x0bplugin_name\x18\x01 \x01(\t\x12\x0f\n\x07success\x18\x02 \x01(\x08\x12\x14\n\x0c\x66\x61ilure_code\x18\x03 \x01(\t\x12\x0e\n\x06result\x18\x04 \x01(\x0c\"i\n\rExecuteResult\x12\x14\n\x0c\x66\x61ilure_code\x18\x01 \x01(\t\x12\x11\n\tretryable\x18\x02 \x01(\x08\x12/\n\x0eplugin_results\x18\x03 \x03(\x0b\x32\x17.worker.v1.PluginResult\"O\n\nTaskResult\x12\x0f\n\x07success\x18\x01 \x01(\x08\x12\x30\n\x0e\x65xecute_result\x18\x02 \x01(\x0b\x32\x18.worker.v1.ExecuteResult\"^\n\x15GetTaskResultResponse\x12\x0f\n\x07task_id\x18\x01 \x01(\t\x12\r\n\x05state\x18\x02 \x01(\t\x12%\n\x06result\x18\x03 \x01(\x0b\x32\x15.worker.v1.TaskResult\"%\n\x11WatchTasksRequest\x12\x10\n\x08task_ids\x18\x01 \x03(\t\"\xa2\x01\n\nTaskUpdate\x12\x0f\n\x07task_id\x18\x01 \x01(\t\x12\r\n\x05state\x18\x02 \x01(\t\x12\x13\n\x0bis_terminal\x18\x03 \x01(\x08\x12\x13\n\x0bworker_addr\x18\x04 \x01(\t\x12\x14\n\x0ctimestamp_ms\x18\x05 \x01(\x03\x12%\n\x06result\x18\x06 \x01(\x0b\x32\x15.worker.v1.TaskResult\x12\r\n\x05\x65rror\x18\x07 \x01(\t*\x8e\x02\n\tErrorCode\x12\x1a\n\x16\x45RROR_CODE_UNSPECIFIED\x10\x00\x12\x1f\n\x1b\x45RROR_CODE_INVALID_ARGUMENT\x10\x01\x12\x17\n\x13\x45RROR_CODE_INTERNAL\x10\x02\x12\x16\n\x12\x45RROR_CODE_NO_SLOT\x10\x03\x12\x1a\n\x16\x45RROR_CODE_UNAVAILABLE\x10\x04\x12\x1b\n\x17\x45RROR_CODE_INVALID_SLOT\x10\x05\x12\x18\n\x14\x45RROR_CODE_NOT_FOUND\x10\x06\x12!\n\x1d\x45RROR_CODE_NO_EXECUTABLE_SLOT\x10\x07\x12\x1d\n\x19\x45RROR_CODE_SLOT_UNCERTAIN\x10\x08\x32\xcd\x02\n\rWorkerService\x12X\n\x0fRequestTaskSlot\x12!.worker.v1.RequestTaskSlotRequest\x1a\".worker.v1.RequestTaskSlotResponse\x12I\n\nSubmitTask\x12\x1c.worker.v1.SubmitTaskRequest\x1a\x1d.worker.v1.SubmitTaskResponse\x12R\n\rGetTaskResult\x12\x1f.worker.v1.GetTaskResultRequest\x1a .worker.v1.GetTaskResultResponse\x12\x43\n\nWatchTasks\x12\x1c.worker.v1.WatchTasksRequest\x1a\x15.worker.v1.TaskUpdate0\x01\x42!Z\x1f\x62lockx/api/grpc/worker/workerpbb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -32,8 +32,8 @@ _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'blockx_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   _globals['DESCRIPTOR']._loaded_options = None
   _globals['DESCRIPTOR']._serialized_options = b'Z\037blockx/api/grpc/worker/workerpb'
-  _globals['_ERRORCODE']._serialized_start=1204
-  _globals['_ERRORCODE']._serialized_end=1474
+  _globals['_ERRORCODE']._serialized_start=1179
+  _globals['_ERRORCODE']._serialized_end=1449
   _globals['_REQUESTTASKSLOTREQUEST']._serialized_start=27
   _globals['_REQUESTTASKSLOTREQUEST']._serialized_end=84
   _globals['_REQUESTTASKSLOTRESPONSE']._serialized_start=86
@@ -45,25 +45,25 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_RESULTHANDLER']._serialized_start=257
   _globals['_RESULTHANDLER']._serialized_end=302
   _globals['_TASKINPUT']._serialized_start=305
-  _globals['_TASKINPUT']._serialized_end=469
-  _globals['_SUBMITTASKREQUEST']._serialized_start=471
-  _globals['_SUBMITTASKREQUEST']._serialized_end=543
-  _globals['_SUBMITTASKRESPONSE']._serialized_start=545
-  _globals['_SUBMITTASKRESPONSE']._serialized_end=580
-  _globals['_GETTASKRESULTREQUEST']._serialized_start=582
-  _globals['_GETTASKRESULTREQUEST']._serialized_end=621
-  _globals['_PLUGINRESULT']._serialized_start=623
-  _globals['_PLUGINRESULT']._serialized_end=713
-  _globals['_EXECUTERESULT']._serialized_start=715
-  _globals['_EXECUTERESULT']._serialized_end=820
-  _globals['_TASKRESULT']._serialized_start=822
-  _globals['_TASKRESULT']._serialized_end=901
-  _globals['_GETTASKRESULTRESPONSE']._serialized_start=903
-  _globals['_GETTASKRESULTRESPONSE']._serialized_end=997
-  _globals['_WATCHTASKSREQUEST']._serialized_start=999
-  _globals['_WATCHTASKSREQUEST']._serialized_end=1036
-  _globals['_TASKUPDATE']._serialized_start=1039
-  _globals['_TASKUPDATE']._serialized_end=1201
-  _globals['_WORKERSERVICE']._serialized_start=1477
-  _globals['_WORKERSERVICE']._serialized_end=1810
+  _globals['_TASKINPUT']._serialized_end=444
+  _globals['_SUBMITTASKREQUEST']._serialized_start=446
+  _globals['_SUBMITTASKREQUEST']._serialized_end=518
+  _globals['_SUBMITTASKRESPONSE']._serialized_start=520
+  _globals['_SUBMITTASKRESPONSE']._serialized_end=555
+  _globals['_GETTASKRESULTREQUEST']._serialized_start=557
+  _globals['_GETTASKRESULTREQUEST']._serialized_end=596
+  _globals['_PLUGINRESULT']._serialized_start=598
+  _globals['_PLUGINRESULT']._serialized_end=688
+  _globals['_EXECUTERESULT']._serialized_start=690
+  _globals['_EXECUTERESULT']._serialized_end=795
+  _globals['_TASKRESULT']._serialized_start=797
+  _globals['_TASKRESULT']._serialized_end=876
+  _globals['_GETTASKRESULTRESPONSE']._serialized_start=878
+  _globals['_GETTASKRESULTRESPONSE']._serialized_end=972
+  _globals['_WATCHTASKSREQUEST']._serialized_start=974
+  _globals['_WATCHTASKSREQUEST']._serialized_end=1011
+  _globals['_TASKUPDATE']._serialized_start=1014
+  _globals['_TASKUPDATE']._serialized_end=1176
+  _globals['_WORKERSERVICE']._serialized_start=1452
+  _globals['_WORKERSERVICE']._serialized_end=1785
 # @@protoc_insertion_point(module_scope)

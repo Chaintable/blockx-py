@@ -69,7 +69,6 @@ message TaskInput {
   string             task_id              = 1;
   FunctionCallConfig function_call_config = 2;
   ResultHandler      result_handler       = 3; // optional
-  int64              task_timeout_ms      = 4; // optional duration; 0 = worker default; capped by worker.maxTaskTimeoutMs
 }
 
 message SubmitTaskRequest {
