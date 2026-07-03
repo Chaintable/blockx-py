@@ -152,6 +152,7 @@ class Task:
                timeout: Optional[float] = None,
                ttl_ms: Optional[int] = None,
                use_watch: Optional[bool] = None) -> TaskResult:
+        """timeout：任务在 worker 上的执行上限（秒），worker enforce；None 用 worker 默认。"""
         dto = self._to_dto()
         resp = _client.submit_and_wait(
             dto,
