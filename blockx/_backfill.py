@@ -23,7 +23,6 @@ from blockx._task import TaskBuilder
 DEFAULT_CONCURRENCY = 10
 DEFAULT_RETRY = 2
 DEFAULT_SPARK_THRESHOLD = 1000  # bundle 数 >= 此值 且有 operator 时，走 spark 预过滤
-MAX_FAILURE_DETAIL_LINES = 5
 
 
 def _default_progress(done: int, total: int, bundle_id: int, ok: bool) -> None:
@@ -94,17 +93,11 @@ class BackfillSummary:
         ]
         if self.failed:
             lines.append(f"  失败码分布  = {dict(self.failure_codes)}")
-            shown = self.failed_bundles[:20]
-            more = "" if len(self.failed_bundles) <= 20 else f" ...(+{len(self.failed_bundles) - 20})"
-            lines.append(f"  失败 bundle = {shown}{more}")
+            lines.append(f"  失败 bundle = {self.failed_bundles}")
             if self.failure_details:
-                lines.append("  失败详情样例:")
-                for detail in self.failure_details[:MAX_FAILURE_DETAIL_LINES]:
+                lines.append("  失败详情:")
+                for detail in self.failure_details:
                     lines.append(f"    - {detail}")
-                if len(self.failure_details) > MAX_FAILURE_DETAIL_LINES:
-                    lines.append(
-                        f"    ...(+{len(self.failure_details) - MAX_FAILURE_DETAIL_LINES})"
-                    )
         lines.append("=" * 56)
         return "\n".join(lines)
 
