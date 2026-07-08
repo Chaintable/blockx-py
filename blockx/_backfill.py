@@ -22,7 +22,6 @@ from blockx._task import TaskBuilder
 
 DEFAULT_CONCURRENCY = 10
 DEFAULT_RETRY = 2
-DEFAULT_SPARK_THRESHOLD = 1000  # bundle 数 >= 此值 且有 operator 时，走 spark 预过滤
 
 
 def _default_progress(done: int, total: int, bundle_id: int, ok: bool) -> None:
@@ -49,8 +48,8 @@ def _resolve_spark_runner(spark_runner):
         from blockx._internal.spark_submit import run_spark_filter
     except ModuleNotFoundError as e:
         raise RuntimeError(
-            "bundle 数 >= spark_threshold 且有 operator，需要 spark 预过滤，但 Phase 2 "
-            "集群提交（blockx/_internal/spark_submit.py）尚未接入；可显式传 spark_runner=… 注入。"
+            "use_spark=True 且 config 带 operator，需要 spark 预过滤，但 Phase 2 集群提交"
+            "（blockx/_internal/spark_submit.py）尚未接入；可显式传 spark_runner=… 注入。"
         ) from e
     return run_spark_filter
 
@@ -141,7 +140,7 @@ def backfill_block_bundles(
     retry: int = DEFAULT_RETRY,
     timeout: Optional[float] = None,
     resolver=None,
-    spark_threshold: int = DEFAULT_SPARK_THRESHOLD,
+    use_spark: bool = False,
     spark_runner=None,
     progress=None,
 ) -> BackfillSummary:
@@ -158,9 +157,9 @@ def backfill_block_bundles(
                   上限受 worker maxTaskTimeoutMs 限制（当前部署 8h），超限被 worker 拒（InvalidArgument）。
         resolver: resolver(table_name, number) -> bundleBucket(完整文件路径)；
                   None 时用 blockx._internal.io.resolve_bundle_file（连 Glue iceberg 解析）。
-        spark_threshold: bundle 数阈值（默认 1000）。bundle 数 >= 此值 **且** config 带
-                  operator 时，先用 spark 预过滤（Phase 2）；否则一律走 Phase 1（iceberg
-                  解析 + operator 透传给后端 duckdb-go）。测试时可设小值强制走 spark 路径。
+        use_spark: 是否启用 spark 预过滤（默认 False）。为 True **且** config 带 operator
+                  时，先用 spark 预过滤（Phase 2）；否则一律走 Phase 1（iceberg 解析 +
+                  operator 透传给后端 duckdb-go），与 bundle 数无关。
         spark_runner: Phase 2 spark 提交器，签名 (config, start, end, *, timeout) ->
                   (config_for_submit, resolver)：config_for_submit 是 operator 已剥离的模板，
                   resolver 把被过滤的表映射到 spark 输出文件 / "NO_BUNDLE_FILE"。None 时懒导入
@@ -184,10 +183,11 @@ def backfill_block_bundles(
 
     on_progress = _default_progress if progress is None else progress
     bundle_count = end_bundle_id - start_bundle_id + 1
-    # Phase 2 决策：bundle 数过阈值 + 有 operator → spark 预过滤，结果换进 config/resolver。
-    # spark job 失败 → runner 抛 RuntimeError，整批 abort（不进 per-bundle 重试）。
+    # Phase 2 决策：显式 use_spark=True + 有 operator → spark 预过滤，结果换进 config/resolver。
+    # 默认（use_spark=False）一律不走 spark。spark job 失败 → runner 抛 RuntimeError，整批
+    # abort（不进 per-bundle 重试）。
     cleanup = None
-    if _config_has_operator(config) and bundle_count >= spark_threshold:
+    if _config_has_operator(config) and use_spark:
         if progress is None:
             print(
                 f"[backfill] spark 预过滤 {bundle_count} 个 bundle"
