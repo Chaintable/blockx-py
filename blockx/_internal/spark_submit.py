@@ -1,6 +1,6 @@
 """Phase 2 spark 预过滤：提交 EMR-on-EKS 任务，把 trigger 表按 operator 过滤进临时 S3。
 
-backfill_block_bundles 在「bundle 数 >= spark_threshold 且 config 带 operator」时调
+backfill_block_bundles 在「use_spark=True 且 config 带 operator」时调
 run_spark_filter(config, start, end)，拿回 (operator 已剥离的 config, 新 resolver)，
 之后照常走 Phase 1 的滑动提交编排。
 
