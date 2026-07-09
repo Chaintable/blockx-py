@@ -101,6 +101,35 @@ class BackfillSummary:
         return "\n".join(lines)
 
 
+def _build_prefetch_resolver(config, start_bundle_id, end_bundle_id):
+    """整段一次预解析每个 trigger 源表的 {bundle: file} map，返回带兜底的 resolver。
+
+    map 命中 → 直接返回（内存查表，零 IO）；未命中（空 bundle / 非 bundle= 布局 / 预解析
+    失败）→ 回退 resolve_bundle_file 逐 bundle 权威解析，语义与不预解析完全一致。
+    """
+    from blockx._internal.io import resolve_bundle_file, resolve_bundle_file_map
+
+    sources = getattr(config, "triggerSources", None) or []
+    maps = {}
+    for s in sources:
+        table = s.get("table") if isinstance(s, dict) else None
+        tname = getattr(table, "name", table) if table is not None else ""
+        if not tname or tname in maps:
+            continue
+        try:
+            maps[tname] = resolve_bundle_file_map(tname, start_bundle_id, end_bundle_id)
+        except Exception:  # noqa: BLE001 —— 预解析失败不致命：整表回退逐 bundle
+            maps[tname] = None
+
+    def resolver(table_name, number):
+        mp = maps.get(table_name)
+        if mp is not None and number in mp:
+            return mp[number]
+        return resolve_bundle_file(table_name, number)
+
+    return resolver
+
+
 def _run_one(bundle_id, config, handler, resolver, retry, timeout):
     """解析 + 提交单个 bundle，失败重试至多 retry 次。返回 (bundle_id, ok, failure_code)。
 
@@ -142,6 +171,7 @@ def backfill_block_bundles(
     resolver=None,
     use_spark: bool = False,
     spark_runner=None,
+    prefetch_resolve: bool = True,
     progress=None,
 ) -> BackfillSummary:
     """对 [start_bundle_id, end_bundle_id]（闭区间）每个 bundle 提交一个 blockX task。
@@ -160,6 +190,10 @@ def backfill_block_bundles(
         use_spark: 是否启用 spark 预过滤（默认 False）。为 True **且** config 带 operator
                   时，先用 spark 预过滤（Phase 2）；否则一律走 Phase 1（iceberg 解析 +
                   operator 透传给后端 duckdb-go），与 bundle 数无关。
+        prefetch_resolve: 是否整段一次性预解析 bundle→文件 映射（默认 True）。仅在未显式传
+                  resolver 时生效。开时 N 个 bundle 的 iceberg 解析从 N 次 proxy 调用降到 1 次
+                  （对大 trigger 表这是并发拉不上去的主因）；未命中项回退逐 bundle 权威解析。
+                  传 False 复原逐 bundle 解析（做对照 / 排查用）。
         spark_runner: Phase 2 spark 提交器，签名 (config, start, end, *, timeout) ->
                   (config_for_submit, resolver)：config_for_submit 是 operator 已剥离的模板，
                   resolver 把被过滤的表映射到 spark 输出文件 / "NO_BUNDLE_FILE"。None 时懒导入
@@ -204,6 +238,14 @@ def backfill_block_bundles(
         if new_resolver is not None:  # None = operator 里没有可下推的过滤，照旧
             resolver = new_resolver
             cleanup = getattr(new_resolver, "cleanup", None)
+
+    # 预解析：默认（非 spark、未显式传 resolver）路径下，一次性把整段 [start,end] 的
+    # bundle→文件 映射拿回来，替代逐 bundle 各来一次重解析。proxy 侧 Glue.ResolveDataFiles
+    # 对大 trigger 表每次都 LoadTable+PlanFiles（~1.5s 且并发扩展性差 —— 这是 concurrency
+    # 拉不上去的真正瓶颈）；整段一次调用同样 ~1.5s，于是 N 个 bundle 的解析从 N×1.5s 降到
+    # 1×1.5s。未命中的 bundle（空 / 非 bundle= 布局）回退逐 bundle 权威解析，正确性不变。
+    if resolver is None and prefetch_resolve:
+        resolver = _build_prefetch_resolver(config, start_bundle_id, end_bundle_id)
 
     bundle_ids = list(range(start_bundle_id, end_bundle_id + 1))
     summary = BackfillSummary(total=len(bundle_ids))
