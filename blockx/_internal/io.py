@@ -29,6 +29,7 @@ SDK 侧便捷入口 resolve_bundle_file(table, bundle_number) 负责换算后再
 """
 
 import os
+import re
 
 # EMR-on-EKS 的 cluster/role/image/log/runner entryPoint 等 infra 配置现由 proxy 侧
 # (emulator/proxy) 单独硬编码持有——SDK 不再直连 EMR，也不再复制这份配置，免双份漂移。
@@ -105,6 +106,14 @@ class BundleIO:
     def resolve_data_file(self, table_name: str, lo_height: int, hi_height: int) -> str:
         raise NotImplementedError
 
+    def resolve_data_files(self, table_name: str, lo_height: int, hi_height: int) -> list:
+        """返回 [lo_height, hi_height] 区间当前 snapshot 的**全部** live data 文件路径。
+
+        resolve_data_file 是它的单文件特例（区间恰好覆盖一个 bundle）。回填预解析
+        （resolve_bundle_file_map）用它一次拿回整段所有文件，省掉逐 bundle 各来一次。
+        """
+        raise NotImplementedError
+
     def put_object(self, uri: str, data: bytes) -> None:
         raise NotImplementedError
 
@@ -144,6 +153,10 @@ class _LocalIO(BundleIO):
         # 本地后端在 iceberg.py（单测直接打它 + monkeypatch；故按模块属性 call-time 取）
         from blockx._internal import iceberg
         return iceberg.resolve_data_file(table_name, lo_height, hi_height)
+
+    def resolve_data_files(self, table_name, lo_height, hi_height):
+        from blockx._internal import iceberg
+        return iceberg.resolve_data_files(table_name, lo_height, hi_height)
 
     def put_object(self, uri, data):
         bucket, key = split_s3_uri(uri)
@@ -230,12 +243,11 @@ class _ProxyIO(BundleIO):
             self._glue = glue_pb2_grpc.GlueStub(self._chan)
         return self._s3, self._emr
 
-    def resolve_data_file(self, table_name, lo_height, hi_height):
+    def resolve_data_files(self, table_name, lo_height, hi_height):
         # proxy 侧 Glue.ResolveDataFiles = _load_table + scan(block_height 区间).plan_files()，
-        # 回 file_paths 列表；0/1/>1 的语义判定在 SDK 这边（与 _LocalIO/iceberg.py 一致）。
-        # namespace 是 proxy 启动配置（ICEBERG_NAMESPACE），不经 wire 传。
+        # 回 file_paths 列表（当前 snapshot 的全部 live 文件）。namespace 是 proxy 启动配置
+        # （ICEBERG_NAMESPACE），不经 wire 传。语义判定（0/1/>1）留给上层。
         from blockx._internal._proxy_grpc import glue_pb2
-        from blockx._bundle import NO_BUNDLE_FILE
         self._stubs()
         resp = self._glue.ResolveDataFiles(
             glue_pb2.ResolveDataFilesRequest(
@@ -244,7 +256,12 @@ class _ProxyIO(BundleIO):
                 high_block_height=hi_height,
             )
         )
-        files = list(resp.file_paths)
+        return list(resp.file_paths)
+
+    def resolve_data_file(self, table_name, lo_height, hi_height):
+        # 单 bundle 特例：区间恰好覆盖一个 bundle，当前 snapshot 内应只 1 个 live 文件。
+        from blockx._bundle import NO_BUNDLE_FILE
+        files = self.resolve_data_files(table_name, lo_height, hi_height)
         if not files:
             return NO_BUNDLE_FILE  # 没文件 = 空 bundle，后端空写
         if len(files) > 1:
@@ -352,3 +369,42 @@ def resolve_bundle_file(table_name: str, bundle_number: int) -> str:
     from blockx._bundle import bundle_height_range
     lo, hi = bundle_height_range(bundle_number)
     return current_io().resolve_data_file(table_name, lo, hi)
+
+
+# data 文件物理路径里的 bundle 分区目录：.../bundle=<N>/bundle-data-*.parquet。
+# 表在 iceberg 视角是 unpartitioned（按 block_height 统计裁剪），但写入布局仍把每个
+# bundle 落在独立的 bundle=N/ 目录，故可从路径反解出该文件属于哪个 bundle。
+_BUNDLE_DIR_RE = re.compile(r"/bundle=(\d+)/")
+
+
+def resolve_bundle_file_map(table_name: str, start_bundle: int, end_bundle: int) -> dict:
+    """一次性解析 [start_bundle, end_bundle] 全区间的 {bundle_number: file_path} 映射。
+
+    对逐 bundle 各调一次 resolve 的替代：整段高度区间**一次** resolve_data_files 拿回所有
+    live 文件，再按路径里的 bundle=N 分桶。proxy 侧 Glue.ResolveDataFiles 对大 trigger 表
+    每次都要 LoadTable+PlanFiles（~1.5s 且并发扩展性差），整段一次调用同样 ~1.5s —— 于是
+    N 个 bundle 的解析从 N×1.5s 降到 1×1.5s。
+
+    返回的 map 只含解析到 bundle= 目录、且高度落在 [start, end] 内的文件。路径不含 bundle=
+    （非该布局）或某 bundle 无文件的，不进 map —— 调用方对未命中项回退逐 bundle 权威解析，
+    正确性与逐 bundle 完全一致（空 bundle → NO_BUNDLE_FILE）。
+    """
+    from blockx._bundle import bundle_height_range
+    lo, _ = bundle_height_range(start_bundle)
+    _, hi = bundle_height_range(end_bundle)
+    files = current_io().resolve_data_files(table_name, lo, hi)
+    result = {}
+    for f in files:
+        mo = _BUNDLE_DIR_RE.search(f)
+        if mo is None:
+            continue  # 非 bundle=N/ 布局 → 交回逐 bundle 兜底
+        n = int(mo.group(1))
+        if not (start_bundle <= n <= end_bundle):
+            continue  # 区间边界文件的富余项，忽略
+        if n in result and result[n] != f:
+            raise RuntimeError(
+                f"{table_name} bundle={n} 当前 snapshot 命中多个 live 文件："
+                f"{result[n]} / {f}"
+            )
+        result[n] = f
+    return result

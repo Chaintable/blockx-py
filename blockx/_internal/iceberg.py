@@ -105,6 +105,48 @@ def resolve_data_file(
         or _DEFAULT_REGION
     )
 
+    files = resolve_data_files(
+        table_name, lo_height, hi_height,
+        namespace=namespace, catalog=catalog, region=region,
+    )
+    if not files:
+        return NO_BUNDLE_FILE  # 没文件 = 空 bundle，后端空写
+    if len(files) > 1:
+        raise RuntimeError(
+            f"{table_name} 高度区间 [{lo_height}, {hi_height}] 单 snapshot 应只 1 个 live "
+            f"data 文件，实得 {len(files)}：{files}"
+        )
+    return files[0]
+
+
+def resolve_data_files(
+    table_name: str,
+    lo_height: int,
+    hi_height: int,
+    *,
+    namespace: str = None,
+    catalog: str = None,
+    region: str = None,
+) -> list:
+    """返回 [lo_height, hi_height] 区间当前 snapshot 的**全部** live data 文件路径（原始列表）。
+
+    resolve_data_file 是它「区间恰好一个 bundle」的单文件特例。回填预解析走这个，一次高度
+    区间 plan_files 拿回整段所有文件。
+    """
+    namespace = namespace or _default_namespace()
+    if not namespace:
+        raise ValueError(
+            "iceberg namespace 缺失：设 BLOCKX_ICEBERG_NAMESPACE，"
+            "或设 BLOCKX_BUNDLE_BUCKET（末段当 namespace）"
+        )
+    catalog = catalog or os.environ.get(_CATALOG_ENV, _DEFAULT_CATALOG)
+    region = (
+        region
+        or os.environ.get(_REGION_ENV)
+        or os.environ.get("AWS_DEFAULT_REGION")
+        or _DEFAULT_REGION
+    )
+
     try:
         from pyiceberg.expressions import And, GreaterThanOrEqual, LessThanOrEqual
     except ImportError as e:  # pragma: no cover - 环境缺依赖时的提示
@@ -115,12 +157,4 @@ def resolve_data_file(
         GreaterThanOrEqual("block_height", lo_height),
         LessThanOrEqual("block_height", hi_height),
     )
-    files = [t.file.file_path for t in tbl.scan(row_filter=expr).plan_files()]
-    if not files:
-        return NO_BUNDLE_FILE  # 没文件 = 空 bundle，后端空写
-    if len(files) > 1:
-        raise RuntimeError(
-            f"{table_name} 高度区间 [{lo_height}, {hi_height}] 单 snapshot 应只 1 个 live "
-            f"data 文件，实得 {len(files)}：{files}"
-        )
-    return files[0]
+    return [t.file.file_path for t in tbl.scan(row_filter=expr).plan_files()]
