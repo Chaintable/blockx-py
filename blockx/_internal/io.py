@@ -343,6 +343,7 @@ def set_io_provider(provider) -> None:
     """注入 BundleIO 实现（测试 / 显式切换）。传 None 复位为默认（按 env 重新决定）。"""
     global _provider
     _provider = provider
+    _effective_table_cache.clear()  # 换 IO 实现 = 换环境，表布局判定跟着作废
 
 
 def current_io() -> BundleIO:
@@ -365,16 +366,72 @@ def resolve_bundle_file(table_name: str, bundle_number: int) -> str:
 
     bundle→高度区间换算（bundle_height_range）在这里完成，IO 边界（resolve_data_file）只收
     高度区间、不碰 bundle 概念。供 __init__ 公共导出 / call_config / spark_submit 调用。
+
+    用户一律传原表名，event/state 的布局差异在这里吸收（见 _resolve_with_archive_fallback）。
     """
     from blockx._bundle import bundle_height_range
     lo, hi = bundle_height_range(bundle_number)
-    return current_io().resolve_data_file(table_name, lo, hi)
+    return _resolve_with_archive_fallback(table_name, lo, hi)
 
 
 # data 文件物理路径里的 bundle 分区目录：.../bundle=<N>/bundle-data-*.parquet。
 # 表在 iceberg 视角是 unpartitioned（按 block_height 统计裁剪），但写入布局仍把每个
 # bundle 落在独立的 bundle=N/ 目录，故可从路径反解出该文件属于哪个 bundle。
 _BUNDLE_DIR_RE = re.compile(r"/bundle=(\d+)/")
+
+# ── 原表名 → ._archive 回退 ──────────────────────────────────────────────
+# 用户一律传原表名，不用区分 event/state；两种表的 S3 布局差异在 resolve 层吸收：
+#   event 表：原表名的 iceberg 副本就是 bundle=N/ 布局 → 直接命中，零额外开销。
+#   state 表：原表名副本是扁平全表快照（多文件、无 bundle=，按高度区间扫会命中全部
+#            文件），历史版本在派生表 <表名>._archive（bundle=N/ 布局）→ 回退解析它。
+# 判据用**路径形状**（命中文件是否在 /bundle=N/ 目录下）而非"是否报错"：state 表快照
+# 恰好单文件时原表名不报错，但那不是 bundle 布局，按报错判会把整张当前态静默当成一个
+# bundle 传给后端；按路径判则正确回退 archive。两个名字都解析失败才真正报错。
+# 决策结果按表缓存（进程级）：拿到结构性证据（原名命中 bundle= 文件 / archive 派生表
+# 存在）才写入，之后每 bundle 只解析一次有效名，不重复双查。
+_ARCHIVE_SUFFIX = "._archive"
+_effective_table_cache = {}
+
+
+def _resolve_with_archive_fallback(table_name: str, lo: int, hi: int) -> str:
+    from blockx._bundle import NO_BUNDLE_FILE
+
+    io = current_io()
+    effective = _effective_table_cache.get(table_name)
+    if effective is not None:
+        return io.resolve_data_file(effective, lo, hi)
+
+    try:
+        base = io.resolve_data_file(table_name, lo, hi)
+        base_err = None
+    except Exception as e:  # noqa: BLE001 —— 多文件（state 快照）等，记下来试 archive
+        base, base_err = None, e
+
+    if base is not None and base != NO_BUNDLE_FILE and _BUNDLE_DIR_RE.search(base):
+        _effective_table_cache[table_name] = table_name
+        return base
+
+    # 显式传了 ._archive 名：没有再上一层的派生表，原名结果就是最终结果
+    if table_name.endswith(_ARCHIVE_SUFFIX):
+        if base_err is not None:
+            raise base_err
+        return base
+
+    archive = table_name + _ARCHIVE_SUFFIX
+    try:
+        resolved = io.resolve_data_file(archive, lo, hi)
+    except Exception as arch_err:  # noqa: BLE001
+        if base_err is None and base == NO_BUNDLE_FILE:
+            # 原表名可解析且该区间无文件、又没有 archive 派生表 → event 表空 bundle
+            return NO_BUNDLE_FILE
+        raise RuntimeError(
+            f"{table_name} 原表名与 {archive} 都解析失败；"
+            f"原表名: {base_err or f'非 bundle= 布局文件 {base}'}；archive: {arch_err}"
+        ) from arch_err
+
+    # archive 派生表存在 ⇒ state 表，此后以 archive 为准（文件或空 bundle 都是权威结果）
+    _effective_table_cache[table_name] = archive
+    return resolved
 
 
 def resolve_bundle_file_map(table_name: str, start_bundle: int, end_bundle: int) -> dict:
@@ -388,11 +445,55 @@ def resolve_bundle_file_map(table_name: str, start_bundle: int, end_bundle: int)
     返回的 map 只含解析到 bundle= 目录、且高度落在 [start, end] 内的文件。路径不含 bundle=
     （非该布局）或某 bundle 无文件的，不进 map —— 调用方对未命中项回退逐 bundle 权威解析，
     正确性与逐 bundle 完全一致（空 bundle → NO_BUNDLE_FILE）。
+
+    与 resolve_bundle_file 同一套原表名→._archive 回退：原表名整段无 bundle= 命中（state
+    快照 / 解析报错）时改解析 archive 派生表；两者都不可用时返回空 map 或抛错，逐 bundle
+    兜底路径会给出与 _resolve_with_archive_fallback 一致的权威结果。
     """
     from blockx._bundle import bundle_height_range
     lo, _ = bundle_height_range(start_bundle)
     _, hi = bundle_height_range(end_bundle)
-    files = current_io().resolve_data_files(table_name, lo, hi)
+    io = current_io()
+
+    effective = _effective_table_cache.get(table_name)
+    if effective is not None:
+        files = io.resolve_data_files(effective, lo, hi)
+        return _bundle_map_from_files(effective, files, start_bundle, end_bundle)
+
+    try:
+        files = io.resolve_data_files(table_name, lo, hi)
+        base_err = None
+    except Exception as e:  # noqa: BLE001 —— 记下来试 archive
+        files, base_err = None, e
+    result = _bundle_map_from_files(table_name, files or [], start_bundle, end_bundle)
+    if result:
+        _effective_table_cache[table_name] = table_name
+        return result
+
+    if table_name.endswith(_ARCHIVE_SUFFIX):
+        if base_err is not None:
+            raise base_err
+        return {}
+
+    archive = table_name + _ARCHIVE_SUFFIX
+    try:
+        archive_files = io.resolve_data_files(archive, lo, hi)
+    except Exception as arch_err:  # noqa: BLE001
+        if base_err is None:
+            # 原表名可读但整段无 bundle= 命中且无 archive 派生表（event 空区间 /
+            # 非常规布局）→ 空 map，逐 bundle 兜底给权威结论
+            return {}
+        raise RuntimeError(
+            f"{table_name} 原表名与 {archive} 都解析失败；"
+            f"原表名: {base_err}；archive: {arch_err}"
+        ) from arch_err
+
+    _effective_table_cache[table_name] = archive
+    return _bundle_map_from_files(archive, archive_files, start_bundle, end_bundle)
+
+
+def _bundle_map_from_files(table_name, files, start_bundle, end_bundle) -> dict:
+    """按路径里的 bundle=N 把文件列表分桶成 {bundle: file}；重复命中同 bundle 抛错。"""
     result = {}
     for f in files:
         mo = _BUNDLE_DIR_RE.search(f)
