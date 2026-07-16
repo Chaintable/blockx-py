@@ -12,10 +12,15 @@ debug 解析：显式 True/False 优先；未传（None）时读 env `BLOCKDB_DE
 import os
 
 from blockx._call_config import _block_to_dict, _json_dumps
+from blockx._bundle import BUNDLE_SIZE, bundle_height_range
 
 
 def _env_debug() -> bool:
     return os.environ.get("BLOCKDB_DEBUG", "").lower() in ("1", "true", "yes", "on")
+
+
+def _table_name(t):
+    return getattr(t, "name", t) if t else ""
 
 
 # condition.policy 别名 → wire 枚举值（PascalCase，对齐后端）。
@@ -205,3 +210,123 @@ class TableUpsertsResultHandler:
 
     def to_proto_type(self) -> str:
         return "TableUpsertsResultHandler"
+
+
+# ===========================================================================
+# 新 Pythonic 结果处理器（doc §三）——命名/类型拍平，wire 与后端契约不变：
+#   BlockTableWriteHandler   合并 BlockWriteHandler + BlockBundleWriteResultHandler(+Template)
+#   NormalTableWriteHandler  = TableUpsertsResultHandler（targetTable→table）
+#   ReturnValueHandler       = ReturnValueResultHandler
+# 旧类保留（过渡期不破坏现有 notebook / 脚本）；新类只是更像 Python 的入口，
+# to_proto_type() 各自回到既有 plugin 名，后端零改动。
+# ===========================================================================
+
+
+def _overwrite_block_dict(overwrite) -> dict:
+    """单块 overwrite → wire 的 block dict。int=只给高度；block 对象=全量 {id,height,timestamp}。"""
+    if overwrite is None:
+        return {}
+    if isinstance(overwrite, dict):
+        return dict(overwrite)
+    if isinstance(overwrite, int) and not isinstance(overwrite, bool):
+        return {"height": overwrite}
+    return _block_to_dict(overwrite)
+
+
+class BlockTableWriteHandler:
+    """block 表结果处理器——单块或多块（一个 bundle / 区间）都用它，按区块高度覆盖写。
+
+    `overwrite` 一个参数区分粒度（约定：**单值 = 单块，二元组 = 范围**）：
+      - `overwrite=h`（int）或 block 对象 → 单块，wire 同旧 `BlockWriteHandler`
+        （type `BlockWriteResultHandler`）。
+      - `overwrite=(start, end)` 二元组   → 区间 / 一个 bundle，wire 同旧
+        `BlockBundleWriteResultHandler`（type `BlockBundleWriteResultHandler`，`number=end//1000`）。
+      - 回填时传 `overwrite=None`：`for_bundle(n)` 逐 bundle 填 `bundle_height_range(n)`。
+
+    合并旧的 `BlockWriteHandler` + `BlockBundleWriteResultHandler`（+Template），wire 类型不变。
+    """
+
+    def __init__(self, table=None, overwrite=None, debug=None, *,
+                 targetTable=None, block=None):
+        self.targetTable = _table_name(table if table is not None else targetTable)
+        # block= 是旧 BlockWriteHandler 的参数名，等价单块 overwrite（向后兼容）
+        self.overwrite = overwrite if overwrite is not None else block
+        self.debug = _env_debug() if debug is None else bool(debug)
+
+    def _is_range(self) -> bool:
+        return isinstance(self.overwrite, (tuple, list)) and len(self.overwrite) == 2
+
+    def to_dict(self) -> dict:
+        if self._is_range():
+            _, hi = self.overwrite
+            d = {"targetTable": self.targetTable,
+                 "blockBundle": {"number": int(hi) // BUNDLE_SIZE}}
+        else:
+            d = {"targetTable": self.targetTable,
+                 "block": _overwrite_block_dict(self.overwrite)}
+        if self.debug:
+            d["debug"] = True
+        return d
+
+    def to_proto_config(self) -> bytes:
+        return _json_dumps(self.to_dict())
+
+    def to_proto_type(self) -> str:
+        # 单块 / 区间各回到既有 plugin 名，后端按类型分流不变
+        return "BlockBundleWriteResultHandler" if self._is_range() else "BlockWriteResultHandler"
+
+    def for_bundle(self, number: int) -> "BlockTableWriteHandler":
+        """满足 backfill 的 handler.for_bundle(n) 协议。overwrite 已定则复用自身；
+        未定（回填典型用法）则逐 bundle 填 bundle_height_range(n)（即 number=n）。"""
+        if self.overwrite is not None:
+            return self
+        h = BlockTableWriteHandler(table=self.targetTable, debug=self.debug)
+        h.overwrite = bundle_height_range(number)
+        return h
+
+
+class NormalTableWriteHandler:
+    """普通表（L1）upsert 结果处理器——即旧 `TableUpsertsResultHandler`，改名 + `table=` 参数。
+
+    condition 不变：`(列, policy)`，policy 与 blockdb-py `upsert_rows` 同款
+    （`if_smaller` / `if_larger`，`UpdateIfSmaller` 等别名也接受）；不传 = 按 id 普通 upsert。
+    wire 类型仍是 `TableUpsertsResultHandler`。
+    """
+
+    def __init__(self, table=None, condition=None, debug=None, *, targetTable=None):
+        self.targetTable = _table_name(table if table is not None else targetTable)
+        self.condition = _normalize_condition(condition)
+        self.debug = _env_debug() if debug is None else bool(debug)
+
+    def to_dict(self) -> dict:
+        d = {"targetTable": self.targetTable}
+        if self.condition is not None:
+            d["condition"] = dict(self.condition)
+        if self.debug:
+            d["debug"] = True
+        return d
+
+    def to_proto_config(self) -> bytes:
+        return _json_dumps(self.to_dict())
+
+    def for_bundle(self, number: int) -> "NormalTableWriteHandler":
+        return self
+
+    def to_proto_type(self) -> str:
+        return "TableUpsertsResultHandler"
+
+
+class ReturnValueHandler:
+    """只回传函数返回值、不写表——即旧 `ReturnValueResultHandler` 改名。wire 类型不变。"""
+
+    def to_dict(self) -> dict:
+        return {}
+
+    def to_proto_config(self) -> bytes:
+        return b"{}"
+
+    def for_bundle(self, number: int) -> "ReturnValueHandler":
+        return self
+
+    def to_proto_type(self) -> str:
+        return "ReturnValueResultHandler"

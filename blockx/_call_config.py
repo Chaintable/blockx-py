@@ -30,6 +30,8 @@ import datetime as _dt
 import inspect
 import json
 import textwrap
+from dataclasses import dataclass, field
+from typing import Any, List
 
 from blockx.function import Function
 
@@ -128,10 +130,52 @@ def _trigger_to_dict(t: dict) -> dict:
     return entry
 
 
+@dataclass
+class Trigger:
+    """一个源触发：源表 + 业务函数 + 参数 + 可选预处理算子（typed，取代裸 dict）。
+
+    - table:       BlockTable | str，源表。
+    - func:        Function | callable | str | None，内联函数 / 已注册 functionId / None。
+    - function_id: 直接给已注册函数 id（等价 func 传 str）。
+    - code:        直接给源码（字符串或 {"sourceCode": ...}）。
+    - params:      追加给函数的参数，含 ${源表} 占位；行由后端按占位注入。
+    - operator:    可选，filter/dedup 预处理算子（filter() 的 JSON / dict / 带 to_dict 的对象）。
+
+    序列化成与旧 triggerSources[i] 完全一致的 dict（wire 不变），交给 _trigger_to_dict /
+    _bundle_trigger_to_dict 走既有路径。
+    """
+
+    table: Any = None
+    func: Any = None
+    function_id: str = ""
+    code: Any = None
+    params: List[Any] = field(default_factory=list)
+    operator: Any = None
+
+    def to_source_dict(self) -> dict:
+        d: dict = {"table": self.table, "params": list(self.params or [])}
+        if self.func is not None:
+            d["func"] = self.func
+        if self.function_id:
+            d["functionId"] = self.function_id
+        if self.code is not None:
+            d["code"] = self.code
+        if self.operator is not None:
+            d["operator"] = self.operator
+        return d
+
+
+def _normalize_triggers(triggers, triggerSources) -> list:
+    """triggers（Trigger|dict 列表）优先；否则回退 legacy triggerSources（dict 列表）。"""
+    if triggers:
+        return [t.to_source_dict() if isinstance(t, Trigger) else dict(t) for t in triggers]
+    return list(triggerSources or [])
+
+
 class BlockTableCallConfig:
-    def __init__(self, block=None, triggerSources=None):
+    def __init__(self, block=None, triggers=None, triggerSources=None):
         self.block = block
-        self.triggerSources = list(triggerSources or [])
+        self.triggerSources = _normalize_triggers(triggers, triggerSources)
 
     def to_dict(self) -> dict:
         return {
@@ -222,9 +266,10 @@ class BlockBundleCallConfig:
          "triggerSources": [{"bundleBucket", "function"/"code", "param", "operator"?}, ...]}
     """
 
-    def __init__(self, number=None, triggerSources=None):
-        self.number = number
-        self.triggerSources = list(triggerSources or [])
+    def __init__(self, number=None, triggerSources=None, *, bundle=None, triggers=None):
+        # bundle 是 number 的新名（doc §三）；两者取其一。
+        self.number = number if number is not None else bundle
+        self.triggerSources = _normalize_triggers(triggers, triggerSources)
 
     def to_dict(self) -> dict:
         return {
@@ -248,8 +293,8 @@ class BlockBundleCallConfigTemplate:
     文件路径，写进 bundleBucket。
     """
 
-    def __init__(self, triggerSources=None):
-        self.triggerSources = list(triggerSources or [])
+    def __init__(self, triggerSources=None, *, triggers=None):
+        self.triggerSources = _normalize_triggers(triggers, triggerSources)
 
     def for_bundle(self, number: int, resolver=None) -> BlockBundleCallConfig:
         """实例化带 number 的 config。

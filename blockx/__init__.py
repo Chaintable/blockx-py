@@ -17,8 +17,14 @@ from blockx._call_config import (
     CallListCallConfig,
     BlockBundleCallConfig,
     BlockBundleCallConfigTemplate,
+    Trigger,
 )
 from blockx._handler import (
+    # 新 Pythonic 面（doc §三）
+    BlockTableWriteHandler,
+    NormalTableWriteHandler,
+    ReturnValueHandler,
+    # 旧名保留（过渡期，wire 与新类一致）
     BlockWriteHandler,
     ReturnValueResultHandler,
     BlockBundleWriteResultHandler,
@@ -32,19 +38,28 @@ from blockx._bundle import bundle_height_range
 
 __all__ = [
     "__version__",
+    # config
     "BlockTableCallConfig",
     "CallListCallConfig",
     "BlockBundleCallConfig",
     "BlockBundleCallConfigTemplate",
+    "Trigger",
+    # handler —— 新面
+    "BlockTableWriteHandler",
+    "NormalTableWriteHandler",
+    "ReturnValueHandler",
+    # handler —— 旧名（过渡）
     "BlockWriteHandler",
     "ReturnValueResultHandler",
     "BlockBundleWriteResultHandler",
     "BlockBundleWriteResultHandlerTemplate",
     "TableUpsertsResultHandler",
+    # task
     "TaskBuilder",
     "Task",
     "TaskResult",
     "Function",
+    # backfill / bundle
     "backfill_block_bundles",
     "BackfillSummary",
     "bundle_height_range",

@@ -62,6 +62,32 @@ class TaskResult:
         self.error = error
         self.raw = raw
 
+    # ---- 拍平的结果面（doc §三）：不用再钻 result.task_result.success / handler_result ----
+    @property
+    def ok(self) -> bool:
+        return bool(getattr(self.task_result, "success", False))
+
+    @property
+    def rows_written(self) -> int:
+        """写表 handler 回报的写入行数；取不到 → 0。"""
+        r = self.handler_result
+        if isinstance(r, dict):
+            for k in ("written_rows", "rows_written", "writtenRows"):
+                if k in r:
+                    return int(r[k] or 0)
+        return 0
+
+    @property
+    def returned(self):
+        """ReturnValueHandler 时的函数返回值（list[dict] / dict）；其余为 None。"""
+        return self.handler_result
+
+    def raise_for_status(self) -> "TaskResult":
+        """失败即抛（可选，链式）。"""
+        if not self.ok:
+            raise RuntimeError(f"task failed: {self.error or 'unknown'}")
+        return self
+
 
 def _decode_payload(payload):
     if isinstance(payload, (bytes, bytearray)) and payload:
