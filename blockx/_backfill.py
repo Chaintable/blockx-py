@@ -269,6 +269,14 @@ def backfill_block_bundles(
                     summary.failure_details.append(
                         BackfillFailure(bundle_id, code, message)
                     )
+                    # 失败当场打出来，别让用户等整批跑完才知道哪挂了。主线程内单点
+                    # 打印，不会和 worker 线程交错；只在重试耗尽的最终失败才到这，不误报
+                    # 重试后自愈的瞬时错。末尾 summary 仍给全量汇总（分布 + 列表）。
+                    print(
+                        f"[backfill] ✗ bundle {bundle_id} 失败: {code}"
+                        + (f" — {message}" if message else ""),
+                        flush=True,
+                    )
                 done += 1
                 if on_progress is not None:
                     try:
