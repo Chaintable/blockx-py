@@ -35,9 +35,16 @@ from blockx.function import Function
 
 
 def _json_default(o):
-    """blockdb 行常带 datetime / bytes，序列化时帮用户兜底转可 JSON 类型。"""
+    """业务参数偶尔带 datetime / bytes，序列化时帮用户兜底转可 JSON 类型。
+
+    datetime 统一转 RFC3339 字符串（与 blockdb 时间戳口径一致）；naive 当 UTC，
+    '+00:00' 归一成 'Z'。
+    """
     if isinstance(o, _dt.datetime):
-        return int(o.timestamp())
+        if o.tzinfo is None:
+            o = o.replace(tzinfo=_dt.timezone.utc)
+        s = o.isoformat()
+        return s[:-6] + "Z" if s.endswith("+00:00") else s
     if isinstance(o, (bytes, bytearray)):
         return "0x" + o.hex()
     raise TypeError(f"Type {type(o).__name__} is not JSON serializable")
@@ -55,7 +62,7 @@ def _block_to_dict(block) -> dict:
     return {
         "id": getattr(block, "id", ""),
         "height": getattr(block, "height", 0),
-        "timestamp": getattr(block, "timestamp", 0),
+        "timestamp": getattr(block, "timestamp", ""),
     }
 
 
