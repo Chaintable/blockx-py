@@ -183,14 +183,14 @@ from blockx import TaskBuilder, Task
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `poll_interval` | `float \| None` | None | 轮询间隔秒 |
+| `poll_interval` | `float \| None` | None | 仅 `use_watch=False` 时的轮询间隔秒 |
 | `timeout` | `float \| None` | None | 超时秒 |
 | `ttl_ms` | `int \| None` | None | Slot TTL 毫秒 |
 | `coordinator_addr` | `str \| None` | None | 覆盖 Coordinator 地址 |
 | `worker_addr` | `str \| None` | None | 直连 Worker 地址 |
-| `use_watch` | `bool \| None` | None | 是否用 WatchTasks stream |
+| `use_watch` | `bool \| None` | None | 是否用 WatchTasks stream；默认开启，关闭后 polling 不具备 task 保活能力 |
 
-**执行流程：** `Coordinator.ReserveWorkerSlot` → `Worker.SubmitTask` → `Worker.WatchTasks`（兜底 `GetTaskResult` 轮询）
+**执行流程：** `Coordinator.ReserveWorkerSlot` → `Worker.SubmitTask` → `Worker.WatchTasks`。Watch 断线时 SDK 会用一次 `GetTaskResult` 确认终态；task 仍运行则继续重建 Watch，而不是永久退化为 polling。
 
 ### `Task.to_dict() → dict`
 

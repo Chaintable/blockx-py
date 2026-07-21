@@ -82,12 +82,15 @@ class WorkerServiceServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def WatchTasks(self, request, context):
-        """WatchTasks is a server-streaming subscription: the client sends one
-        request listing the taskIds to watch; the server first emits one
-        TaskUpdate per requested taskId carrying the current snapshot, and then
-        pushes one terminal TaskUpdate per task as it converges.  The stream
-        closes when every requested task has produced its terminal update or the
-        client cancels the RPC.
+        """WatchTasks is both a server-streaming subscription and the running
+        credential for each non-terminal task in the request. The server first
+        emits one TaskUpdate per requested taskId carrying the current snapshot,
+        then pushes one terminal TaskUpdate per task as it converges. A running
+        task continues while at least one WatchTasks stream remains attached;
+        after the last stream detaches, the worker starts its configured
+        watch-disconnect grace and fails the task with WATCH_DISCONNECTED if no
+        stream reconnects. The stream closes after every requested task produces
+        a terminal update or the client cancels the RPC.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

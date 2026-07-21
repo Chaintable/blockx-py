@@ -6,11 +6,12 @@ submit_and_wait 流程：
   1. CoordinatorService.ReserveWorkerSlot(task_id) → {worker_addr, slot_id}
   2. WorkerService.SubmitTask(task=TaskInput, slot_id=...) via proxy
      proxy 按 x-blockx-worker-addr header 路由到 slot 所在 pod
-  3. 终态：优先 WatchTasks（推荐），否则 GetTaskResult 轮询
+  3. 终态：默认持续维持/重建 WatchTasks；仅显式 use_watch=False 时轮询
 
 DTO -> proto 转换在这里完成（上层只持有 dataclass DTO，不依赖 pb2）。
 """
 
+import logging
 import os
 import time
 
@@ -40,6 +41,16 @@ CLIENT_WAIT_GRACE = 30.0
 CLIENT_WAIT_CEILING = float(os.environ.get("BLOCKX_TASK_CLIENT_WAIT_CEILING", "3600"))
 
 _TERMINAL_STATES = {"SUCCEEDED", "FAILED"}
+_WATCH_RETRYABLE_STATUS = {
+    grpc.StatusCode.CANCELLED,
+    grpc.StatusCode.UNKNOWN,
+    grpc.StatusCode.UNAVAILABLE,
+    grpc.StatusCode.INTERNAL,
+}
+_WATCH_RETRY_INITIAL_BACKOFF = 0.2
+_WATCH_RETRY_MAX_BACKOFF = 5.0
+
+_LOG = logging.getLogger(__name__)
 
 
 # ---------- proto helpers ----------
@@ -165,31 +176,132 @@ def submit_and_wait(task_input,
     deadline = time.monotonic() + client_wait
 
     if use_watch:
+        return _wait_with_watch(
+            task_id, slot_worker_addr, deadline, client_wait, timeout,
+        )
+    return _wait_with_polling(
+        task_id, slot_worker_addr, deadline, client_wait, timeout, poll_interval,
+    )
+
+
+def _wait_with_watch(task_id: str, slot_worker_addr: str, deadline: float,
+                     client_wait: float, timeout: float):
+    """Keep a WatchTasks stream alive until the task reaches terminal.
+
+    A transport failure triggers one GetTaskResult confirmation. Polling may
+    discover terminal state, but a running task always returns to WatchTasks so
+    the worker's disconnect grace is renewed by an actual stream.
+    """
+    backoff = _WATCH_RETRY_INITIAL_BACKOFF
+    attempt = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _raise_client_timeout(task_id, client_wait, timeout)
+
+        attempt += 1
         try:
-            for upd in watch_tasks([task_id], rpc_timeout=client_wait,
-                                    slot_worker_addr=slot_worker_addr):
+            for upd in watch_tasks(
+                [task_id], rpc_timeout=remaining,
+                slot_worker_addr=slot_worker_addr,
+            ):
                 if upd.error:
-                    raise RuntimeError(f"task {task_id} unknown to worker: {upd.error}")
+                    raise RuntimeError(
+                        f"task {task_id} unknown to worker: {upd.error}"
+                    )
                 if upd.is_terminal or upd.state in _TERMINAL_STATES:
                     return _adapt_update_to_get_result(upd)
-            # 流意外结束，落到轮询兜底
-        except grpc.RpcError:
-            # gRPC 传输层错误（连接断开/超时等）→ fallback 到 get_task_result 轮询。
-            # 业务语义错误（RuntimeError）放行，让调用方直接看到。
-            pass
+            # A running stream must not end without a terminal update. Confirm
+            # current state once, then rebuild the Watch.
+            watch_error = None
+        except grpc.RpcError as exc:
+            if time.monotonic() >= deadline:
+                _raise_client_timeout(task_id, client_wait, timeout)
+            if not _is_retryable_watch_error(exc):
+                raise
+            watch_error = exc
 
-    while True:
-        resp = get_task_result(task_id, slot_worker_addr=slot_worker_addr)
-        state = getattr(resp, "state", "")
-        if resp.HasField("result") or state in _TERMINAL_STATES:
-            return resp
-        if time.monotonic() >= deadline:
-            exec_desc = f"{timeout:.0f}s" if timeout and timeout > 0 else "worker default"
-            raise TimeoutError(
-                f"client gave up after {client_wait:.0f}s waiting for task {task_id} result "
-                f"(exec limit={exec_desc}; task may still be terminating on worker)"
+        terminal = _get_terminal_during_reconnect(
+            task_id, slot_worker_addr, deadline,
+        )
+        if terminal is not None:
+            return terminal
+
+        sleep_for = min(backoff, max(0.0, deadline - time.monotonic()))
+        if sleep_for <= 0:
+            _raise_client_timeout(task_id, client_wait, timeout)
+        if watch_error is None:
+            _LOG.warning(
+                "WatchTasks stream ended before terminal for task %s; "
+                "reconnecting in %.2fs (attempt %d)",
+                task_id, sleep_for, attempt,
             )
-        time.sleep(poll_interval)
+        else:
+            _LOG.warning(
+                "WatchTasks transport error for task %s (%s); reconnecting "
+                "in %.2fs (attempt %d)",
+                task_id, watch_error.code().name, sleep_for, attempt,
+            )
+        time.sleep(sleep_for)
+        backoff = min(_WATCH_RETRY_MAX_BACKOFF, backoff * 2)
+
+
+def _get_terminal_during_reconnect(task_id: str, slot_worker_addr: str,
+                                   deadline: float):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    try:
+        resp = get_task_result(
+            task_id,
+            rpc_timeout=min(5.0, remaining),
+            slot_worker_addr=slot_worker_addr,
+        )
+    except grpc.RpcError as exc:
+        if _is_retryable_watch_error(exc):
+            return None
+        raise
+    if _is_terminal_response(resp):
+        return resp
+    return None
+
+
+def _wait_with_polling(task_id: str, slot_worker_addr: str, deadline: float,
+                       client_wait: float, timeout: float,
+                       poll_interval: float):
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _raise_client_timeout(task_id, client_wait, timeout)
+        resp = get_task_result(
+            task_id,
+            rpc_timeout=min(5.0, remaining),
+            slot_worker_addr=slot_worker_addr,
+        )
+        if _is_terminal_response(resp):
+            return resp
+        sleep_for = min(poll_interval, max(0.0, deadline - time.monotonic()))
+        if sleep_for <= 0:
+            _raise_client_timeout(task_id, client_wait, timeout)
+        time.sleep(sleep_for)
+
+
+def _is_terminal_response(resp) -> bool:
+    state = getattr(resp, "state", "")
+    return resp.HasField("result") or state in _TERMINAL_STATES
+
+
+def _is_retryable_watch_error(exc: grpc.RpcError) -> bool:
+    return exc.code() in _WATCH_RETRYABLE_STATUS
+
+
+def _raise_client_timeout(task_id: str, client_wait: float,
+                          timeout: float) -> None:
+    exec_desc = f"{timeout:.0f}s" if timeout and timeout > 0 else "worker default"
+    raise TimeoutError(
+        f"client gave up after {client_wait:.0f}s waiting for task {task_id} result "
+        f"(exec limit={exec_desc}; task may still be terminating on worker)"
+    )
 
 
 def _adapt_update_to_get_result(upd) -> "blockx_pb2.GetTaskResultResponse":

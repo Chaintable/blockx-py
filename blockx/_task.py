@@ -3,7 +3,7 @@
 调用流程见 docs/blockx-grpc-tutorial.md：
   1. Coordinator.ReserveWorkerSlot(task_id) → {worker_addr, slot_id}
   2. Worker.SubmitTask(task=TaskInput, slot_id=...)  at worker_addr
-  3. Worker.WatchTasks([task_id])（推荐）或 GetTaskResult 轮询直到 terminal
+  3. Worker.WatchTasks([task_id]) 持续等待 terminal；断线后自动重连
 
 新版 proto TaskInput 只有 {task_id, function_call_config, result_handler}；
 chain_id / block_info 已下沉到 functionCallConfig.config 与 resultHandler.config。

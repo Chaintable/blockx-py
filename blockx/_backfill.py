@@ -153,6 +153,12 @@ def _run_one(bundle_id, config, handler, resolver, retry, timeout):
                 or getattr(result.task_result, "message", "")
                 or ""
             )
+            # The worker uses this terminal when the Notebook no longer holds
+            # the task's Watch credential. Starting a fresh task cannot repair
+            # that lost owner, so do not amplify the disconnect into repeated
+            # backfill submissions.
+            if last_code == "WATCH_DISCONNECTED":
+                break
         except Exception as e:  # noqa: BLE001 —— 解析/提交任意异常都计入失败码，继续重试
             last_code = f"EXC:{type(e).__name__}"
             last_message = str(e)

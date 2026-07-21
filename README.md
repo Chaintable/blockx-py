@@ -92,7 +92,7 @@ for table_id, block in sub.listen():
 ```
 
 `task.submit()` 走完整流程：`Coordinator.ReserveWorkerSlot` → `Worker.SubmitTask` →
-`Worker.WatchTasks`（兜底 `GetTaskResult` 轮询）。`task_id` 由 SDK 内部 uuid 生成，
+`Worker.WatchTasks`（断线时用 `GetTaskResult` 确认终态后继续重连）。`task_id` 由 SDK 内部 uuid 生成，
 用户不需要也不能传。
 
 §1.2 写入【普通表（L1）】：`TableUpsertsResultHandler`

@@ -13,7 +13,9 @@ Client
 Client
   ├─ WorkerService.RequestTaskSlot(task_id, ttl_ms)
   ├─ WorkerService.SubmitTask(task, slot_id)
-  └─ WorkerService.WatchTasks([task_id])  或  GetTaskResult(task_id) 轮询
+  └─ WorkerService.WatchTasks([task_id]) 作为运行凭证并等待终态
+
+`GetTaskResult` 可用于断线时确认终态，但 polling 本身不保活；运行态 task 必须重建 `WatchTasks`。
 任务状态流转
 PENDING → QUEUED → RUNNING → SUCCEEDED
                            ↘ FAILED
@@ -72,12 +74,10 @@ service WorkerService {
   rpc SubmitTask(SubmitTaskRequest) returns (SubmitTaskResponse);
   rpc GetTaskResult(GetTaskResultRequest) returns (GetTaskResultResponse);
 
-  // WatchTasks is a server-streaming subscription: the client sends one
-  // request listing the taskIds to watch; the server first emits one
-  // TaskUpdate per requested taskId carrying the current snapshot, and then
-  // pushes one terminal TaskUpdate per task as it converges.  The stream
-  // closes when every requested task has produced its terminal update or the
-  // client cancels the RPC.
+  // WatchTasks is a server-streaming subscription and the running credential
+  // for non-terminal tasks. The worker starts disconnect grace after the last
+  // stream detaches and fails the task with WATCH_DISCONNECTED if no stream
+  // reconnects before the deadline.
   rpc WatchTasks(WatchTasksRequest) returns (stream TaskUpdate);
 }
 
@@ -180,4 +180,3 @@ message TaskUpdate {
   TaskResult result       = 6;
   string     error        = 7; // non-empty when task is unknown to this worker
 }
-
