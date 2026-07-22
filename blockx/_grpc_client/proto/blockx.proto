@@ -49,10 +49,10 @@ message RequestTaskSlotResponse {
 
 // ── SubmitTask ──────────────────────────────────────────────────────────────
 
-message BlockInfo {
+message Block {
   string id        = 1;
   uint64 height    = 2;
-  int64  timestamp = 3;
+  string timestamp = 3; // RFC3339
 }
 
 message FunctionCallConfig {
