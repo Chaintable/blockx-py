@@ -101,7 +101,7 @@ def watch_tasks(task_ids, rpc_timeout=None, slot_worker_addr: str = None):
 
 
 def submit_and_wait(task_input, poll_interval: float = 0.0, timeout: float = 0.0,
-                    ttl_ms: int = 0, use_watch: bool = True, cluster: str = "block"):
+                    ttl_ms: int = 0, use_watch: bool = True, cluster: str = "bundle"):
     task_id = getattr(task_input, "task_id", "mock-task")
     slot = reserve_worker_slot(task_id)
     submit_task(task_input, slot.slot_id)

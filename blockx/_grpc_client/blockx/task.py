@@ -71,6 +71,10 @@ def _to_proto_task_input(dto, task_timeout_ms: int = 0) -> "blockx_pb2.TaskInput
 # 所以同一个 coordinator_channel() 即可，选哪个 stub 就是选哪个集群。worker 侧不受影响：
 # bundle coordinator 返回的 worker_addr 本就是 bundle 集群的 pod，后续 worker RPC 靠
 # x-blockx-worker-addr 直连过去。
+#
+# 默认 = bundle：blockx 的 coordinator/worker task 路径**只用于 backfill**（realtime 直接走
+# blockdb 写，不经 coordinator），backfill 流量一律进独立的 bundle 集群。故所有提交默认
+# cluster=bundle；block 作为显式 opt-out 保留（极少数要打回原集群时才传）。
 CLUSTER_BLOCK = "block"
 CLUSTER_BUNDLE = "bundle"
 _COORDINATOR_STUBS = {
@@ -84,11 +88,12 @@ _COORDINATOR_STUBS = {
 def reserve_worker_slot(task_id: str,
                         timeout: float = DEFAULT_RESERVE_TIMEOUT,
                         retry_interval: float = DEFAULT_RESERVE_RETRY_INTERVAL,
-                        cluster: str = CLUSTER_BLOCK):
+                        cluster: str = CLUSTER_BUNDLE):
     """连 coordinator 获取 (worker_addr, slot_id). 没拿到 slot 会重试到 timeout.
 
-    cluster: CLUSTER_BLOCK 走 CoordinatorService，CLUSTER_BUNDLE 走 BundleCoordinatorService
-             （proxy 按 gRPC method path 分流到对应集群）。
+    cluster: 默认 CLUSTER_BUNDLE 走 BundleCoordinatorService（backfill 集群）；
+             CLUSTER_BLOCK 走原 CoordinatorService（显式 opt-out）。proxy 按 gRPC method
+             path 分流到对应集群。
     """
     try:
         stub_cls, request_cls = _COORDINATOR_STUBS[cluster]
@@ -158,7 +163,7 @@ def submit_and_wait(task_input,
                     timeout: float = None,
                     ttl_ms: int = DEFAULT_TTL_MS,
                     use_watch: bool = True,
-                    cluster: str = CLUSTER_BLOCK):
+                    cluster: str = CLUSTER_BUNDLE):
     """三段：Coordinator.ReserveWorkerSlot → Worker.SubmitTask → Watch/Poll。
 
     所有连接经 UDS proxy（PROXY_SOCKET_PATH 必须设置）。
@@ -167,7 +172,7 @@ def submit_and_wait(task_input,
     timeout：任务在 worker 上的执行上限（秒）→ TaskInput.task_timeout_ms，由 worker enforce；
     None/<=0 用 worker 默认。客户端等待由此派生（见 CLIENT_WAIT_*），不单独暴露。
 
-    cluster：抢 slot 走哪套 coordinator（CLUSTER_BLOCK / CLUSTER_BUNDLE），只影响
+    cluster：抢 slot 走哪套 coordinator，默认 CLUSTER_BUNDLE（backfill 集群），只影响
     ReserveWorkerSlot；worker 段仍按 slot.worker_addr 路由，不受影响。
     """
     task_id = task_input.task_id

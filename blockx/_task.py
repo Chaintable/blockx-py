@@ -152,13 +152,13 @@ class Task:
                timeout: Optional[float] = None,
                ttl_ms: Optional[int] = None,
                use_watch: Optional[bool] = None,
-               cluster: str = "block") -> TaskResult:
+               cluster: str = "bundle") -> TaskResult:
         """timeout：任务在 worker 上的执行上限（秒），worker enforce；None 用 worker 默认。
 
         上限受 worker maxTaskTimeoutMs 限制（当前部署 8h），超限被 worker 拒（InvalidArgument）。
 
-        cluster：抢 slot 走哪套 coordinator（"block" / "bundle"）。默认 "block"；bundle 回填
-        传 "bundle"，请求经 proxy 按 gRPC method path 分流到 bundle 集群。
+        cluster：抢 slot 走哪套 coordinator。默认 "bundle"（blockx task 即 backfill，一律进
+        bundle 集群，经 proxy 按 gRPC method path 分流）；"block" 为显式 opt-out。
         """
         dto = self._to_dto()
         resp = _client.submit_and_wait(
