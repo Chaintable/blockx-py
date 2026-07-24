@@ -36,7 +36,7 @@ def watch_tasks(task_ids, rpc_timeout=None, slot_worker_addr=None):
 
 
 def submit_and_wait(task_input, poll_interval=None, timeout=None, ttl_ms=None,
-                    use_watch=None):
+                    use_watch=None, cluster=None):
     kwargs = {}
     if poll_interval is not None:
         kwargs["poll_interval"] = poll_interval
@@ -46,4 +46,6 @@ def submit_and_wait(task_input, poll_interval=None, timeout=None, ttl_ms=None,
         kwargs["ttl_ms"] = ttl_ms
     if use_watch is not None:
         kwargs["use_watch"] = use_watch
+    if cluster is not None:
+        kwargs["cluster"] = cluster
     return _task().submit_and_wait(task_input, **kwargs)

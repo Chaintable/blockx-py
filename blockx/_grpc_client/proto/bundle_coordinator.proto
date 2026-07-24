@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package bundlecoordinator.v1;
+
+option go_package = "github.com/Chaintable/blockx/api/grpc/bundlecoordinator/bundlecoordinatorpb";
+
+// BundleCoordinatorService is the bundle deployment entry point for acquiring
+// a Worker slot. It intentionally owns a distinct gRPC service identity so
+// callers can route bundle traffic by method path.
+service BundleCoordinatorService {
+  rpc ReserveWorkerSlot(ReserveWorkerSlotRequest) returns (ReserveWorkerSlotResponse);
+}
+
+message ReserveWorkerSlotRequest {
+  string task_id = 1;
+}
+
+message ReserveWorkerSlotResponse {
+  string task_id     = 1;
+  string worker_addr = 2;
+  string slot_id     = 3;
+}

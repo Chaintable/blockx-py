@@ -151,10 +151,14 @@ class Task:
     def submit(self, poll_interval: Optional[float] = None,
                timeout: Optional[float] = None,
                ttl_ms: Optional[int] = None,
-               use_watch: Optional[bool] = None) -> TaskResult:
+               use_watch: Optional[bool] = None,
+               cluster: str = "block") -> TaskResult:
         """timeout：任务在 worker 上的执行上限（秒），worker enforce；None 用 worker 默认。
 
         上限受 worker maxTaskTimeoutMs 限制（当前部署 8h），超限被 worker 拒（InvalidArgument）。
+
+        cluster：抢 slot 走哪套 coordinator（"block" / "bundle"）。默认 "block"；bundle 回填
+        传 "bundle"，请求经 proxy 按 gRPC method path 分流到 bundle 集群。
         """
         dto = self._to_dto()
         resp = _client.submit_and_wait(
@@ -163,6 +167,7 @@ class Task:
             timeout=timeout,
             ttl_ms=ttl_ms,
             use_watch=use_watch,
+            cluster=cluster,
         )
         plugin_name = (self.handler.to_proto_type()
                        if self.handler is not None
