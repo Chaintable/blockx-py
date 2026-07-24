@@ -23,8 +23,12 @@ from typing import Optional, Any
 
 from blockx._grpc_client import blockx as _client
 
-from blockx._call_config import BlockTableCallConfig
-from blockx._handler import BlockWriteHandler
+from blockx._call_config import (
+    BlockTableCallConfig,
+    CallListCallConfig,
+    BlockBundleCallConfig,
+)
+from blockx._handler import BlockWriteHandler, ReturnValueResultHandler
 
 
 # 服务端 plugin_name 通常 == handler.to_proto_type()。匹配不到回退第一条非空 plugin。
@@ -106,6 +110,30 @@ def _parse_response(resp, handler_plugin_name: str) -> TaskResult:
     )
 
 
+def _route_cluster(call_config, handler) -> str:
+    """按 task 的 config/handler 类型判断落哪个后端集群（block / bundle）。
+
+    blockx 有两套 coordinator：block（原集群）与 bundle（backfill 集群，独立部署）；
+    proxy 按 gRPC method path 分流（见 blockx/_grpc_client/blockx/task.py 的 CLUSTER_*）。
+    规则以 **config 为准**（handler 只在 config「两个都行」时才起作用）：
+
+      - BlockBundleCallConfig -> bundle（bundle 分区数据只有 bundle 集群能读）
+      - BlockTableCallConfig  -> block（实时 / 单块）
+      - CallListCallConfig    -> 「两个都行」：ReturnValueResultHandler 走 block，否则走
+                                 bundle（bundle 集群已部署，一律用它）
+      - 其它 / 未知 config    -> block（安全兜底）
+
+    冲突以 config 为准，例：BlockBundleCallConfig + ReturnValueResultHandler -> bundle。
+    """
+    if isinstance(call_config, BlockBundleCallConfig):
+        return "bundle"
+    if isinstance(call_config, BlockTableCallConfig):
+        return "block"
+    if isinstance(call_config, CallListCallConfig):
+        return "block" if isinstance(handler, ReturnValueResultHandler) else "bundle"
+    return "block"
+
+
 class Task:
     def __init__(self, call_config, handler):
         """call_config / handler 鸭子类型：要求 to_proto_type() / to_proto_config()。
@@ -152,22 +180,24 @@ class Task:
                timeout: Optional[float] = None,
                ttl_ms: Optional[int] = None,
                use_watch: Optional[bool] = None,
-               cluster: str = "block") -> TaskResult:
+               cluster: Optional[str] = None) -> TaskResult:
         """timeout：任务在 worker 上的执行上限（秒），worker enforce；None 用 worker 默认。
 
         上限受 worker maxTaskTimeoutMs 限制（当前部署 8h），超限被 worker 拒（InvalidArgument）。
 
-        cluster：抢 slot 走哪套 coordinator（"block" / "bundle"）。默认 "block"；bundle 回填
-        传 "bundle"，请求经 proxy 按 gRPC method path 分流到 bundle 集群。
+        cluster：抢 slot 走哪套 coordinator。默认 None → 按 config/handler 类型自动判定
+        （见 _route_cluster）；显式传 "block" / "bundle" 可覆盖自动判定。
         """
         dto = self._to_dto()
+        target_cluster = (cluster if cluster is not None
+                          else _route_cluster(self.call_config, self.handler))
         resp = _client.submit_and_wait(
             dto,
             poll_interval=poll_interval,
             timeout=timeout,
             ttl_ms=ttl_ms,
             use_watch=use_watch,
-            cluster=cluster,
+            cluster=target_cluster,
         )
         plugin_name = (self.handler.to_proto_type()
                        if self.handler is not None
