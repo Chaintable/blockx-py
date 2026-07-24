@@ -144,9 +144,9 @@ def _run_one(bundle_id, config, handler, resolver, retry, timeout):
             call_config = config.for_bundle(bundle_id, resolver=resolver)
             result_handler = handler.for_bundle(bundle_id)
             task = TaskBuilder.build(call_config=call_config, handler=result_handler)
-            # bundle 回填走 bundle 集群：抢 slot 用 BundleCoordinatorService，由 proxy 按
-            # gRPC method path 分流到 bundle coordinator（block 流量仍走原 coordinator）。
-            result = task.submit(timeout=timeout, cluster="bundle")
+            # 集群由 Task.submit 按 config/handler 类型自动判定（BlockBundleCallConfig →
+            # bundle 集群）；不显式传 cluster，见 blockx/_task.py _route_cluster。
+            result = task.submit(timeout=timeout)
             if bool(result.task_result.success):
                 return (bundle_id, True, None, "")
             last_code = getattr(result.task_result, "failure_code", "") or "UNKNOWN"
