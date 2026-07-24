@@ -21,6 +21,8 @@ import blockx_pb2  # noqa: E402
 import blockx_pb2_grpc  # noqa: E402
 import coordinator_pb2  # noqa: E402
 import coordinator_pb2_grpc  # noqa: E402
+import bundle_coordinator_pb2  # noqa: E402
+import bundle_coordinator_pb2_grpc  # noqa: E402
 
 from blockx._grpc_client import connection  # noqa: E402
 
@@ -63,18 +65,43 @@ def _to_proto_task_input(dto, task_timeout_ms: int = 0) -> "blockx_pb2.TaskInput
 
 # ---------- coordinator ----------
 
+# 两套 coordinator：block 走原 CoordinatorService，bundle 走独立的 BundleCoordinatorService。
+# 二者请求/响应消息体一致，只有 gRPC service 身份（method path）不同 —— proxy 挂在同一个
+# UDS 上按 method path 把请求分流到 block / bundle 两个后端集群（见 bundle_coordinator.proto）。
+# 所以同一个 coordinator_channel() 即可，选哪个 stub 就是选哪个集群。worker 侧不受影响：
+# bundle coordinator 返回的 worker_addr 本就是 bundle 集群的 pod，后续 worker RPC 靠
+# x-blockx-worker-addr 直连过去。
+CLUSTER_BLOCK = "block"
+CLUSTER_BUNDLE = "bundle"
+_COORDINATOR_STUBS = {
+    CLUSTER_BLOCK: (coordinator_pb2_grpc.CoordinatorServiceStub,
+                    coordinator_pb2.ReserveWorkerSlotRequest),
+    CLUSTER_BUNDLE: (bundle_coordinator_pb2_grpc.BundleCoordinatorServiceStub,
+                     bundle_coordinator_pb2.ReserveWorkerSlotRequest),
+}
+
+
 def reserve_worker_slot(task_id: str,
                         timeout: float = DEFAULT_RESERVE_TIMEOUT,
-                        retry_interval: float = DEFAULT_RESERVE_RETRY_INTERVAL):
-    """连 coordinator 获取 (worker_addr, slot_id). 没拿到 slot 会重试到 timeout."""
-    stub = coordinator_pb2_grpc.CoordinatorServiceStub(connection.coordinator_channel())
+                        retry_interval: float = DEFAULT_RESERVE_RETRY_INTERVAL,
+                        cluster: str = CLUSTER_BLOCK):
+    """连 coordinator 获取 (worker_addr, slot_id). 没拿到 slot 会重试到 timeout.
+
+    cluster: CLUSTER_BLOCK 走 CoordinatorService，CLUSTER_BUNDLE 走 BundleCoordinatorService
+             （proxy 按 gRPC method path 分流到对应集群）。
+    """
+    try:
+        stub_cls, request_cls = _COORDINATOR_STUBS[cluster]
+    except KeyError:
+        raise ValueError(
+            f"unknown cluster {cluster!r}; expected one of {sorted(_COORDINATOR_STUBS)}"
+        )
+    stub = stub_cls(connection.coordinator_channel())
     deadline = time.monotonic() + timeout
     last_err = None
     while True:
         try:
-            resp = stub.ReserveWorkerSlot(
-                coordinator_pb2.ReserveWorkerSlotRequest(task_id=task_id)
-            )
+            resp = stub.ReserveWorkerSlot(request_cls(task_id=task_id))
             if resp.slot_id:
                 return resp
         except Exception as e:  # noqa: BLE001
@@ -130,7 +157,8 @@ def submit_and_wait(task_input,
                     poll_interval: float = DEFAULT_POLL_INTERVAL,
                     timeout: float = None,
                     ttl_ms: int = DEFAULT_TTL_MS,
-                    use_watch: bool = True):
+                    use_watch: bool = True,
+                    cluster: str = CLUSTER_BLOCK):
     """三段：Coordinator.ReserveWorkerSlot → Worker.SubmitTask → Watch/Poll。
 
     所有连接经 UDS proxy（PROXY_SOCKET_PATH 必须设置）。
@@ -138,6 +166,9 @@ def submit_and_wait(task_input,
 
     timeout：任务在 worker 上的执行上限（秒）→ TaskInput.task_timeout_ms，由 worker enforce；
     None/<=0 用 worker 默认。客户端等待由此派生（见 CLIENT_WAIT_*），不单独暴露。
+
+    cluster：抢 slot 走哪套 coordinator（CLUSTER_BLOCK / CLUSTER_BUNDLE），只影响
+    ReserveWorkerSlot；worker 段仍按 slot.worker_addr 路由，不受影响。
     """
     task_id = task_input.task_id
 
@@ -147,7 +178,7 @@ def submit_and_wait(task_input,
     client_wait = (timeout + CLIENT_WAIT_GRACE) if timeout and timeout > 0 else CLIENT_WAIT_CEILING
 
     # 抢 slot 是控制面开销，用它自己的 DEFAULT_RESERVE_TIMEOUT，不复用执行上限。
-    slot = reserve_worker_slot(task_id)
+    slot = reserve_worker_slot(task_id, cluster=cluster)
     if not slot.worker_addr:
         raise RuntimeError(
             f"coordinator returned empty worker_addr for slot {slot.slot_id}, "
