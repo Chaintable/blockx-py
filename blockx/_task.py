@@ -28,7 +28,7 @@ from blockx._call_config import (
     CallListCallConfig,
     BlockBundleCallConfig,
 )
-from blockx._handler import BlockWriteHandler, ReturnValueResultHandler
+from blockx._handler import BlockWriteHandler
 
 
 # 服务端 plugin_name 通常 == handler.to_proto_type()。匹配不到回退第一条非空 plugin。
@@ -110,27 +110,24 @@ def _parse_response(resp, handler_plugin_name: str) -> TaskResult:
     )
 
 
-def _route_cluster(call_config, handler) -> str:
-    """按 task 的 config/handler 类型判断落哪个后端集群（block / bundle）。
+def _route_cluster(call_config) -> str:
+    """按 task 的 config 类型判断落哪个后端集群（block / bundle）。
 
-    blockx 有两套 coordinator：block（原集群）与 bundle（backfill 集群，独立部署）；
-    proxy 按 gRPC method path 分流（见 blockx/_grpc_client/blockx/task.py 的 CLUSTER_*）。
-    规则以 **config 为准**（handler 只在 config「两个都行」时才起作用）：
+    blockx 有两套 coordinator：block（原集群，实时 / 单块）与 bundle（backfill 集群，独立
+    部署）；proxy 按 gRPC method path 分流（见 blockx/_grpc_client/blockx/task.py 的
+    CLUSTER_*）。**任何 backfill 一律走 bundle**，只有实时单块走 block：
 
-      - BlockBundleCallConfig -> bundle（bundle 分区数据只有 bundle 集群能读）
-      - BlockTableCallConfig  -> block（实时 / 单块）
-      - CallListCallConfig    -> 「两个都行」：ReturnValueResultHandler 走 block，否则走
-                                 bundle（bundle 集群已部署，一律用它）
-      - 其它 / 未知 config    -> block（安全兜底）
+      - BlockTableCallConfig                       -> block（实时 / 单块）
+      - CallListCallConfig / BlockBundleCallConfig  -> bundle（回填 / 离线批处理）
+      - 其它 / 未知 config                         -> block（安全兜底）
 
-    冲突以 config 为准，例：BlockBundleCallConfig + ReturnValueResultHandler -> bundle。
+    handler 不影响集群：同一 backfill 无论 ReturnValueResultHandler 还是写表 handler 都走
+    bundle 集群。
     """
-    if isinstance(call_config, BlockBundleCallConfig):
-        return "bundle"
     if isinstance(call_config, BlockTableCallConfig):
         return "block"
-    if isinstance(call_config, CallListCallConfig):
-        return "block" if isinstance(handler, ReturnValueResultHandler) else "bundle"
+    if isinstance(call_config, (CallListCallConfig, BlockBundleCallConfig)):
+        return "bundle"
     return "block"
 
 
@@ -190,7 +187,7 @@ class Task:
         """
         dto = self._to_dto()
         target_cluster = (cluster if cluster is not None
-                          else _route_cluster(self.call_config, self.handler))
+                          else _route_cluster(self.call_config))
         resp = _client.submit_and_wait(
             dto,
             poll_interval=poll_interval,
