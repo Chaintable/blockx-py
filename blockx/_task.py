@@ -115,11 +115,11 @@ def _route_cluster(call_config) -> str:
 
     blockx 有两套 coordinator：block（原集群，实时 / 单块）与 bundle（backfill 集群，独立
     部署）；proxy 按 gRPC method path 分流（见 blockx/_grpc_client/blockx/task.py 的
-    CLUSTER_*）。**任何 backfill 一律走 bundle**，只有实时单块走 block：
+    CLUSTER_*）。**只有实时单块（BlockTableCallConfig）走 block，其余一律 bundle**：
 
       - BlockTableCallConfig                       -> block（实时 / 单块）
       - CallListCallConfig / BlockBundleCallConfig  -> bundle（回填 / 离线批处理）
-      - 其它 / 未知 config                         -> block（安全兜底）
+      - 其它 / 未知 config                         -> bundle（默认按 backfill 处理）
 
     handler 不影响集群：同一 backfill 无论 ReturnValueResultHandler 还是写表 handler 都走
     bundle 集群。
@@ -128,7 +128,7 @@ def _route_cluster(call_config) -> str:
         return "block"
     if isinstance(call_config, (CallListCallConfig, BlockBundleCallConfig)):
         return "bundle"
-    return "block"
+    return "bundle"
 
 
 class Task:
