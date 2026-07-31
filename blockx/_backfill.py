@@ -23,12 +23,11 @@ from blockx._task import TaskBuilder
 
 DEFAULT_CONCURRENCY = 10
 DEFAULT_RETRY = 2
-# proxy 单条共享 channel 的 HTTP/2 并发 stream 上限。proxy 的 ingress 用 grpc.NewServer()
-# 没设 MaxConcurrentStreams（emulator/proxy/ingress/ingress.go），blockx-py 这头又把 channel
-# 缓存复用（connection.py 的 _intercepted_channel @lru_cache），于是所有线程共用一条连接：
-# in-flight RPC 一超过这个数，多出来的就在 channel 里无限期排队、且回填 RPC 没设 deadline
-# → 整个 backfill 静默卡死、前端不报错。这里提前把它变成一个显式错误，别让用户干等。
-# 用环境变量兜底可调；真要突破得改 proxy 的 MaxConcurrentStreams 或客户端开 channel 池。
+# 并发上限（默认 200）。**这是【本地线程/PID 上限】的策略闸门，不是 proxy 限制**——后端
+# 确认"这不是 proxy api"：小 runtime 容器（vCPU=0.25）pids.max 满后再起线程会
+# `RuntimeError: can't start new thread`（proxy gRPC 默认另有 ~100 stream/连接，但通常先撞线程）。
+# 超过它容易撞线程上限；真撞到时下面提交循环已改成【报错而非卡死】。env 可调。
+# 真·拿掉这个上限 = SDK 改 grpc.asyncio 单线程异步（不起线程），不是 proxy 改动。
 MAX_CONCURRENCY = int(os.environ.get("BLOCKX_MAX_CONCURRENCY", "200"))
 
 
@@ -175,7 +174,7 @@ def backfill_block_bundles(
     config,
     handler,
     *,
-    concurrency: int = DEFAULT_CONCURRENCY,
+    concurrency: Optional[int] = None,  # DEPRECATED：见 docstring
     retry: int = DEFAULT_RETRY,
     timeout: Optional[float] = None,
     resolver=None,
@@ -190,7 +189,12 @@ def backfill_block_bundles(
         start_bundle_id / end_bundle_id: bundle 区间，闭区间。
         config:  BlockBundleCallConfigTemplate（无 number），逐 bundle for_bundle(n)。
         handler: BlockBundleWriteResultHandlerTemplate（无 number），逐 bundle for_bundle(n)。
-        concurrency: 滑动并发 in-flight task 数（默认 10）。
+        concurrency: 【DEPRECATED，将来去掉】in-flight task 上限。默认 None = 自适应：直接开到
+                  MAX_CONCURRENCY（=200 天花板），靠 reserve 抢 slot 反压——抢不到（slot 占满/
+                  RESOURCE_EXHAUSTED）就**无限退避**、不失败——真实并发自动落到"当前可用 slot 数"。
+                  不需要、也不该由用户设。显式传值仍生效（封顶 MAX_CONCURRENCY），仅为兼容旧调用。
+                  天花板暂不能真去掉：撞到本地线程/PID 上限会失败（现已报错、非静默卡死）；真去掉
+                  需 SDK 改 grpc.asyncio 单线程异步（去线程模型），非 proxy 改动。
         retry:   单 bundle 失败重试次数（默认 2，即最多尝试 3 次）。
         timeout: 单 task 在 worker 上的执行上限（秒）→ TaskInput.task_timeout_ms，由 worker
                   enforce（到点 kill、返回 TIMED_OUT）；None 用 worker 默认。注意：这不是客户端等待时长。
@@ -222,6 +226,8 @@ def backfill_block_bundles(
         raise ValueError(
             f"end_bundle_id({end_bundle_id}) < start_bundle_id({start_bundle_id})"
         )
+    if concurrency is None:
+        concurrency = MAX_CONCURRENCY  # 自适应默认：开满天花板，靠 reserve 反压
     if concurrency < 1:
         raise ValueError(f"concurrency 必须 >= 1，收到 {concurrency}")
     if concurrency > MAX_CONCURRENCY:
@@ -268,11 +274,26 @@ def backfill_block_bundles(
 
     t0 = time.monotonic()
     try:
-        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        # 不用 `with ThreadPoolExecutor`：撞到本地线程上限时它退出会 shutdown(wait=True)，
+        # 去 join 卡在在途 RPC 的已启动线程 → 把 RuntimeError 吞成"卡死"。手动管理才能在
+        # 起线程失败时 shutdown(wait=False) 并把错误抛出去。
+        pool = ThreadPoolExecutor(max_workers=concurrency)
+        try:
             futs = [
                 pool.submit(_run_one, n, config, handler, resolver, retry, timeout)
                 for n in bundle_ids
             ]
+        except RuntimeError as e:
+            # 撞到【本地线程/PID 上限】（小 runtime 容器 pids.max 满），起 worker 线程失败——
+            # 这不是 proxy / blockx 后端限制。shutdown(wait=False) 别去 join 卡住的在途线程
+            # （否则这 RuntimeError 会被 shutdown(wait=True) 吞成"卡死、前端无报错"），直接抛出。
+            pool.shutdown(wait=False)
+            raise RuntimeError(
+                f"起 worker 线程失败（本地线程/PID 上限，非 proxy/后端限制）：{e}；当前 "
+                f"concurrency={concurrency}。降低并发或换更大 runtime；根治需 SDK 改 grpc.asyncio "
+                f"单线程异步（去掉线程模型）。"
+            ) from e
+        try:
             done = 0
             for fut in as_completed(futs):
                 bundle_id, ok, code, message = fut.result()
@@ -299,6 +320,8 @@ def backfill_block_bundles(
                         on_progress(done, summary.total, bundle_id, ok)
                     except Exception:  # noqa: BLE001 —— 进度回调异常不影响回填
                         pass
+        finally:
+            pool.shutdown(wait=True)  # 正常路径收尾（起线程失败路径上面已 wait=False 抛出，不到这）
     finally:
         # spark staging 目录在全部 task 提交完后即可删（lifecycle 1 天兜底崩溃情形）
         if cleanup is not None:
