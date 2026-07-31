@@ -12,6 +12,7 @@ DTO -> proto 转换在这里完成（上层只持有 dataclass DTO，不依赖 p
 """
 
 import os
+import sys
 import time
 
 import grpc  # noqa: E402
@@ -85,7 +86,13 @@ def reserve_worker_slot(task_id: str,
                         timeout: float = DEFAULT_RESERVE_TIMEOUT,
                         retry_interval: float = DEFAULT_RESERVE_RETRY_INTERVAL,
                         cluster: str = CLUSTER_BLOCK):
-    """连 coordinator 获取 (worker_addr, slot_id). 没拿到 slot 会重试到 timeout.
+    """连 coordinator 获取 (worker_addr, slot_id)。
+
+    **slot 耗尽是【暂时】状态**——正在跑的任务会陆续完成、释放 slot——coordinator 用两种方式
+    表达：空 `slot_id`，或 `RESOURCE_EXHAUSTED`（实测：抢满后第 N 次直接返回这个错误码）。对这
+    两种**一直退避重试、不受 `timeout` 约束**（backfill 的 reserve 因此不会因"一时抢不到"失败，
+    任务/整段 backfill 多长都无所谓）。只有**别的错误**（coordinator 真出问题）才在 `timeout`
+    内有限重试、超时后 raise。等 slot 期间每 ~60s 打一行 stderr，免得"无限退避"看着像卡死。
 
     cluster: CLUSTER_BLOCK 走 CoordinatorService，CLUSTER_BUNDLE 走 BundleCoordinatorService
              （proxy 按 gRPC method path 分流到对应集群）。
@@ -99,17 +106,40 @@ def reserve_worker_slot(task_id: str,
     stub = stub_cls(connection.coordinator_channel())
     deadline = time.monotonic() + timeout
     last_err = None
+    waiting_since = None
+    last_warn = 0.0
     while True:
+        transient = False
         try:
             resp = stub.ReserveWorkerSlot(request_cls(task_id=task_id))
             if resp.slot_id:
                 return resp
+            transient = True  # 空 slot_id = 暂时没 slot
+        except grpc.RpcError as e:
+            if e.code() == grpc.StatusCode.RESOURCE_EXHAUSTED:
+                transient = True  # slot 占满 = 暂时（任务完成会释放）
+            else:
+                last_err = e
         except Exception as e:  # noqa: BLE001
             last_err = e
-        if time.monotonic() >= deadline:
-            if last_err is not None:
-                raise last_err
-            raise TimeoutError(f"reserve slot timeout for task {task_id}")
+
+        if transient:
+            # slot 耗尽 → 无限退避，不看 deadline
+            now = time.monotonic()
+            if waiting_since is None:
+                waiting_since = now
+                last_warn = now  # 从现在起算，等满 ~60s 才第一次提示
+            elif now - last_warn >= 60.0:
+                last_warn = now
+                print(f"[reserve] 仍在等 slot（{cluster} 集群 slot 占满，已等 "
+                      f"{int(now - waiting_since)}s，继续退避）", file=sys.stderr)
+        else:
+            # 非暂时错误 → 在 timeout 内有限重试，超时 raise
+            waiting_since = None
+            if time.monotonic() >= deadline:
+                if last_err is not None:
+                    raise last_err
+                raise TimeoutError(f"reserve slot timeout for task {task_id}")
         time.sleep(retry_interval)
 
 
