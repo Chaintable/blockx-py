@@ -1,10 +1,10 @@
 """localtest — LocalTestService：能力后端通用链路的最小验证件（gRPC client）.
 
 wire 契约 = ``localtestservice.proto`` 的 gRPC 服务定义（真相源在 blockx 仓库
-``internal/sdk/localtestservice/proto/``，此处为逐字拷贝）。本模块是**纯 gRPC
-client**：stub 从 ``connection.capability_channel("localtestservice")`` 拿
-channel，对底下的传输零感知——executor 启动时注入桥接 channel（请求 protobuf
-经 UDS 二进制 sidecar 到 worker 内同名 backend 进程内分派）。
+``internal/sdk/localtestservice/proto/``，此处为逐字拷贝）。本模块与 blockdb-py
+同款：**纯 gRPC client**，stub 从 ``connection.localtest_channel()`` 拿
+channel，对底下的传输零感知——executor 启动时经 ``set_channel_factory`` 注入
+桥接 channel（请求 protobuf 经 UDS 二进制 sidecar 截回 worker 内同名 backend）。
 
 只在 BlockX executor 运行时内可用：本地/notebook 环境没有 worker 可查，调用
 方法直接报错。未来该能力成为独立 gRPC 服务时，connection 层路由到真实
@@ -16,8 +16,6 @@ from typing import Any
 
 from blockx._grpc_client import connection
 from blockx.function import _in_executor_runtime
-
-_BACKEND = "localtestservice"
 
 # int64 范围外的整数 row_id 降级为字符串（与平台侧 blockdb Value 对
 # json.Number 的处理一致：UINT256 这类超宽整数按字符串键查行）。
@@ -39,7 +37,7 @@ def _stub():
     import localtestservice_pb2_grpc
 
     return localtestservice_pb2_grpc.LocalTestServiceStub(
-        connection.capability_channel(_BACKEND)
+        connection.localtest_channel()
     )
 
 
