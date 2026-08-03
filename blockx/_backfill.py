@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+from blockx._bundle import bundle_height_range
 from blockx._task import TaskBuilder
 
 DEFAULT_CONCURRENCY = 10
@@ -512,8 +513,9 @@ def backfill_block_bundles(
                     # 失败当场打出来，别让用户等整批跑完才知道哪挂了。主线程内单点
                     # 打印，不会和 worker 线程交错；只在重试耗尽的最终失败才到这，不误报
                     # 重试后自愈的瞬时错。末尾 summary 仍给全量汇总（分布 + 列表）。
+                    lo, hi = bundle_height_range(bundle_id)   # 报高度，用户才好直接重跑
                     print(
-                        f"[backfill] ✗ bundle {bundle_id} 失败: {code}"
+                        f"[backfill] ✗ 高度 [{lo:,}, {hi:,}] 失败: {code}"
                         + (f" — {message}" if message else ""),
                         flush=True,
                     )
