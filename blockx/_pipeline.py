@@ -273,14 +273,15 @@ class Pipeline:
 
     # ---- 动词 ----
     def backfill(self, block_start, block_end=None, *,
-                 timeout=None, use_spark=False, progress=None):
+                 use_spark=False, progress=None):
         """历史批量回填 [block_start, block_end]（闭区间，区块高度）。
 
         - block_end 不填 → 读 source 严格共识（多 source 取 min，见 _source_latest_height）。
         - **精确到高度**：整段 bundle 用 bundle task 跑（快）；首/尾不满一个 bundle 的零头
           用 block task 跑（慢但精确，不会多算 [start,end] 之外的高度）。见 _split_bundle_range。
-        - **并发/重试不暴露给用户**：现用内部默认。TODO（大改，见 docs/pipeline-plan.md）：
-          改成"抢到 slot 就多跑、抢不到退避"的自适应并发（不给固定 K）。
+        - **并发/重试/timeout 不暴露给用户**：现用内部默认。timeout 一律 None = worker 默认
+          （即服务端最大，当前部署 8h），Pipeline 不给用户设。TODO（大改，见 docs/pipeline-plan.md）：
+          并发改成"抢到 slot 就多跑、抢不到退避"的自适应（不给固定 K）。
 
         返回 BackfillResult（bundle 段 BackfillSummary + 首尾 block 段统计）。
         """
@@ -300,7 +301,7 @@ class Pipeline:
             config = BlockBundleCallConfigTemplate(triggerSources=trigger_sources)
             bundle_summary = backfill_block_bundles(
                 fb, lb, config, self._make_bundle_write_handler(is_l2),
-                timeout=timeout, use_spark=use_spark, progress=progress,
+                use_spark=use_spark, progress=progress,   # timeout 不暴露：worker 默认（服务端最大，当前 8h）
             )
 
         # 首尾零头：block task（worker 在线读），按 BATCH 分段；不 fail-fast，收集失败
@@ -317,7 +318,7 @@ class Pipeline:
                     triples = _fetch_block_triples(chain, c, min(hi, c + BATCH - 1))
                     if triples:
                         d, f, w = run_blocks(triples, trigger_sources, make_handler,
-                                             timeout=timeout, fail_fast=False)
+                                             fail_fast=False)   # timeout 默认 None = 服务端最大
                         tail_done += d
                         tail_failures += f
                         tail_written += w
