@@ -12,6 +12,7 @@
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from blockx._backfill import _written_rows
 from blockx._call_config import BlockTableCallConfig
 from blockx._task import TaskBuilder
 
@@ -33,9 +34,8 @@ class BlockBackfillError(RuntimeError):
 def _run_one_block(triple, trigger_sources, make_handler, retry, timeout):
     """提交单个高度的 block task，失败重试至多 retry 次。
 
-    返回 (height, ok, failure_code, failure_message)。每次尝试重建 Task（拿新 task_id），
-    避免重试复用同一 id。集群由 Task.submit 按 config 类型自动判定（BlockTableCallConfig
-    → block 集群）。
+    返回 (height, ok, code, msg, written)。每次尝试重建 Task（拿新 task_id），避免重试复用
+    同一 id。集群由 Task.submit 按 config 类型自动判定（BlockTableCallConfig → block 集群）。
     """
     height = triple.get("height")
     last_code, last_msg = "UNKNOWN", ""
@@ -46,7 +46,7 @@ def _run_one_block(triple, trigger_sources, make_handler, retry, timeout):
             task = TaskBuilder.build(call_config=config, handler=handler)
             result = task.submit(timeout=timeout)
             if bool(result.task_result.success):
-                return (height, True, None, "")
+                return (height, True, None, "", _written_rows(result))
             last_code = getattr(result.task_result, "failure_code", "") or "UNKNOWN"
             last_msg = (
                 getattr(result.task_result, "failure_message", "")
@@ -56,7 +56,7 @@ def _run_one_block(triple, trigger_sources, make_handler, retry, timeout):
         except Exception as e:  # noqa: BLE001 —— 任意异常都计入失败，继续重试
             last_code = f"EXC:{type(e).__name__}"
             last_msg = str(e)
-    return (height, False, last_code, last_msg)
+    return (height, False, last_code, last_msg, 0)
 
 
 def run_blocks(triples, trigger_sources, make_handler, *,
@@ -75,32 +75,34 @@ def run_blocks(triples, trigger_sources, make_handler, *,
                          False（backfill 尾巴）= 不中断，收集失败继续，全部跑完返回。
 
     Returns:
-        (done, failures)：done = 成功块数；failures = [(height, code, msg), ...]（fail_fast=True
-        时恒为空，因为一失败就抛）。
+        (done, failures, written)：done = 成功块数；failures = [(height, code, msg), ...]
+        （fail_fast=True 时恒为空，因为一失败就抛）；written = 实际落库总行数。
 
     Raises:
         BlockBackfillError: fail_fast=True 且任一块重试后仍失败。
     """
     if not triples:
-        return (0, [])
+        return (0, [], 0)
     done = 0
     failures = []
+    written_total = 0
     with ThreadPoolExecutor(max_workers=concurrency) as ex:
         futs = {
             ex.submit(_run_one_block, t, trigger_sources, make_handler, retry, timeout)
             for t in triples
         }
         for fut in as_completed(futs):
-            height, ok, code, msg = fut.result()
+            height, ok, code, msg, written = fut.result()
             if ok:
                 done += 1
+                written_total += written
             elif fail_fast:
                 for f in futs:  # 取消还没开始的；在飞的让它自然结束
                     f.cancel()
                 raise BlockBackfillError(height, code, msg)
             else:
                 failures.append((height, code, msg))
-    return (done, failures)
+    return (done, failures, written_total)
 
 
 def run_one_block(triple, trigger_sources, make_handler, *,
@@ -109,7 +111,7 @@ def run_one_block(triple, trigger_sources, make_handler, *,
 
     与 run_blocks 同语义的单块版：update 不跳过，失败即停。返回该块高度。
     """
-    height, ok, code, msg = _run_one_block(
+    height, ok, code, msg, _written = _run_one_block(
         triple, trigger_sources, make_handler, retry, timeout)
     if not ok:
         raise BlockBackfillError(height, code, msg)

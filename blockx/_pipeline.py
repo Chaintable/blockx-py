@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
-from blockx._backfill import backfill_block_bundles
+from blockx._backfill import backfill_block_bundles, _fmt_duration
 from blockx._block_backfill import run_blocks, run_one_block
 from blockx._bundle import BUNDLE_SIZE, bundle_height_range
 from blockx._call_config import BlockBundleCallConfigTemplate
@@ -167,6 +167,20 @@ def _split_bundle_range(start, end):
     return (first_full, last_full), block_ranges
 
 
+def _print_tail_progress(done, total, start):
+    """首尾 block 段进度（每小批打一行，带 elapsed / ETA / 速率），复用 bundle 那套时长格式。"""
+    elapsed = time.monotonic() - start
+    line = f"[backfill] 尾巴 block {done}/{total}"
+    if done > 0 and elapsed > 0 and total > 0:
+        rate = done / elapsed
+        eta = (total - done) / rate
+        line += (f" | {done / total * 100:.1f}%"
+                 f" | elapsed {_fmt_duration(elapsed)}"
+                 f" | ETA {_fmt_duration(eta)}"
+                 f" | ~{rate:.1f} block/s")
+    print(line, flush=True)
+
+
 @dataclass
 class BackfillResult:
     """pipe.backfill 结果：整 bundle 段的 BackfillSummary + 首尾 block 段的统计。"""
@@ -174,15 +188,23 @@ class BackfillResult:
     bundle_summary: object = None          # backfill_block_bundles 的 BackfillSummary（无整 bundle 时 None）
     tail_done: int = 0                     # 首尾 block 段成功块数
     tail_failures: Optional[list] = None   # [(height, code, msg), ...]
+    tail_written_rows: int = 0             # 首尾 block 段落库行数
 
     @property
     def ok(self) -> bool:
         bundle_ok = self.bundle_summary is None or self.bundle_summary.ok
         return bundle_ok and not (self.tail_failures or [])
 
+    @property
+    def written_rows(self) -> int:
+        """整段落库总行数 = bundle 段 + 首尾 block 段。"""
+        bundle_written = getattr(self.bundle_summary, "written_rows", 0) if self.bundle_summary else 0
+        return int(bundle_written) + int(self.tail_written_rows)
+
     def __str__(self) -> str:
-        return (f"BackfillResult(bundle={self.bundle_summary}, "
-                f"tail_done={self.tail_done}, tail_failures={self.tail_failures or []})")
+        return (f"BackfillResult(ok={self.ok}, written_rows={self.written_rows}, "
+                f"bundle={self.bundle_summary}, tail_done={self.tail_done}, "
+                f"tail_written={self.tail_written_rows}, tail_failures={self.tail_failures or []})")
 
 
 @dataclass
@@ -284,20 +306,26 @@ class Pipeline:
         # 首尾零头：block task（worker 在线读），按 BATCH 分段；不 fail-fast，收集失败
         tail_done = 0
         tail_failures = []
+        tail_written = 0
         if block_ranges:
             chain = self._chain()
             make_handler = self._block_handler_factory(is_l2)
+            total_tail = sum(hi - lo + 1 for lo, hi in block_ranges)
+            t0 = time.monotonic()
             for lo, hi in block_ranges:
                 for c in range(lo, hi + 1, BATCH):
                     triples = _fetch_block_triples(chain, c, min(hi, c + BATCH - 1))
                     if triples:
-                        d, f = run_blocks(triples, trigger_sources, make_handler,
-                                          timeout=timeout, fail_fast=False)
+                        d, f, w = run_blocks(triples, trigger_sources, make_handler,
+                                             timeout=timeout, fail_fast=False)
                         tail_done += d
                         tail_failures += f
+                        tail_written += w
+                        _print_tail_progress(tail_done + len(tail_failures), total_tail, t0)
 
         return BackfillResult(
-            bundle_summary=bundle_summary, tail_done=tail_done, tail_failures=tail_failures)
+            bundle_summary=bundle_summary, tail_done=tail_done,
+            tail_failures=tail_failures, tail_written_rows=tail_written)
 
     def _chain(self):
         """blocks 从 source 来，取第一个 source 的链（决定 scan 哪个 chain.block.<链>）。"""
