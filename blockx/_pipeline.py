@@ -28,6 +28,7 @@ REALTIME_SEAM_LOOKBACK_S = 5 * 60    # 追平转订阅：小窗重叠起点（�
 L1_LOOKBACK_S = 20 * 60              # L1 target 无高度进度 → 默认回看
 FALLBACK_LAG = 5                     # 实时中落后超过它 → 回 catch-up 并行补
 PROGRESS_INTERVAL_S = 5              # update 进度打印间隔（秒）：太密刷屏、太疏看不到动静
+MAX_FAIL_LINES = 20                  # 汇总里最多逐条列几段失败（再多只给个数，免得刷屏）
 
 
 def _table_name(t) -> str:
@@ -277,6 +278,9 @@ class BackfillResult:
     tail_done: int = 0                     # 首尾 block 段成功块数
     tail_failures: Optional[list] = None   # [(height, code, msg), ...]
     tail_written_rows: int = 0             # 首尾 block 段落库行数
+    block_start: Optional[int] = None      # 本次回填的高度区间（打汇总用）
+    block_end: Optional[int] = None
+    wall_seconds: float = 0.0              # 整段耗时（含成批段和逐块段）
 
     @property
     def ok(self) -> bool:
@@ -289,22 +293,70 @@ class BackfillResult:
         bundle_written = getattr(self.bundle_summary, "written_rows", 0) if self.bundle_summary else 0
         return int(bundle_written) + int(self.tail_written_rows)
 
-    def __str__(self) -> str:
-        """整段汇总（backfill 结束自动打印，用户不用再 print）。
+    @property
+    def done_blocks(self) -> int:
+        """成功的【块】数：成批段一个 bundle 折算 BUNDLE_SIZE 块，加上逐块段。"""
+        ok_bundles = getattr(self.bundle_summary, "succeeded", 0) if self.bundle_summary else 0
+        return int(ok_bundles) * BUNDLE_SIZE + int(self.tail_done)
 
-        bundle 段沿用 BackfillSummary 自己的方框汇总，后面接尾巴段与全段合计。
+    @property
+    def failed_ranges(self) -> list:
+        """失败的【高度区间】列表，按高度升序：[(lo, hi, code, message), ...]。
+
+        两段的失败统一换算成高度，用户拿到就能直接重跑（API 本来就是按高度的，报 bundle
+        号没法用）：成批段一个 bundle → 它的 1000 块高度区间；逐块段把连续高度合并成段。
         """
-        lines = []
-        if self.bundle_summary is not None:
-            lines.append(str(self.bundle_summary))
-        failures = self.tail_failures or []
-        tail_total = self.tail_done + len(failures)
-        if tail_total:
-            lines.append(f"[backfill] 尾巴 block: 成功 {self.tail_done}/{tail_total}"
-                         f"  落库行数 = {self.tail_written_rows}")
-            if failures:
-                lines.append(f"[backfill]   失败块 = {[h for h, _c, _m in failures]}")
-        lines.append(f"[backfill] 全部完成: ok={self.ok}  落库总行数 = {self.written_rows}")
+        out = []
+        details = getattr(self.bundle_summary, "failure_details", None) or []
+        for d in details:
+            lo, hi = bundle_height_range(d.bundle_id)
+            out.append((lo, hi, d.code, d.message))
+        # 逐块失败：按高度排序后合并连续段（同 code 才合，免得把不同原因糊在一起）
+        for height, code, msg in sorted(self.tail_failures or []):
+            if out and out[-1][1] == height - 1 and out[-1][2] == code:
+                lo, _hi, c, m = out[-1]
+                out[-1] = (lo, height, c, m)
+            else:
+                out.append((height, height, code, msg))
+        out.sort(key=lambda r: r[0])
+        return out
+
+    def __str__(self) -> str:
+        """整段统一汇总（backfill 结束自动打印，用户不用再 print）。
+
+        成批段和逐块段合在一张表里说，失败一律换算成【高度区间】并附重跑命令——报 bundle
+        号用户没法直接用（backfill 的入参是高度）。
+        """
+        span = (f"[{self.block_start:,}, {self.block_end:,}] 共 "
+                f"{self.block_end - self.block_start + 1:,} 块"
+                if self.block_start is not None and self.block_end is not None else "")
+        failed = self.failed_ranges
+        n_failed_blocks = sum(hi - lo + 1 for lo, hi, _c, _m in failed)
+
+        lines = ["=" * 56]
+        lines.append(f"[backfill] 汇总 {'✓ 全部成功' if self.ok else '✗ 有失败'}"
+                     + (f" | 区间 {span}" if span else ""))
+        lines.append(f"  耗时 {_fmt_duration(self.wall_seconds)} | 落库 {self.written_rows:,} 行")
+        lines.append(f"  成功 {self.done_blocks:,} 块  |  失败 {n_failed_blocks:,} 块")
+
+        if failed:
+            codes = {}
+            for _lo, _hi, code, _m in failed:
+                codes[code] = codes.get(code, 0) + 1
+            lines.append("  失败原因: " + "，".join(f"{c} × {n}" for c, n in codes.items()))
+            lines.append("  失败的高度区间：")
+            for lo, hi, code, msg in failed[:MAX_FAIL_LINES]:
+                span_txt = f"[{lo:,}, {hi:,}]" if hi > lo else f"[{lo:,}]"
+                lines.append(f"    {span_txt}  {code}" + (f" — {msg}" if msg else ""))
+            if len(failed) > MAX_FAIL_LINES:
+                lines.append(f"    …还有 {len(failed) - MAX_FAIL_LINES} 段"
+                             f"（完整列表见 result.failed_ranges）")
+            lines.append("  重跑失败的部分：")
+            for lo, hi, _c, _m in failed[:MAX_FAIL_LINES]:
+                lines.append(f"    pipe.backfill(block_start={lo}, block_end={hi})")
+            if len(failed) > MAX_FAIL_LINES:
+                lines.append(f"    …（其余见 result.failed_ranges）")
+        lines.append("=" * 56)
         return "\n".join(lines)
 
 
@@ -421,6 +473,7 @@ class Pipeline:
         # 都返回 None，打错表名会被当成 L1 照跑，然后每块都 PLUGIN_FAILED（实测如此）。
         _assert_table_exists(self.target_table, "target ")
 
+        t_all = time.monotonic()
         trigger_sources = self._trigger_sources()
         is_l2 = _block_table_meta(self.target_table) is not None  # 查一次，两段复用
         full_bundles, block_ranges = _split_bundle_range(block_start, block_end)
@@ -474,7 +527,9 @@ class Pipeline:
 
         result = BackfillResult(
             bundle_summary=bundle_summary, tail_done=tail_done,
-            tail_failures=tail_failures, tail_written_rows=tail_written)
+            tail_failures=tail_failures, tail_written_rows=tail_written,
+            block_start=block_start, block_end=block_end,
+            wall_seconds=time.monotonic() - t_all)
         print(result, flush=True)   # 自动打印汇总；返回值留给需要程序化判断的调用方
         return result
 
