@@ -19,6 +19,7 @@ from blockx._call_config import BlockBundleCallConfigTemplate
 from blockx._handler import (
     BlockBundleWriteResultHandlerTemplate,
     BlockWriteHandler,
+    ReturnValueResultHandler,
     TableUpsertsResultHandler,
 )
 
@@ -363,10 +364,13 @@ class Pipeline:
     def _source_names(self) -> list:
         return [_table_name(s.get("table")) for s in self._trigger_sources()]
 
-    def _make_bundle_write_handler(self, is_l2):
+    def _make_bundle_write_handler(self, is_l2, dry_run=False):
         """bundle 段写入 handler（is_l2 由调用方查一次传入，避免重复查 meta）：
         L2 → `BlockBundleWriteResultHandlerTemplate`（condition 对 L2 无意义，忽略）；
-        L1 → `TableUpsertsResultHandler`（透传 condition）。"""
+        L1 → `TableUpsertsResultHandler`（透传 condition）；
+        dry_run → `ReturnValueResultHandler`（函数照跑，返回值回传，**不写表**）。"""
+        if dry_run:
+            return ReturnValueResultHandler()
         if is_l2:
             return BlockBundleWriteResultHandlerTemplate(targetTable=self.target_table)
         return TableUpsertsResultHandler(
@@ -374,8 +378,12 @@ class Pipeline:
 
     # ---- 动词 ----
     def backfill(self, block_start, block_end=None, *,
-                 use_spark=False, progress=None):
+                 dry_run=False, use_spark=False, progress=None):
         """历史批量回填 [block_start, block_end]（闭区间，区块高度）。
+
+        - **dry_run=True 只跑不写**：handler 换成 `ReturnValueResultHandler`——函数照常在
+          worker 上执行（能验证函数跑不跑得通、报不报错），但结果**不落库**，target 表一行
+          不动。落库行数恒为 0。调试/试跑用。
 
         - block_end 不填 → 读 source 严格共识（多 source 取 min，见 _source_latest_height）。
         - **精确到高度**：整段 bundle 用 bundle task 跑（快）；首/尾不满一个 bundle 的零头
@@ -437,6 +445,9 @@ class Pipeline:
               f"（source 就绪到 {source_ready:,}）| "
               f"高度 [{block_start:,}, {block_end:,}] 共 {block_end - block_start + 1:,} 块：{how}",
               flush=True)
+        if dry_run:
+            print("[backfill] ⚠ dry_run：函数照跑，但结果【不写表】，"
+                  f"{self.target_table} 一行不动（落库行数会是 0，属正常）", flush=True)
 
         # 整 bundle 段：走现成的 bundle 回填（失败收集进 summary、进度打印）
         bundle_summary = None
@@ -444,7 +455,7 @@ class Pipeline:
             fb, lb = full_bundles
             config = BlockBundleCallConfigTemplate(triggerSources=trigger_sources)
             bundle_summary = backfill_block_bundles(
-                fb, lb, config, self._make_bundle_write_handler(is_l2),
+                fb, lb, config, self._make_bundle_write_handler(is_l2, dry_run),
                 use_spark=use_spark, progress=progress,   # timeout 不暴露：worker 默认（服务端最大，当前 8h）
             )
 
@@ -454,7 +465,7 @@ class Pipeline:
         tail_written = 0
         if block_ranges:
             chain = self._chain()
-            make_handler = self._block_handler_factory(is_l2)
+            make_handler = self._block_handler_factory(is_l2, dry_run)
             total_tail = sum(hi - lo + 1 for lo, hi in block_ranges)
             t0 = time.monotonic()
             first_batch = bundle_summary is None   # 前面没跑过 bundle 段 → 这批是整段的第一批
@@ -486,8 +497,11 @@ class Pipeline:
             raise RuntimeError(f"source {name} 不是 block 表，取不到 chain")
         return meta["chain_id"]
 
-    def _block_handler_factory(self, is_l2):
-        """返回 make_handler(block) —— L2 写块表（handler 带该块）；L1 写普通表（透传 condition）。"""
+    def _block_handler_factory(self, is_l2, dry_run=False):
+        """返回 make_handler(block) —— L2 写块表（handler 带该块）；L1 写普通表（透传 condition）；
+        dry_run 则一律 `ReturnValueResultHandler`（函数照跑但不写表）。"""
+        if dry_run:
+            return lambda blk: ReturnValueResultHandler()
         if is_l2:
             return lambda blk: BlockWriteHandler(targetTable=self.target_table, block=blk)
         cond = self.condition
@@ -591,7 +605,7 @@ class Pipeline:
         finally:
             blocks.close()  # 传 GeneratorExit 关掉 sub.listen() 的订阅流，避免泄漏
 
-    def update(self, *, l1_lookback_s=L1_LOOKBACK_S):
+    def update(self, *, dry_run=False, l1_lookback_s=L1_LOOKBACK_S):
         """实时 + 自带 block 回填（见 docs/pipeline-plan.md §3）。长驻运行。
 
         - L2 target：catch-up（共识补齐、只用 block）追到追平 → 转 Subscribe 实时；实时落后太多
@@ -601,9 +615,15 @@ class Pipeline:
 
         全程自动打印当前状态：处在【补块】还是【实时】、补/处理到哪个高度、离 source 还差多少；
         差得太多时提示先用 backfill。用户不用自己 print。
+
+        dry_run=True：函数照跑但结果不落库（同 backfill）。注意 target 的 `_height` 也不会推进，
+        所以【补块】阶段会一直从同一个起点重跑——调试看看函数行为可以，别拿它长跑。
         """
         is_l2 = _block_table_meta(self.target_table) is not None
-        make_handler = self._block_handler_factory(is_l2)
+        make_handler = self._block_handler_factory(is_l2, dry_run)
+        if dry_run:
+            print(f"[update] ⚠ dry_run：函数照跑，但结果【不写表】，"
+                  f"{self.target_table} 一行不动", flush=True)
 
         if not is_l2:
             print("=" * 56, flush=True)
