@@ -181,3 +181,32 @@ def sync_invoker_channel() -> "grpc.Channel":
 # 旧名保留：留给 mock / 旧脚本
 def blockx_channel() -> "grpc.Channel":
     return worker_channel()
+
+
+# ─── capability backends（executor 内能力后端）───────────────────────────────
+# 能力后端（localtestservice 等）的 SDK 是纯 gRPC client：stub 从这里拿
+# channel，对底下的传输零感知。它们目前只存在于 executor 所在 worker 进程内
+# （无监听 socket），故默认无处可连——executor 启动时经
+# set_capability_channel_factory 注入桥接 channel（与 blockdb-py 的
+# set_channel_factory 同一接缝样式）。未来能力独立部署成真 gRPC 服务时，
+# 在这里加真实 endpoint 路由即可，stub/调用方零改动。
+_capability_channel_factory = None
+
+
+def set_capability_channel_factory(factory) -> None:
+    """安装能力后端 channel 工厂（executor 注入；传 None 复位）。
+
+    ``factory(kind: str)`` 返回 channel-like 对象（至少实现 ``unary_unary``）。
+    """
+    global _capability_channel_factory
+    _capability_channel_factory = factory
+
+
+def capability_channel(kind: str):
+    """取能力后端 *kind* 的 channel；未安装工厂时 raise（executor 外无处可连）。"""
+    if _capability_channel_factory is None:
+        raise RuntimeError(
+            f"capability backend {kind!r} has no channel: only available inside "
+            "the BlockX executor runtime (no capability channel factory installed)"
+        )
+    return _capability_channel_factory(kind)
