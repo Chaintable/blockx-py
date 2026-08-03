@@ -27,85 +27,22 @@ from blockx._task import TaskBuilder
 
 DEFAULT_CONCURRENCY = 10
 DEFAULT_RETRY = 2
-# 并发上限（默认 200）。**这是【本地线程/PID 上限】的策略闸门，不是 proxy 限制**——后端
-# 确认"这不是 proxy api"：小 runtime 容器（vCPU=0.25）pids.max 满后再起线程会
-# `RuntimeError: can't start new thread`（proxy gRPC 默认另有 ~100 stream/连接，但通常先撞线程）。
-# 它只是【想要的】并发：真起不到这么多线程时 _map_concurrent 自动降到起得来的数量（见其注释），
-# 不报错、不卡死——用户那层（Pipeline）根本不暴露并发，报错给他也没法处理。
+# 并发上限（默认 128）。**这是【本地线程上限】的策略闸门，不是 proxy 限制**——后端确认
+# "这不是 proxy api"：小 runtime 容器（vCPU=0.25）线程/pid 额度满后再起线程会
+# `RuntimeError: can't start new thread`。
+# 为什么是 128 而不是 200：notebook runtime 那边的额度就在 200 上下，取 200 等于**顶着人家的
+# 天花板**——额度被我们占光后 gRPC 起不了自己的内部线程，而那种失败【不报错】，只是 RPC 再也
+# 不返回（表现为卡死，退避机制没有异常可捕）。128 留出真实余量，且并发本来就受 slot 数封顶
+# （block 集群约 100），实际吞吐不受影响。撞到上限时 _map_concurrent 还会再退回来几个。
+# 需要更高可用 env BLOCKX_MAX_CONCURRENCY 调。
 # 真·拿掉这个上限 = SDK 改 grpc.asyncio 单线程异步（不起线程），不是 proxy 改动。
-MAX_CONCURRENCY = int(os.environ.get("BLOCKX_MAX_CONCURRENCY", "200"))
+MAX_CONCURRENCY = int(os.environ.get("BLOCKX_MAX_CONCURRENCY", "128"))
 
 
-RESERVED_PIDS = 32       # 给 gRPC 内部线程 / 运行时留的 pid 余量，绝不占满
-THREADS_PER_VCPU = 16    # 每核允许的 worker 线程数（task 是 IO 等待型，但回调要抢 GIL）
 STALL_WARN_S = 300       # 多久没有新完成就打一次诊断（卡住时不能一声不吭）
 
 _degraded_seen = set()          # 已提示过的 (label, 实际并发)，避免每小批重复刷屏
 _degraded_lock = threading.Lock()
-
-
-def _read_int(path):
-    """读 cgroup 里的一个整数；读不到 / 是 "max" → None。"""
-    try:
-        with open(path) as f:
-            v = f.read().strip().split()[0]
-        return None if v in ("max", "-1") else int(v)
-    except Exception:  # noqa: BLE001 —— 没有 cgroup（本机跑）就是读不到，正常
-        return None
-
-
-def _pid_headroom():
-    """容器还能再起多少进程/线程；读不到限制 → None。cgroup v2 优先，回退 v1。"""
-    for limit_p, cur_p in (
-        ("/sys/fs/cgroup/pids.max", "/sys/fs/cgroup/pids.current"),
-        ("/sys/fs/cgroup/pids/pids.max", "/sys/fs/cgroup/pids/pids.current"),
-    ):
-        limit = _read_int(limit_p)
-        if limit is not None:
-            return max(0, limit - (_read_int(cur_p) or 0))
-    return None
-
-
-def _vcpu_quota():
-    """容器的 CPU 配额（核数，可小于 1）；读不到 → None（不是 os.cpu_count，那是宿主机核数）。"""
-    v2 = _read_int("/sys/fs/cgroup/cpu.max")   # 形如 "25000 100000"，第一段是 quota
-    if v2 is not None:
-        period = None
-        try:
-            with open("/sys/fs/cgroup/cpu.max") as f:
-                parts = f.read().split()
-            period = int(parts[1]) if len(parts) > 1 else None
-        except Exception:  # noqa: BLE001
-            period = None
-        if period:
-            return v2 / period
-    quota = _read_int("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
-    period = _read_int("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
-    if quota and period:
-        return quota / period
-    return None
-
-
-def _thread_budget(concurrency):
-    """能安全起多少 worker 线程 —— 按【容器配额】算，而不是硬上 concurrency。
-
-    小 runtime 容器（如 0.25 vCPU）里硬起 200 个线程会出两种**不报错**的故障，退避机制
-    根本兜不住（它只兜 RPC 报错）：
-      1. pid 配额被 worker 线程吃光 → gRPC 自己的 poller/callback 线程也起不来，
-         RPC 机器转不动，调用就那么静静地挂着；
-      2. 200 个线程在 0.25 核上抢 GIL，回调排队，慢到看着像卡死。
-    所以按 pid 余量（留 RESERVED_PIDS）和 CPU 配额（每核 THREADS_PER_VCPU）取小，
-    读不到配额（本机/无 cgroup）就按调用方给的来。
-    """
-    want = max(1, int(concurrency))
-    caps = [want]
-    free = _pid_headroom()
-    if free is not None:
-        caps.append(free - max(RESERVED_PIDS, free // 4))
-    vcpu = _vcpu_quota()
-    if vcpu:
-        caps.append(int(round(vcpu * THREADS_PER_VCPU)))
-    return max(1, min(caps))
 
 
 def _stall_report(label, done, total, workers):
@@ -153,6 +90,11 @@ def _map_concurrent(items, fn, concurrency, *, label="task"):
     这里自己管线程：先起线程再喂活，起不动就少起几个（最少 0 个 = 主线程串行），
     线程全是 daemon，提前退出时清空待办队列，卡死没有可乘之机。
 
+    另有两处保命设计（都是为了那种**不报错**的卡死，退避机制对它无能为力）：
+      - 第一件活儿在主线程跑完再铺开 worker：让 gRPC 的连接和它自己的内部线程在线程额度
+        还宽裕时建好；否则 worker 先把额度占满，gRPC 起不了内部线程，RPC 静静地转不动；
+      - 真撞到上限时从上限**退回来几个**线程，不把额度占到一个不剩（见下面 hit_ceiling）。
+
     调用方 break / 抛异常时请用 contextlib.closing 包住本生成器，确保走到清理逻辑。
     """
     items = list(items)
@@ -172,8 +114,12 @@ def _map_concurrent(items, fn, concurrency, *, label="task"):
     out = queue.Queue()
     stop = threading.Event()
 
+    retire = threading.Semaphore(0)  # 点名让几个 worker 提前收工（给 gRPC 腾出线程额度）
+
     def _worker():
         while not stop.is_set():
+            if retire.acquire(blocking=False):
+                return  # 被点名退休：干完手上的就走，把线程额度让出来
             try:
                 it = todo.get_nowait()
             except queue.Empty:
@@ -183,22 +129,29 @@ def _map_concurrent(items, fn, concurrency, *, label="task"):
             except BaseException as e:  # noqa: BLE001 —— fn 内部已兜常规异常；这里兜死角
                 out.put((False, e))     # 交回主线程抛，别让 worker 静默死掉
 
-    # 起多少线程：活儿数、调用方要的并发、容器配额（pid 余量 / CPU 配额）三者取小。
-    # 别为 2 个 bundle 起 200 个线程，也别在 0.25 核的小容器里硬起 200 个（见 _thread_budget）。
-    want = max(1, min(_thread_budget(concurrency), len(items)))
-    if want < min(int(concurrency), len(items)):
-        _warn_degraded(label, min(int(concurrency), len(items)), want)
+    # 活儿比并发少时按活儿数起，别为 2 个 bundle 起 200 个线程（白占额度、更容易撞上限）
+    want = max(1, min(int(concurrency), len(items)))
     threads = []
+    hit_ceiling = False
     for _ in range(want):
+        if todo.empty():
+            break  # 活儿已经被前面的线程抢完了，别再白起（少占一个是一个）
         t = threading.Thread(target=_worker, name=f"blockx-{label}", daemon=True)
         try:
             t.start()
         except RuntimeError:
-            break  # 本地线程/PID 上限：就用已经起来的这些，不往上报
+            hit_ceiling = True  # 撞到本地线程/PID 上限：就用已经起来的这些，不往上报
+            break
         threads.append(t)
 
-    if len(threads) < want:
-        _warn_degraded(label, want, len(threads) or 1)  # 0 个 = 主线程自己跑
+    if hit_ceiling:
+        # **别站在悬崖边上**：刚才是一路起到起不动为止，此刻线程额度已被我们占光，而 gRPC
+        # 自己也要起内部线程（poller/callback）——它起不来时【不会报错】，只是 RPC 再也不返回，
+        # 于是表现为"卡住"，退避机制根本没有异常可捕。所以从上限退回来几个，留出余量。
+        margin = min(max(1, len(threads) // 8), 8, max(0, len(threads) - 1))
+        for _ in range(margin):
+            retire.release()
+        _warn_degraded(label, want, len(threads) - margin or 1)  # 0 个 = 主线程自己跑
 
     try:
         if not threads:  # 一个线程都起不来 → 主线程串行跑完，慢但能出结果
