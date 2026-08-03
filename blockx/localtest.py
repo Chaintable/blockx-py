@@ -1,19 +1,20 @@
-"""localtest — LocalTestService：能力后端通用链路的最小验证件（重能力 / proto 样式）.
+"""localtest — LocalTestService：能力后端通用链路的最小验证件（gRPC client）.
 
 wire 契约 = ``localtestservice.proto`` 的 gRPC 服务定义（真相源在 blockx 仓库
-``internal/sdk/localtestservice/proto/``，此处为逐字拷贝）。方法调用经生成
-stub → CapabilityBridgeChannel → ``provider.capability_req(binary_payload=...)``
-→ UDS 二进制 sidecar → worker 侧同名 backend 进程内分派（无监听 socket）。
+``internal/sdk/localtestservice/proto/``，此处为逐字拷贝）。本模块是**纯 gRPC
+client**：stub 从 ``connection.capability_channel("localtestservice")`` 拿
+channel，对底下的传输零感知——executor 启动时注入桥接 channel（请求 protobuf
+经 UDS 二进制 sidecar 到 worker 内同名 backend 进程内分派）。
 
 只在 BlockX executor 运行时内可用：本地/notebook 环境没有 worker 可查，调用
-方法直接报错。未来该能力成为独立 gRPC 服务时，同一 proto/stub 直连真实
-endpoint —— 只换 channel，类与调用方零改动。
+方法直接报错。未来该能力成为独立 gRPC 服务时，connection 层路由到真实
+endpoint —— stub 与本类零改动。
 """
 
 import json
 from typing import Any
 
-from blockx._internal.capability_channel import CapabilityBridgeChannel
+from blockx._grpc_client import connection
 from blockx.function import _in_executor_runtime
 
 _BACKEND = "localtestservice"
@@ -38,7 +39,7 @@ def _stub():
     import localtestservice_pb2_grpc
 
     return localtestservice_pb2_grpc.LocalTestServiceStub(
-        CapabilityBridgeChannel(_BACKEND)
+        connection.capability_channel(_BACKEND)
     )
 
 
