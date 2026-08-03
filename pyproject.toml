@@ -19,8 +19,8 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-    "grpcio>=1.68.0",
-    "grpcio-tools>=1.68.0",
+    "grpcio>=1.70.0",
+    "grpcio-tools>=1.70.0",
     "protobuf>=5.29.0",
 ]
 # 运行期还需 blockdb-py：Pipeline（上层封装）读 _height / 起订阅 / 查 meta / scan 都走
