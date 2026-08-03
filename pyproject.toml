@@ -23,6 +23,9 @@ dependencies = [
     "grpcio-tools>=1.68.0",
     "protobuf>=5.29.0",
 ]
+# 运行期还需 blockdb-py：Pipeline（上层封装）读 _height / 起订阅 / 查 meta / scan 都走
+# blockdb-py。此处不硬 pin——两个 SDK 由 notebook-runtime/requirements.txt 按 git tag 一并
+# 安装（见发版流程），代码里对 blockdb 的 import 全部懒加载，import blockx 本身不依赖它。
 
 [project.optional-dependencies]
 # 仅本地直连 Glue/Iceberg 解析 bundle 文件时需要；proxy 模式不需要。

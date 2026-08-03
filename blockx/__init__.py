@@ -29,6 +29,7 @@ from blockx._task import TaskBuilder, Task, TaskResult
 from blockx.function import Function
 from blockx._backfill import backfill_block_bundles, BackfillSummary
 from blockx._bundle import bundle_height_range
+from blockx._pipeline import Pipeline, Trigger, BackfillResult
 
 __all__ = [
     "__version__",
@@ -48,6 +49,9 @@ __all__ = [
     "backfill_block_bundles",
     "BackfillSummary",
     "bundle_height_range",
+    "Pipeline",
+    "Trigger",
+    "BackfillResult",
 ]
 
 
