@@ -27,17 +27,41 @@ from blockx._task import TaskBuilder
 
 DEFAULT_CONCURRENCY = 10
 DEFAULT_RETRY = 2
-# 并发上限（默认 200）。**这是【本地线程/PID 上限】的策略闸门，不是 proxy 限制**——后端
-# 确认"这不是 proxy api"：小 runtime 容器（vCPU=0.25）pids.max 满后再起线程会
-# `RuntimeError: can't start new thread`（proxy gRPC 默认另有 ~100 stream/连接，但通常先撞线程）。
-# 它只是【想要的】并发：真起不到这么多线程时 _map_concurrent 自动降到起得来的数量（见其注释），
-# 不报错、不卡死——用户那层（Pipeline）根本不暴露并发，报错给他也没法处理。
+# 并发上限（默认 128）。**这是【本地线程上限】的策略闸门，不是 proxy 限制**——后端确认
+# "这不是 proxy api"：小 runtime 容器（vCPU=0.25）线程/pid 额度满后再起线程会
+# `RuntimeError: can't start new thread`。
+# 为什么是 128 而不是 200：notebook runtime 那边的额度就在 200 上下，取 200 等于**顶着人家的
+# 天花板**——额度被我们占光后 gRPC 起不了自己的内部线程，而那种失败【不报错】，只是 RPC 再也
+# 不返回（表现为卡死，退避机制没有异常可捕）。128 留出真实余量，且并发本来就受 slot 数封顶
+# （block 集群约 100），实际吞吐不受影响。撞到上限时 _map_concurrent 还会再退回来几个。
+# 需要更高可用 env BLOCKX_MAX_CONCURRENCY 调。
 # 真·拿掉这个上限 = SDK 改 grpc.asyncio 单线程异步（不起线程），不是 proxy 改动。
-MAX_CONCURRENCY = int(os.environ.get("BLOCKX_MAX_CONCURRENCY", "200"))
+MAX_CONCURRENCY = int(os.environ.get("BLOCKX_MAX_CONCURRENCY", "128"))
 
+
+STALL_WARN_S = 300       # 多久没有新完成就打一次诊断（卡住时不能一声不吭）
 
 _degraded_seen = set()          # 已提示过的 (label, 实际并发)，避免每小批重复刷屏
 _degraded_lock = threading.Lock()
+
+
+def _stall_report(label, done, total, workers):
+    """长时间没有新完成时，把各线程当前卡在哪儿摊出来（卡死不能一声不吭）。"""
+    import traceback
+
+    print(f"[{label}] ⚠ 已 {_fmt_duration(STALL_WARN_S)} 没有新的完成"
+          f"（已完成 {done}/{total}，worker 线程 {workers} 个）。各线程当前位置：", flush=True)
+    frames = sys._current_frames()
+    spots = Counter()
+    me = threading.get_ident()
+    for t in threading.enumerate():
+        frame = frames.get(t.ident)
+        if frame is None or t.ident == me:   # 别把"正在打诊断的自己"也算进去
+            continue
+        top = traceback.extract_stack(frame)[-1]
+        spots[f"{os.path.basename(top.filename)}:{top.lineno} {top.name}"] += 1
+    for spot, n in spots.most_common(8):
+        print(f"[{label}]   {n} 个线程 @ {spot}", flush=True)
 
 
 def _warn_degraded(label, want, got):
@@ -66,9 +90,21 @@ def _map_concurrent(items, fn, concurrency, *, label="task"):
     这里自己管线程：先起线程再喂活，起不动就少起几个（最少 0 个 = 主线程串行），
     线程全是 daemon，提前退出时清空待办队列，卡死没有可乘之机。
 
+    另有两处保命设计（都是为了那种**不报错**的卡死，退避机制对它无能为力）：
+      - 第一件活儿在主线程跑完再铺开 worker：让 gRPC 的连接和它自己的内部线程在线程额度
+        还宽裕时建好；否则 worker 先把额度占满，gRPC 起不了内部线程，RPC 静静地转不动；
+      - 真撞到上限时从上限**退回来几个**线程，不把额度占到一个不剩（见下面 hit_ceiling）。
+
     调用方 break / 抛异常时请用 contextlib.closing 包住本生成器，确保走到清理逻辑。
     """
     items = list(items)
+    if not items:
+        return
+
+    # 先在主线程把第一件活儿跑完：让 gRPC 的连接和它自己的内部线程在 pid 还宽裕时建好。
+    # 否则 worker 线程先把 pid 占满，gRPC 起不了内部线程，RPC 会静静地转不动（没有报错可退避）。
+    yield fn(items[0])
+    items = items[1:]
     if not items:
         return
 
@@ -78,8 +114,12 @@ def _map_concurrent(items, fn, concurrency, *, label="task"):
     out = queue.Queue()
     stop = threading.Event()
 
+    retire = threading.Semaphore(0)  # 点名让几个 worker 提前收工（给 gRPC 腾出线程额度）
+
     def _worker():
         while not stop.is_set():
+            if retire.acquire(blocking=False):
+                return  # 被点名退休：干完手上的就走，把线程额度让出来
             try:
                 it = todo.get_nowait()
             except queue.Empty:
@@ -89,27 +129,42 @@ def _map_concurrent(items, fn, concurrency, *, label="task"):
             except BaseException as e:  # noqa: BLE001 —— fn 内部已兜常规异常；这里兜死角
                 out.put((False, e))     # 交回主线程抛，别让 worker 静默死掉
 
-    # 活儿比并发少时按活儿数起，别为 2 个 bundle 起 200 个线程（白占 pid、更容易撞上限）
+    # 活儿比并发少时按活儿数起，别为 2 个 bundle 起 200 个线程（白占额度、更容易撞上限）
     want = max(1, min(int(concurrency), len(items)))
     threads = []
+    hit_ceiling = False
     for _ in range(want):
+        if todo.empty():
+            break  # 活儿已经被前面的线程抢完了，别再白起（少占一个是一个）
         t = threading.Thread(target=_worker, name=f"blockx-{label}", daemon=True)
         try:
             t.start()
         except RuntimeError:
-            break  # 本地线程/PID 上限：就用已经起来的这些，不往上报
+            hit_ceiling = True  # 撞到本地线程/PID 上限：就用已经起来的这些，不往上报
+            break
         threads.append(t)
 
-    if len(threads) < want:
-        _warn_degraded(label, want, len(threads) or 1)  # 0 个 = 主线程自己跑
+    if hit_ceiling:
+        # **别站在悬崖边上**：刚才是一路起到起不动为止，此刻线程额度已被我们占光，而 gRPC
+        # 自己也要起内部线程（poller/callback）——它起不来时【不会报错】，只是 RPC 再也不返回，
+        # 于是表现为"卡住"，退避机制根本没有异常可捕。所以从上限退回来几个，留出余量。
+        margin = min(max(1, len(threads) // 8), 8, max(0, len(threads) - 1))
+        for _ in range(margin):
+            retire.release()
+        _warn_degraded(label, want, len(threads) - margin or 1)  # 0 个 = 主线程自己跑
 
     try:
         if not threads:  # 一个线程都起不来 → 主线程串行跑完，慢但能出结果
             for it in items:
                 yield fn(it)
             return
-        for _ in range(len(items)):
-            ok, payload = out.get()
+        for done in range(len(items)):
+            while True:
+                try:  # 带超时地等：卡住时打诊断而不是无声无息地挂着
+                    ok, payload = out.get(timeout=STALL_WARN_S)
+                    break
+                except queue.Empty:
+                    _stall_report(label, done, len(items), len(threads))
             if not ok:
                 raise payload
             yield payload
