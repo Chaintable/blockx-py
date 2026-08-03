@@ -127,6 +127,28 @@ def _consensus_height(table_name) -> int:
     return int(rows[0].get("block_height_end", 0)) if rows else 0
 
 
+def _assert_table_exists(table_name, role):
+    """表不存在就直接报错（开跑前检查用）。
+
+    为什么不能只靠 `_block_table_meta`：它对**普通 L1 表**和**根本不存在的表**都返回 None
+    （`GetBlockTable` 两种情况都是 NOT_FOUND），只用它会把打错的表名默默当成 L1 表照跑，
+    然后每块/每 bundle 都 PLUGIN_FAILED。所以再查一次通用 `GetTable` 才能区分两者。
+    """
+    import grpc
+    from blockdb._grpc_client.blockdb import get_table
+
+    try:
+        resp = get_table(table_name)
+    except grpc.RpcError as e:
+        if e.code() == grpc.StatusCode.NOT_FOUND:
+            raise ValueError(
+                f"{role}表不存在：{table_name}（表名打错了？或者还没建）"
+            ) from None
+        raise
+    if not ((resp or {}).get("table") or {}).get("id"):
+        raise ValueError(f"{role}表不存在：{table_name}（表名打错了？或者还没建）")
+
+
 def _now_epoch_minus(seconds) -> int:
     """现在往前 `seconds` 秒的 Unix epoch（秒，int）。
 
@@ -363,14 +385,41 @@ class Pipeline:
           并发改成"抢到 slot 就多跑、抢不到退避"的自适应（不给固定 K）。
         - **进度与汇总自动打印**：开头一行拆分计划，跑的过程中带 ETA，结束打整段汇总——
           用户不需要再 `print(result)`。
+        - **跑之前先校验区间**：block_end 超出 source 的连续（共识）高度 → 直接 ValueError，
+          不提交任何 task。上游没就绪的高度不能回填，否则会把下游写成空的还标记成已处理。
 
         返回 BackfillResult（bundle 段 BackfillSummary + 首尾 block 段统计），留给需要
         程序化判断 ok / written_rows 的调用方。
         """
+        if block_start < 0:
+            raise ValueError(f"block_start({block_start}) 不能为负")
+        source_ready = None
         if block_end is None:
-            block_end = _source_latest_height(self._source_names())
+            source_ready = _source_latest_height(self._source_names())
+            block_end = source_ready   # 自动模式：end 就是共识高度，下面校验直接复用，不重复查
         if block_end < block_start:
             raise ValueError(f"block_end({block_end}) < block_start({block_start})")
+
+        # 开跑前先校验区间落在 source 的【连续】数据里（共识高度，遇第一个 gap 即止）。
+        # 越界的高度上游其实还没就绪：bundle 解析不到文件会被当【空 bundle】空写，零头 block
+        # 更是 scan 不到直接跳过——等于把下游那些高度**写成空的并标记成已处理**，将来上游数据
+        # 到了也补不回来了。结果还报"成功、0 行"，用户填错（比如多打一位）毫无察觉。所以宁可
+        # 跑之前就报错，一个 task 都不提交。
+        if source_ready is None:
+            source_ready = _source_latest_height(self._source_names())
+        if block_end > source_ready:
+            raise ValueError(
+                f"回填区间超出上游已就绪的范围：source（{', '.join(self._source_names())}）"
+                f"连续数据只到 {source_ready:,}，而你要回填到 {block_end:,}"
+                f"（多出 {block_end - source_ready:,} 块）。"
+                f"这些高度上游还没就绪（没同步到，或中间有缺口），跨过去回填只会把下游写成空的、"
+                f"还标记成已处理，之后补不回来。"
+                f"请把 block_end 改成不超过 {source_ready:,}，或者不填 block_end（自动追到最新）。"
+            )
+
+        # target 表必须存在。注意不能只看 _block_table_meta：它对 L1 表和"根本没这张表"
+        # 都返回 None，打错表名会被当成 L1 照跑，然后每块都 PLUGIN_FAILED（实测如此）。
+        _assert_table_exists(self.target_table, "target ")
 
         trigger_sources = self._trigger_sources()
         is_l2 = _block_table_meta(self.target_table) is not None  # 查一次，两段复用
@@ -384,7 +433,8 @@ class Pipeline:
             how = f"{n_batched:,} 块成批补（快），首尾零头 {n_tail:,} 块一块一块补（慢）"
         else:
             how = f"{n_batched:,} 块全部成批补（快）"
-        print(f"[backfill] {self.target_table} ← {', '.join(self._source_names())} | "
+        print(f"[backfill] {self.target_table} ← {', '.join(self._source_names())}"
+              f"（source 就绪到 {source_ready:,}）| "
               f"高度 [{block_start:,}, {block_end:,}] 共 {block_end - block_start + 1:,} 块：{how}",
               flush=True)
 
@@ -407,12 +457,16 @@ class Pipeline:
             make_handler = self._block_handler_factory(is_l2)
             total_tail = sum(hi - lo + 1 for lo, hi in block_ranges)
             t0 = time.monotonic()
+            first_batch = bundle_summary is None   # 前面没跑过 bundle 段 → 这批是整段的第一批
             for lo, hi in block_ranges:
                 for c in range(lo, hi + 1, BATCH):
                     triples = _fetch_block_triples(chain, c, min(hi, c + BATCH - 1))
                     if triples:
+                        # timeout 默认 None = 服务端最大；第一批的第一块失败即中止（试跑校验）
                         d, f, w = run_blocks(triples, trigger_sources, make_handler,
-                                             fail_fast=False)   # timeout 默认 None = 服务端最大
+                                             fail_fast=False,
+                                             abort_if_first_fails=first_batch)
+                        first_batch = False
                         tail_done += d
                         tail_failures += f
                         tail_written += w

@@ -383,6 +383,7 @@ def backfill_block_bundles(
     spark_runner=None,
     prefetch_resolve: bool = True,
     progress=None,
+    abort_if_first_fails: bool = True,
 ) -> BackfillSummary:
     """对 [start_bundle_id, end_bundle_id]（闭区间）每个 bundle 提交一个 blockX task。
 
@@ -397,6 +398,9 @@ def backfill_block_bundles(
                   天花板暂不能真去掉：撞到本地线程/PID 上限时自动降到起得来的线程数（不报错、不卡死）；真去掉
                   需 SDK 改 grpc.asyncio 单线程异步（去线程模型），非 proxy 改动。
         retry:   单 bundle 失败重试次数（默认 2，即最多尝试 3 次）。
+        abort_if_first_fails: 第一个 bundle 重试后仍失败就整段中止（默认 True）。第一个就挂
+                  基本是配置问题（函数不存在 / target 不可写 / 入参不对），让剩下几百上千个
+                  去撞同一堵墙纯属浪费（还每个都重试）。传 False 恢复"收集失败继续跑"。
         timeout: 单 task 在 worker 上的执行上限（秒）→ TaskInput.task_timeout_ms，由 worker
                   enforce（到点 kill、返回 TIMED_OUT）；None 用 worker 默认。注意：这不是客户端等待时长。
                   上限受 worker maxTaskTimeoutMs 限制（当前部署 8h），超限被 worker 拒（InvalidArgument）。
@@ -484,6 +488,17 @@ def backfill_block_bundles(
         with closing(runs):
             done = 0
             for bundle_id, ok, code, message, written in runs:
+                if not ok and done == 0 and abort_if_first_fails and len(bundle_ids) > 1:
+                    # 第一个就挂 = 多半是配置问题（函数不存在 / target 不可写 / 参数不对），
+                    # 后面几百上千个只会撞同一堵墙。_map_concurrent 是先在主线程跑第一件活儿
+                    # 再铺开的，所以此刻其余的还没提交，停在这里代价最小。
+                    raise RuntimeError(
+                        f"第一个 bundle（{bundle_id}）就失败了：{code}"
+                        + (f" — {message}" if message else "")
+                        + f"。多半是配置问题（函数不存在 / target 表不可写 / 入参不对），"
+                          f"剩下 {len(bundle_ids) - 1} 个已停止提交。"
+                          f"确认无误后重跑；要跳过这个检查传 abort_if_first_fails=False。"
+                    )
                 if ok:
                     summary.succeeded += 1
                     summary.written_rows += written
