@@ -185,30 +185,33 @@ def blockx_channel() -> "grpc.Channel":
     return worker_channel()
 
 
-# ─── capability backends（executor 内能力后端）───────────────────────────────
-# 能力后端（localtestservice 等）的 SDK 是纯 gRPC client：stub 从这里拿
-# channel，对底下的传输零感知。它们目前只存在于 executor 所在 worker 进程内
-# （无监听 socket），故默认无处可连——executor 启动时经
-# set_capability_channel_factory 注入桥接 channel（与 blockdb-py 的
-# set_channel_factory 同一接缝样式）。未来能力独立部署成真 gRPC 服务时，
-# 在这里加真实 endpoint 路由即可，stub/调用方零改动。
-_capability_channel_factory = None
+# ─── channel factory override（executor 桥接接缝，与 blockdb-py 同款）────────
+# executor 内不走真实网络：启动时经 set_channel_factory 注入桥接 channel，把
+# gRPC 调用截回 worker 进程（blockdb-py connection.set_channel_factory 的同款
+# 接缝）。只有能力服务的 channel getter（localtest_channel 等）消费本工厂；
+# notebook 客户面（coordinator/worker/sync_invoker）恒走 proxy、不被拦截。
+_channel_factory = None
 
 
-def set_capability_channel_factory(factory) -> None:
-    """安装能力后端 channel 工厂（executor 注入；传 None 复位）。
+def set_channel_factory(factory) -> None:
+    """安装 channel 工厂（executor 注入；传 None 复位）。
 
     ``factory(kind: str)`` 返回 channel-like 对象（至少实现 ``unary_unary``）。
     """
-    global _capability_channel_factory
-    _capability_channel_factory = factory
+    global _channel_factory
+    _channel_factory = factory
 
 
-def capability_channel(kind: str):
-    """取能力后端 *kind* 的 channel；未安装工厂时 raise（executor 外无处可连）。"""
-    if _capability_channel_factory is None:
-        raise RuntimeError(
-            f"capability backend {kind!r} has no channel: only available inside "
-            "the BlockX executor runtime (no capability channel factory installed)"
-        )
-    return _capability_channel_factory(kind)
+def localtest_channel():
+    """LocalTestService 的 channel。
+
+    executor 内被工厂拦截（kind 即 backend 字符串）；该服务目前只活在 worker
+    进程内、无独立 endpoint，故工厂未安装时直接 raise。未来独立部署成真 gRPC
+    服务后，这里改走 proxy 路由（_proxy_channel），stub/调用方零改动。
+    """
+    if _channel_factory is not None:
+        return _channel_factory("localtestservice")
+    raise RuntimeError(
+        "LocalTestService has no reachable endpoint outside the BlockX "
+        "executor runtime (channel factory not installed)"
+    )
