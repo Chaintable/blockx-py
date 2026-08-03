@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
-from blockx._backfill import MAX_CONCURRENCY, backfill_block_bundles, _fmt_duration
+from blockx._backfill import backfill_block_bundles, _fmt_duration
 from blockx._block_backfill import DEFAULT_BLOCK_CONCURRENCY, run_blocks, run_one_block
 from blockx._bundle import BUNDLE_SIZE, bundle_height_range
 from blockx._call_config import BlockBundleCallConfigTemplate
@@ -206,17 +206,14 @@ def _print_update_header(target, source_names, start_height, latest):
         print(f"[update] target 当前共识高度 start_height = {start_height:,}"
               f"  ← 该高度及以前已处理，从 {start_height + 1:,} 续补", flush=True)
     print(f"[update] source 最新共识高度            = {latest:,}", flush=True)
-    print(f"[update] 待补 {todo:,} 块 → 先进【补块】阶段（block 集群逐块跑，并发上限 "
-          f"{DEFAULT_BLOCK_CONCURRENCY}，慢），补到追平后自动转【实时】", flush=True)
+    print(f"[update] 待补 {todo:,} 块 → 先进【补块】阶段（一块一块补，最多同时补 "
+          f"{DEFAULT_BLOCK_CONCURRENCY} 块，慢），补到追平后自动转【实时】", flush=True)
     if todo > BUNDLE_SIZE:
-        print(f"[update] ⚠ 差 {todo:,} 块，用【补块】逐块跑会非常久。", flush=True)
-        print(f"[update]   pipe.backfill 是另一条路：整段走 bundle 集群（一个 task 干 "
-              f"{BUNDLE_SIZE} 块、并发上限 {MAX_CONCURRENCY}），比逐块快得多。建议先：",
-              flush=True)
+        print(f"[update] ⚠ 差 {todo:,} 块，这样一块一块补会非常久。"
+              f"建议先用 pipe.backfill 成批补（快得多）：", flush=True)
         print(f"[update]     pipe.backfill(block_start={start_height + 1}, block_end={latest})",
               flush=True)
-        print("[update]   跑完再 pipe.update()：update 读 target 共识高度，会从回填后的高度接着走",
-              flush=True)
+        print("[update]   补完再 pipe.update()：它会从补到的高度接着走", flush=True)
     print("=" * 56, flush=True)
 
 
@@ -379,11 +376,17 @@ class Pipeline:
         is_l2 = _block_table_meta(self.target_table) is not None  # 查一次，两段复用
         full_bundles, block_ranges = _split_bundle_range(block_start, block_end)
 
-        n_bundles = full_bundles[1] - full_bundles[0] + 1 if full_bundles else 0
+        n_batched = (full_bundles[1] - full_bundles[0] + 1) * BUNDLE_SIZE if full_bundles else 0
         n_tail = sum(hi - lo + 1 for lo, hi in block_ranges)
+        if not n_batched:      # 整段不满一批 → 全部逐块
+            how = f"整段 {n_tail:,} 块一块一块补（慢，不够一批）"
+        elif n_tail:
+            how = f"{n_batched:,} 块成批补（快），首尾零头 {n_tail:,} 块一块一块补（慢）"
+        else:
+            how = f"{n_batched:,} 块全部成批补（快）"
         print(f"[backfill] {self.target_table} ← {', '.join(self._source_names())} | "
-              f"高度 [{block_start:,}, {block_end:,}] 共 {block_end - block_start + 1:,} 块 = "
-              f"{n_bundles:,} 个整 bundle（快）+ {n_tail:,} 块零头（逐块，慢）", flush=True)
+              f"高度 [{block_start:,}, {block_end:,}] 共 {block_end - block_start + 1:,} 块：{how}",
+              flush=True)
 
         # 整 bundle 段：走现成的 bundle 回填（失败收集进 summary、进度打印）
         bundle_summary = None
