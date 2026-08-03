@@ -124,6 +124,7 @@ class BackfillSummary:
     failure_codes: Counter = field(default_factory=Counter)
     failure_details: List[BackfillFailure] = field(default_factory=list)
     wall_seconds: float = 0.0
+    written_rows: int = 0        # 实际落库总行数（各 bundle handler_result.written_rows 汇总）
 
     @property
     def ok(self) -> bool:
@@ -137,6 +138,7 @@ class BackfillSummary:
             + (f"  (~{self.total / self.wall_seconds:.1f} bundle/s)"
                if self.wall_seconds > 0 else ""),
             f"  成功 / 失败 = {self.succeeded} / {self.failed}  (失败率 {rate:.1f}%)",
+            f"  落库行数 = {self.written_rows}",
         ]
         if self.failed:
             lines.append(f"  失败码分布  = {dict(self.failure_codes)}")
@@ -178,8 +180,19 @@ def _build_prefetch_resolver(config, start_bundle_id, end_bundle_id):
     return resolver
 
 
+def _written_rows(result) -> int:
+    """从 task 结果的 handler_result（写入 handler 的 payload）取实际落库行数，取不到按 0。"""
+    hr = getattr(result, "handler_result", None)
+    if isinstance(hr, dict):
+        try:
+            return int(hr.get("written_rows", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
 def _run_one(bundle_id, config, handler, resolver, retry, timeout):
-    """解析 + 提交单个 bundle，失败重试至多 retry 次。返回 (bundle_id, ok, failure_code)。
+    """解析 + 提交单个 bundle，失败重试至多 retry 次。返回 (bundle_id, ok, code, msg, written)。
 
     每次尝试：config.for_bundle(n) 经 resolver 把 trigger 表解析成该 bundle 的具体
     parquet 文件路径（iceberg），再重建 Task（拿新 task_id）submit，避免重试复用同一 id。
@@ -196,7 +209,7 @@ def _run_one(bundle_id, config, handler, resolver, retry, timeout):
             # bundle 集群）；不显式传 cluster，见 blockx/_task.py _route_cluster。
             result = task.submit(timeout=timeout)
             if bool(result.task_result.success):
-                return (bundle_id, True, None, "")
+                return (bundle_id, True, None, "", _written_rows(result))
             last_code = getattr(result.task_result, "failure_code", "") or "UNKNOWN"
             last_message = (
                 getattr(result.task_result, "failure_message", "")
@@ -206,7 +219,7 @@ def _run_one(bundle_id, config, handler, resolver, retry, timeout):
         except Exception as e:  # noqa: BLE001 —— 解析/提交任意异常都计入失败码，继续重试
             last_code = f"EXC:{type(e).__name__}"
             last_message = str(e)
-    return (bundle_id, False, last_code, last_message)
+    return (bundle_id, False, last_code, last_message, 0)
 
 
 def backfill_block_bundles(
@@ -337,9 +350,10 @@ def backfill_block_bundles(
         try:
             done = 0
             for fut in as_completed(futs):
-                bundle_id, ok, code, message = fut.result()
+                bundle_id, ok, code, message, written = fut.result()
                 if ok:
                     summary.succeeded += 1
+                    summary.written_rows += written
                 else:
                     summary.failed += 1
                     summary.failed_bundles.append(bundle_id)
