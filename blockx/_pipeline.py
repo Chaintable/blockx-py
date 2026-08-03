@@ -27,6 +27,7 @@ BATCH = 300                       # catch-up 每小批高度数（= scan 批 = �
 REALTIME_SEAM_LOOKBACK_S = 5 * 60    # 追平转订阅：小窗重叠起点（幂等兜底）
 L1_LOOKBACK_S = 20 * 60              # L1 target 无高度进度 → 默认回看
 FALLBACK_LAG = 5                     # 实时中落后超过它 → 回 catch-up 并行补
+PROGRESS_INTERVAL_S = 5              # update 进度打印间隔（秒）：太密刷屏、太疏看不到动静
 
 
 def _table_name(t) -> str:
@@ -167,6 +168,70 @@ def _split_bundle_range(start, end):
     return (first_full, last_full), block_ranges
 
 
+class _Ticker:
+    """按时间节流的打印闸门：每 interval 秒最多放行一次（首次调用立即放行）。
+
+    catch-up 一小批（BATCH=300 块）可能几秒就跑完，逐批打会刷屏；实时逐块打更甚。
+    统一用它把 update 的进度压到「大约每几秒一行」。
+    """
+
+    def __init__(self, interval=PROGRESS_INTERVAL_S):
+        self.interval = interval
+        self._last = 0.0
+
+    def due(self) -> bool:
+        now = time.monotonic()
+        if now - self._last >= self.interval:
+            self._last = now
+            return True
+        return False
+
+
+def _print_update_header(target, source_names, start_height, latest):
+    """update 开工前先把【当前高度分布】摊开讲清楚（尤其 start_height=0 这个坑）。
+
+    start_height = target `_height` 的共识高度：target 表空 / 没 `_height` 记录时 **默认是 0**，
+    意味着 catch-up 会从头（高度 1）一块一块补——数据量大时非常慢，用户必须先知道这件事，
+    才能决定是不是先用 pipe.backfill(...) 走 bundle 快速回填。
+    """
+    todo = max(0, latest - start_height)
+    print("=" * 56, flush=True)
+    print(f"[update] target = {target}", flush=True)
+    print(f"[update] source = {', '.join(source_names)}", flush=True)
+    if start_height <= 0:
+        print("[update] target 当前共识高度 start_height = 0"
+              "  ← target 表还没有 _height 记录（空表/从没写过），将从高度 1 开始逐块补",
+              flush=True)
+    else:
+        print(f"[update] target 当前共识高度 start_height = {start_height:,}"
+              f"  ← 该高度及以前已处理，从 {start_height + 1:,} 续补", flush=True)
+    print(f"[update] source 最新共识高度            = {latest:,}", flush=True)
+    print(f"[update] 待补齐 {todo:,} 块 → 先进【回填】阶段（block 逐块，慢），追平后自动转【实时】",
+          flush=True)
+    if todo > BUNDLE_SIZE:
+        print("[update] ⚠ 差得太多，逐块补会很久。建议先跑一次快的 bundle 回填：", flush=True)
+        print(f"[update]     pipe.backfill(block_start={start_height + 1}, block_end={latest})",
+              flush=True)
+        print("[update]   跑完再 pipe.update() 接实时（update 会自动跳过已回填的高度）", flush=True)
+    print("=" * 56, flush=True)
+
+
+def _print_catch_up_progress(cursor, start_height, latest, t0):
+    """catch-up 进度：现在补到哪、离上游还差多少、速率 + ETA（由 _Ticker 节流调用）。"""
+    elapsed = time.monotonic() - t0
+    done = max(0, cursor - start_height)
+    total = max(0, latest - start_height)
+    line = (f"[update][回填] 已补到高度 {cursor:,} / {latest:,}"
+            f"（本次补了 {done:,} 块，还差 {latest - cursor:,}）")
+    if done > 0 and elapsed > 0 and total > 0:
+        rate = done / elapsed
+        line += (f" | {done / total * 100:.1f}%"
+                 f" | elapsed {_fmt_duration(elapsed)}"
+                 f" | ETA {_fmt_duration((total - done) / rate)}"
+                 f" | ~{rate:.1f} block/s")
+    print(line, flush=True)
+
+
 def _print_tail_progress(done, total, start):
     """首尾 block 段进度（每小批打一行，带 elapsed / ETA / 速率），复用 bundle 那套时长格式。"""
     elapsed = time.monotonic() - start
@@ -202,9 +267,22 @@ class BackfillResult:
         return int(bundle_written) + int(self.tail_written_rows)
 
     def __str__(self) -> str:
-        return (f"BackfillResult(ok={self.ok}, written_rows={self.written_rows}, "
-                f"bundle={self.bundle_summary}, tail_done={self.tail_done}, "
-                f"tail_written={self.tail_written_rows}, tail_failures={self.tail_failures or []})")
+        """整段汇总（backfill 结束自动打印，用户不用再 print）。
+
+        bundle 段沿用 BackfillSummary 自己的方框汇总，后面接尾巴段与全段合计。
+        """
+        lines = []
+        if self.bundle_summary is not None:
+            lines.append(str(self.bundle_summary))
+        failures = self.tail_failures or []
+        tail_total = self.tail_done + len(failures)
+        if tail_total:
+            lines.append(f"[backfill] 尾巴 block: 成功 {self.tail_done}/{tail_total}"
+                         f"  落库行数 = {self.tail_written_rows}")
+            if failures:
+                lines.append(f"[backfill]   失败块 = {[h for h, _c, _m in failures]}")
+        lines.append(f"[backfill] 全部完成: ok={self.ok}  落库总行数 = {self.written_rows}")
+        return "\n".join(lines)
 
 
 @dataclass
@@ -282,8 +360,11 @@ class Pipeline:
         - **并发/重试/timeout 不暴露给用户**：现用内部默认。timeout 一律 None = worker 默认
           （即服务端最大，当前部署 8h），Pipeline 不给用户设。TODO（大改，见 docs/pipeline-plan.md）：
           并发改成"抢到 slot 就多跑、抢不到退避"的自适应（不给固定 K）。
+        - **进度与汇总自动打印**：开头一行拆分计划，跑的过程中带 ETA，结束打整段汇总——
+          用户不需要再 `print(result)`。
 
-        返回 BackfillResult（bundle 段 BackfillSummary + 首尾 block 段统计）。
+        返回 BackfillResult（bundle 段 BackfillSummary + 首尾 block 段统计），留给需要
+        程序化判断 ok / written_rows 的调用方。
         """
         if block_end is None:
             block_end = _source_latest_height(self._source_names())
@@ -293,6 +374,12 @@ class Pipeline:
         trigger_sources = self._trigger_sources()
         is_l2 = _block_table_meta(self.target_table) is not None  # 查一次，两段复用
         full_bundles, block_ranges = _split_bundle_range(block_start, block_end)
+
+        n_bundles = full_bundles[1] - full_bundles[0] + 1 if full_bundles else 0
+        n_tail = sum(hi - lo + 1 for lo, hi in block_ranges)
+        print(f"[backfill] {self.target_table} ← {', '.join(self._source_names())} | "
+              f"高度 [{block_start:,}, {block_end:,}] 共 {block_end - block_start + 1:,} 块 = "
+              f"{n_bundles:,} 个整 bundle（快）+ {n_tail:,} 块零头（逐块，慢）", flush=True)
 
         # 整 bundle 段：走现成的 bundle 回填（失败收集进 summary、进度打印）
         bundle_summary = None
@@ -324,9 +411,11 @@ class Pipeline:
                         tail_written += w
                         _print_tail_progress(tail_done + len(tail_failures), total_tail, t0)
 
-        return BackfillResult(
+        result = BackfillResult(
             bundle_summary=bundle_summary, tail_done=tail_done,
             tail_failures=tail_failures, tail_written_rows=tail_written)
+        print(result, flush=True)   # 自动打印汇总；返回值留给需要程序化判断的调用方
+        return result
 
     def _chain(self):
         """blocks 从 source 来，取第一个 source 的链（决定 scan 哪个 chain.block.<链>）。"""
@@ -351,14 +440,26 @@ class Pipeline:
         这批真做完了、失败会 raise——所以**不判"写没写进 _height"、不 sleep、不设 stuck-guard**。
         每批只拿 target 共识做一件事：**若 target 被别人 backfill 顶到比 cursor 更高，就跳过那段**
         （cursor 跳到 target）；target 更小（异步滞后 / 自己刚写的还没进 _height）一律忽略。
+
+        进度自动打印：进来先摊开当前高度分布（start_height / source latest / 待补量），之后每
+        隔 PROGRESS_INTERVAL_S 秒打一行 cursor 位置 + ETA，追平时打一行收尾。
         """
         cursor = _consensus_height(self.target_table)   # 从 target 现有共识起（初始计划起点）
+        start_height = cursor
+        t0 = time.monotonic()
+        tick = _Ticker()
+        header = False
         while True:
             latest = _source_latest_height(self._source_names())   # 上游能到哪（实时在涨，每批重读）
             target_h = _consensus_height(self.target_table)         # target 现在到哪
             if target_h > cursor:                # 别人 backfill 把 target 顶过我了 → 跳过那段
                 cursor = target_h
+            if not header:                       # 首轮才打（高度已含跳过修正，不额外多查一次共识）
+                start_height = cursor
+                _print_update_header(self.target_table, self._source_names(), cursor, latest)
+                header = True
             if cursor >= latest:                 # 追平上游 → catch-up 结束
+                print(f"[update][回填] 已追平 source（高度 {cursor:,}）→ 转【实时】", flush=True)
                 return
             hi = min(latest, cursor + BATCH)
             triples = _fetch_block_triples(chain, cursor + 1, hi)
@@ -369,6 +470,8 @@ class Pipeline:
                     f"（source latest={latest}），疑似 scan 异常或上游缺块")
             run_blocks(triples, trigger_sources, make_handler)   # 同步；失败即 raise 停
             cursor = hi                          # 本地游标推进（不看 target._height 刷没刷）
+            if tick.due():
+                _print_catch_up_progress(cursor, start_height, latest, t0)
 
     def _blocks(self, sub):
         """从 Subscribe 出 Block：单 trigger 且无 depends 直接消费；否则走 Aligned 对齐。"""
@@ -387,14 +490,21 @@ class Pipeline:
 
         break_if_lag: 落后 source 超过 FALLBACK_LAG → 返回 False（上层回 catch-up 并行补）。
         max_blocks:   处理这么多块后返回 True（测试用；生产传 None 长驻）。
+
+        进度自动打印：进来先说明「实时订阅、从几分钟前起」，之后每隔 PROGRESS_INTERVAL_S 秒
+        打一行当前处理到的块高度（用流里的 block，不额外查共识）。
         """
         from blockdb import Subscribe  # 懒导入
 
         start_at = _now_epoch_minus(lookback_s)
+        print(f"[update][实时] 订阅 {', '.join(self._source_names() + self.depends)}"
+              f"（从 {int(lookback_s // 60)} 分钟前起，重叠窗口幂等兜底），逐块处理中…",
+              flush=True)
         sub = Subscribe(tables=(self._source_names() + self.depends), start_at=start_at)
         trigger_sources = self._trigger_sources()
         blocks = self._blocks(sub)   # 生成器，退出时要 close 掉底层订阅 gRPC 流
         n = 0
+        tick = _Ticker()
         try:
             for block in blocks:
                 triple = {
@@ -404,13 +514,18 @@ class Pipeline:
                 }
                 run_one_block(triple, trigger_sources, make_handler, timeout=None)
                 n += 1
+                if tick.due():
+                    print(f"[update][实时] 已处理到高度 {triple['height']:,}"
+                          f"（本次实时共 {n:,} 块）", flush=True)
                 if max_blocks is not None and n >= max_blocks:
                     return True
-                if break_if_lag and (
-                    _source_latest_height(self._source_names())
-                    - _consensus_height(self.target_table) > FALLBACK_LAG
-                ):
-                    return False
+                if break_if_lag:
+                    lag = (_source_latest_height(self._source_names())
+                           - _consensus_height(self.target_table))
+                    if lag > FALLBACK_LAG:
+                        print(f"[update][实时] 落后 source {lag} 块（> {FALLBACK_LAG}）"
+                              f"→ 退回 catch-up 补齐", flush=True)
+                        return False
             return True
         finally:
             blocks.close()  # 传 GeneratorExit 关掉 sub.listen() 的订阅流，避免泄漏
@@ -422,11 +537,19 @@ class Pipeline:
           （> FALLBACK_LAG）则回 catch-up 并行补。
         - L1 target：无高度进度，直接 Subscribe（start_at = now - l1_lookback_s，默认 20min），
           跳过 catch-up。
+
+        全程自动打印当前状态：处在【回填】还是【实时】、补/处理到哪个高度、离 source 还差多少；
+        差得太多时提示先用 backfill。用户不用自己 print。
         """
         is_l2 = _block_table_meta(self.target_table) is not None
         make_handler = self._block_handler_factory(is_l2)
 
         if not is_l2:
+            print("=" * 56, flush=True)
+            print(f"[update] target = {self.target_table}（L1 普通表，无区块高度进度）", flush=True)
+            print(f"[update] source = {', '.join(self._source_names())}", flush=True)
+            print("[update] 无高度可续 → 跳过【回填】，直接进【实时】", flush=True)
+            print("=" * 56, flush=True)
             self._subscribe_and_process(make_handler, l1_lookback_s)  # L1：长驻订阅
             return
 
