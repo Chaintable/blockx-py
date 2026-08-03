@@ -11,6 +11,7 @@ Phase 1：bundleBucket 恒指 trigger 表的 S3 副本，不走 spark 预处理�
 原样透传到 config（后端 duckdb-go 处理小规模），阈值/spark 决策见 Phase 2/3。
 """
 
+import os
 import sys
 import time
 from collections import Counter
@@ -22,6 +23,13 @@ from blockx._task import TaskBuilder
 
 DEFAULT_CONCURRENCY = 10
 DEFAULT_RETRY = 2
+# proxy 单条共享 channel 的 HTTP/2 并发 stream 上限。proxy 的 ingress 用 grpc.NewServer()
+# 没设 MaxConcurrentStreams（emulator/proxy/ingress/ingress.go），blockx-py 这头又把 channel
+# 缓存复用（connection.py 的 _intercepted_channel @lru_cache），于是所有线程共用一条连接：
+# in-flight RPC 一超过这个数，多出来的就在 channel 里无限期排队、且回填 RPC 没设 deadline
+# → 整个 backfill 静默卡死、前端不报错。这里提前把它变成一个显式错误，别让用户干等。
+# 用环境变量兜底可调；真要突破得改 proxy 的 MaxConcurrentStreams 或客户端开 channel 池。
+MAX_CONCURRENCY = int(os.environ.get("BLOCKX_MAX_CONCURRENCY", "200"))
 
 
 def _default_progress(done: int, total: int, bundle_id: int, ok: bool) -> None:
@@ -216,6 +224,12 @@ def backfill_block_bundles(
         )
     if concurrency < 1:
         raise ValueError(f"concurrency 必须 >= 1，收到 {concurrency}")
+    if concurrency > MAX_CONCURRENCY:
+        raise ValueError(
+            f"concurrency={concurrency} 超过 proxy 单连接并发上限 {MAX_CONCURRENCY}；"
+            f"再高会因 gRPC stream 排队而静默卡死（不报错）。请降到 <= {MAX_CONCURRENCY}"
+            f"，或先调大 proxy 的 MaxConcurrentStreams 后再用 BLOCKX_MAX_CONCURRENCY 放开。"
+        )
 
     on_progress = _default_progress if progress is None else progress
     bundle_count = end_bundle_id - start_bundle_id + 1
