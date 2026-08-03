@@ -12,8 +12,8 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
-from blockx._backfill import backfill_block_bundles, _fmt_duration
-from blockx._block_backfill import run_blocks, run_one_block
+from blockx._backfill import MAX_CONCURRENCY, backfill_block_bundles, _fmt_duration
+from blockx._block_backfill import DEFAULT_BLOCK_CONCURRENCY, run_blocks, run_one_block
 from blockx._bundle import BUNDLE_SIZE, bundle_height_range
 from blockx._call_config import BlockBundleCallConfigTemplate
 from blockx._handler import (
@@ -206,13 +206,17 @@ def _print_update_header(target, source_names, start_height, latest):
         print(f"[update] target 当前共识高度 start_height = {start_height:,}"
               f"  ← 该高度及以前已处理，从 {start_height + 1:,} 续补", flush=True)
     print(f"[update] source 最新共识高度            = {latest:,}", flush=True)
-    print(f"[update] 待补齐 {todo:,} 块 → 先进【回填】阶段（block 逐块，慢），追平后自动转【实时】",
-          flush=True)
+    print(f"[update] 待补 {todo:,} 块 → 先进【补块】阶段（block 集群逐块跑，并发上限 "
+          f"{DEFAULT_BLOCK_CONCURRENCY}，慢），补到追平后自动转【实时】", flush=True)
     if todo > BUNDLE_SIZE:
-        print("[update] ⚠ 差得太多，逐块补会很久。建议先跑一次快的 bundle 回填：", flush=True)
+        print(f"[update] ⚠ 差 {todo:,} 块，用【补块】逐块跑会非常久。", flush=True)
+        print(f"[update]   pipe.backfill 是另一条路：整段走 bundle 集群（一个 task 干 "
+              f"{BUNDLE_SIZE} 块、并发上限 {MAX_CONCURRENCY}），比逐块快得多。建议先：",
+              flush=True)
         print(f"[update]     pipe.backfill(block_start={start_height + 1}, block_end={latest})",
               flush=True)
-        print("[update]   跑完再 pipe.update() 接实时（update 会自动跳过已回填的高度）", flush=True)
+        print("[update]   跑完再 pipe.update()：update 读 target 共识高度，会从回填后的高度接着走",
+              flush=True)
     print("=" * 56, flush=True)
 
 
@@ -221,7 +225,7 @@ def _print_catch_up_progress(cursor, start_height, latest, t0):
     elapsed = time.monotonic() - t0
     done = max(0, cursor - start_height)
     total = max(0, latest - start_height)
-    line = (f"[update][回填] 已补到高度 {cursor:,} / {latest:,}"
+    line = (f"[update][补块] 已补到高度 {cursor:,} / {latest:,}"
             f"（本次补了 {done:,} 块，还差 {latest - cursor:,}）")
     if done > 0 and elapsed > 0 and total > 0:
         rate = done / elapsed
@@ -459,7 +463,7 @@ class Pipeline:
                 _print_update_header(self.target_table, self._source_names(), cursor, latest)
                 header = True
             if cursor >= latest:                 # 追平上游 → catch-up 结束
-                print(f"[update][回填] 已追平 source（高度 {cursor:,}）→ 转【实时】", flush=True)
+                print(f"[update][补块] 已追平 source（高度 {cursor:,}）→ 转【实时】", flush=True)
                 return
             hi = min(latest, cursor + BATCH)
             triples = _fetch_block_triples(chain, cursor + 1, hi)
@@ -538,7 +542,7 @@ class Pipeline:
         - L1 target：无高度进度，直接 Subscribe（start_at = now - l1_lookback_s，默认 20min），
           跳过 catch-up。
 
-        全程自动打印当前状态：处在【回填】还是【实时】、补/处理到哪个高度、离 source 还差多少；
+        全程自动打印当前状态：处在【补块】还是【实时】、补/处理到哪个高度、离 source 还差多少；
         差得太多时提示先用 backfill。用户不用自己 print。
         """
         is_l2 = _block_table_meta(self.target_table) is not None
@@ -548,7 +552,7 @@ class Pipeline:
             print("=" * 56, flush=True)
             print(f"[update] target = {self.target_table}（L1 普通表，无区块高度进度）", flush=True)
             print(f"[update] source = {', '.join(self._source_names())}", flush=True)
-            print("[update] 无高度可续 → 跳过【回填】，直接进【实时】", flush=True)
+            print("[update] 无高度可续 → 跳过【补块】，直接进【实时】", flush=True)
             print("=" * 56, flush=True)
             self._subscribe_and_process(make_handler, l1_lookback_s)  # L1：长驻订阅
             return
