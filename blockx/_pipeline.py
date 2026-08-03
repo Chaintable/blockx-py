@@ -127,6 +127,33 @@ def _consensus_height(table_name) -> int:
     return int(rows[0].get("block_height_end", 0)) if rows else 0
 
 
+def _table_max_height(table_name) -> int:
+    """一张表【有数据的最高高度】= `<table>._height` 里 `block_height_end` 的最大值。
+
+    与 `_consensus_height` 的区别很关键：共识高度遇第一个 gap 就停，只能代表"连续处理到哪"；
+    这里要的是"到底有没有这么高的数据"，所以取全表最大值——source 的 `_height` 万一有洞，
+    也不该把用户合法的高区间回填判成越界。表/`_height` 不存在（NOT_FOUND）→ 0（视作没数据）。
+    """
+    import grpc
+    from blockdb import Table  # 懒导入：运行期依赖 blockdb-py
+
+    try:
+        rows = Table(f"{table_name}._height").filter_rows(
+            filters="", order_by="block_height_end desc", limit=1)
+    except grpc.RpcError as e:
+        if e.code() == grpc.StatusCode.NOT_FOUND:
+            return 0
+        raise
+    return int(rows[0].get("block_height_end", 0)) if rows else 0
+
+
+def _source_max_height(source_names) -> int:
+    """多个 source 都有数据的最高高度 = 各自最大高度取 min（任一 source 没这么高就跑不了）。"""
+    if not source_names:
+        return 0
+    return min(_table_max_height(name) for name in source_names)
+
+
 def _now_epoch_minus(seconds) -> int:
     """现在往前 `seconds` 秒的 Unix epoch（秒，int）。
 
@@ -363,14 +390,30 @@ class Pipeline:
           并发改成"抢到 slot 就多跑、抢不到退避"的自适应（不给固定 K）。
         - **进度与汇总自动打印**：开头一行拆分计划，跑的过程中带 ETA，结束打整段汇总——
           用户不需要再 `print(result)`。
+        - **跑之前先校验区间**：block_end 超出 source 有数据的最高高度 → 直接 ValueError，
+          不提交任何 task（见 _source_max_height）。
 
         返回 BackfillResult（bundle 段 BackfillSummary + 首尾 block 段统计），留给需要
         程序化判断 ok / written_rows 的调用方。
         """
+        if block_start < 0:
+            raise ValueError(f"block_start({block_start}) 不能为负")
         if block_end is None:
             block_end = _source_latest_height(self._source_names())
         if block_end < block_start:
             raise ValueError(f"block_end({block_end}) < block_start({block_start})")
+
+        # 开跑前先校验区间在数据范围内：超出的部分解析不到文件，会被当【空 bundle】空写、
+        # 零头 block 更是 scan 不到直接跳过——结果是"成功、0 行"，用户填错（比如多打一位）
+        # 收不到任何提示，还白白提交一堆空 task 占 slot。所以宁可跑之前就报错。
+        source_max = _source_max_height(self._source_names())
+        if block_end > source_max:
+            raise ValueError(
+                f"回填区间超出数据范围：source（{', '.join(self._source_names())}）"
+                f"最高只有 {source_max:,}，而你要回填到 {block_end:,}"
+                f"（多出 {block_end - source_max:,} 块）。"
+                f"请把 block_end 改成不超过 {source_max:,}，或者不填 block_end（自动追到最新）。"
+            )
 
         trigger_sources = self._trigger_sources()
         is_l2 = _block_table_meta(self.target_table) is not None  # 查一次，两段复用
@@ -384,7 +427,8 @@ class Pipeline:
             how = f"{n_batched:,} 块成批补（快），首尾零头 {n_tail:,} 块一块一块补（慢）"
         else:
             how = f"{n_batched:,} 块全部成批补（快）"
-        print(f"[backfill] {self.target_table} ← {', '.join(self._source_names())} | "
+        print(f"[backfill] {self.target_table} ← {', '.join(self._source_names())}"
+              f"（source 最高 {source_max:,}）| "
               f"高度 [{block_start:,}, {block_end:,}] 共 {block_end - block_start + 1:,} 块：{how}",
               flush=True)
 
