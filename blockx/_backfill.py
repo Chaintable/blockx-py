@@ -15,6 +15,7 @@ import os
 import sys
 import time
 from collections import Counter
+from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import List, Optional
@@ -31,14 +32,52 @@ DEFAULT_RETRY = 2
 MAX_CONCURRENCY = int(os.environ.get("BLOCKX_MAX_CONCURRENCY", "200"))
 
 
-def _default_progress(done: int, total: int, bundle_id: int, ok: bool) -> None:
-    """默认进度：约每 1%（至少每个）打一行到 stdout。
+def _fmt_duration(seconds: float) -> str:
+    """秒 → 紧凑时长 1d2h3m4s。"""
+    seconds = int(seconds)
+    d, rem = divmod(seconds, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    parts = []
+    if d:
+        parts.append(f"{d}d")
+    if h or d:
+        parts.append(f"{h}h")
+    if m or h or d:
+        parts.append(f"{m}m")
+    parts.append(f"{s}s")
+    return "".join(parts)
 
-    用换行而非 \\r —— notebook 输出单元对 \\r 覆盖支持不一致，逐行更稳。最多 ~100 行。
+
+class _DefaultProgress:
+    """默认进度回调：约每 1%（至少每个 bundle）打一行，带 elapsed / 速率 / ETA / 预计完成时刻。
+
+    每次 backfill_block_bundles 调用新建一个实例（构造时记开始时刻）；回调收到的 total 即本次
+    回填的 bundle 总数，按「从开始到现在的平均速率」推算剩余耗时与完成时刻。用换行而非 \\r
+    （notebook 对 \\r 覆盖支持不一，逐行更稳），最多 ~100 行。
     """
-    step = max(1, total // 100)
-    if done == total or done % step == 0:
-        print(f"[backfill] 已完成 {done}/{total} bundle", flush=True)
+
+    def __init__(self):
+        self._start = time.monotonic()
+
+    def __call__(self, done: int, total: int, bundle_id: int, ok: bool) -> None:
+        step = max(1, total // 100)
+        if not (done == total or done % step == 0):
+            return
+        elapsed = time.monotonic() - self._start
+        line = f"[backfill] {done}/{total} bundle"
+        if done > 0 and elapsed > 0 and total > 0:
+            rate = done / elapsed
+            eta = (total - done) / rate
+            finish = datetime.now() + timedelta(seconds=eta)
+            line += (
+                f" | {done / total * 100:.1f}%"
+                f" | elapsed {_fmt_duration(elapsed)}"
+                f" | ETA {_fmt_duration(eta)}"
+                f" | finish ~{finish:%Y-%m-%d %H:%M:%S}"
+                f" | ~{rate:.1f} bundle/s"
+            )
+        print(line, flush=True)
 
 
 def _config_has_operator(config) -> bool:
@@ -94,7 +133,9 @@ class BackfillSummary:
         rate = (100.0 * self.failed / self.total) if self.total else 0.0
         lines = [
             "=" * 56,
-            f"[backfill] bundles={self.total}  wall={self.wall_seconds:.1f}s",
+            f"[backfill] bundles={self.total}  wall={_fmt_duration(self.wall_seconds)}"
+            + (f"  (~{self.total / self.wall_seconds:.1f} bundle/s)"
+               if self.wall_seconds > 0 else ""),
             f"  成功 / 失败 = {self.succeeded} / {self.failed}  (失败率 {rate:.1f}%)",
         ]
         if self.failed:
@@ -213,8 +254,8 @@ def backfill_block_bundles(
                   resolver 把被过滤的表映射到 spark 输出文件 / "NO_BUNDLE_FILE"。None 时懒导入
                   blockx.spark_submit.run_spark_filter。
         progress: 进度回调。大区间（成百上千 bundle）回填耗时长，默认会打印进度避免“干等”：
-                  - None（默认）：打印简明进度到 stdout —— spark 预过滤阶段标记 + 每完成约 1%
-                    的 bundle 计数；spark job 状态另由 spark_submit 打到 stdout。
+                  - None（默认）：打印进度到 stdout —— 每完成约 1% 打一行，带 elapsed / 速率 /
+                    ETA / 预计完成时刻（_DefaultProgress）；spark 阶段状态另由 spark_submit 打。
                   - callable：每个 bundle 完成时调用 progress(done, total, bundle_id, ok)，
                     自行决定如何显示（此时不打默认 bundle 进度行）。
                   - 想静默：传 progress=lambda *a: None。
@@ -237,7 +278,7 @@ def backfill_block_bundles(
             f"，或先调大 proxy 的 MaxConcurrentStreams 后再用 BLOCKX_MAX_CONCURRENCY 放开。"
         )
 
-    on_progress = _default_progress if progress is None else progress
+    on_progress = _DefaultProgress() if progress is None else progress
     bundle_count = end_bundle_id - start_bundle_id + 1
     # Phase 2 决策：显式 use_spark=True + 有 operator → spark 预过滤，结果换进 config/resolver。
     # 默认（use_spark=False）一律不走 spark。spark job 失败 → runner 抛 RuntimeError，整批
