@@ -10,9 +10,9 @@
 小批；本 runner 不再自己分片。
 """
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 
-from blockx._backfill import _written_rows
+from blockx._backfill import _map_concurrent, _written_rows
 from blockx._call_config import BlockTableCallConfig
 from blockx._task import TaskBuilder
 
@@ -86,19 +86,19 @@ def run_blocks(triples, trigger_sources, make_handler, *,
     done = 0
     failures = []
     written_total = 0
-    with ThreadPoolExecutor(max_workers=concurrency) as ex:
-        futs = {
-            ex.submit(_run_one_block, t, trigger_sources, make_handler, retry, timeout)
-            for t in triples
-        }
-        for fut in as_completed(futs):
-            height, ok, code, msg, written = fut.result()
+    # _map_concurrent：线程起不够会自动降级（最少主线程串行），不报错也不卡死；
+    # closing 保证 fail_fast 抛出时清空待办、不留排队任务（见 _backfill._map_concurrent）
+    runs = _map_concurrent(
+        triples,
+        lambda t: _run_one_block(t, trigger_sources, make_handler, retry, timeout),
+        concurrency, label="block",
+    )
+    with closing(runs):
+        for height, ok, code, msg, written in runs:
             if ok:
                 done += 1
                 written_total += written
             elif fail_fast:
-                for f in futs:  # 取消还没开始的；在飞的让它自然结束
-                    f.cancel()
                 raise BlockBackfillError(height, code, msg)
             else:
                 failures.append((height, code, msg))

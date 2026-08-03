@@ -4,7 +4,8 @@ P0 范围：trigger 表 = block table，目标表 = block table。
 
 策略（见 docs/block_bundle/block_bundle文档.md SDK 设计）：
   1. 逐 bundle 用 template.for_bundle(n) 实例化 BlockBundleCallConfig + Handler；
-  2. ThreadPoolExecutor 滑动并发提交（默认 10 in-flight），每个 bundle 失败重试默认 2 次；
+  2. 自管 worker 线程滑动并发提交（见 _map_concurrent；起不到那么多线程会自动降级），
+     每个 bundle 失败重试默认 2 次；
   3. 全部完成后返回 BackfillSummary，汇报失败情况。
 
 Phase 1：bundleBucket 恒指 trigger 表的 S3 副本，不走 spark 预处理；operator 若传则
@@ -12,11 +13,13 @@ Phase 1：bundleBucket 恒指 trigger 表的 S3 副本，不走 spark 预处理�
 """
 
 import os
+import queue
 import sys
+import threading
 import time
 from collections import Counter
+from contextlib import closing
 from datetime import datetime, timedelta
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import List, Optional
 
@@ -27,9 +30,98 @@ DEFAULT_RETRY = 2
 # 并发上限（默认 200）。**这是【本地线程/PID 上限】的策略闸门，不是 proxy 限制**——后端
 # 确认"这不是 proxy api"：小 runtime 容器（vCPU=0.25）pids.max 满后再起线程会
 # `RuntimeError: can't start new thread`（proxy gRPC 默认另有 ~100 stream/连接，但通常先撞线程）。
-# 超过它容易撞线程上限；真撞到时下面提交循环已改成【报错而非卡死】。env 可调。
+# 它只是【想要的】并发：真起不到这么多线程时 _map_concurrent 自动降到起得来的数量（见其注释），
+# 不报错、不卡死——用户那层（Pipeline）根本不暴露并发，报错给他也没法处理。
 # 真·拿掉这个上限 = SDK 改 grpc.asyncio 单线程异步（不起线程），不是 proxy 改动。
 MAX_CONCURRENCY = int(os.environ.get("BLOCKX_MAX_CONCURRENCY", "200"))
+
+
+_degraded_seen = set()          # 已提示过的 (label, 实际并发)，避免每小批重复刷屏
+_degraded_lock = threading.Lock()
+
+
+def _warn_degraded(label, want, got):
+    """线程起不够时提示一次（同一 label + 同一降级结果只说一遍）。
+
+    调用方按小批循环调用 _map_concurrent（尾巴 block 每 300 块一批），逐批打会刷屏；
+    但降到更低时值得再说一次，所以按结果去重而不是只说一次。
+    """
+    key = (label, got)
+    with _degraded_lock:
+        if key in _degraded_seen:
+            return
+        _degraded_seen.add(key)
+    print(f"[{label}] 提示：运行环境能起的线程有限，同时处理数从 {want} 降到 {got}"
+          f"（结果不受影响，只是慢一些）", flush=True)
+
+
+def _map_concurrent(items, fn, concurrency, *, label="task"):
+    """并发跑 `fn(item)`，按【完成顺序】yield 结果；线程起不够就用起得来的，绝不报错/卡死。
+
+    为什么不用 ThreadPoolExecutor（这是踩过的坑）：
+      1. `submit()` 是**先把任务塞进队列、再起线程**，起线程失败（小容器 pids.max 满→
+         `RuntimeError: can't start new thread`）时，前面已提交的任务全在队列里；
+      2. 池里的线程**非 daemon**，`shutdown(wait=False)` 也不取消队列里的任务，解释器退出时
+         atexit 会 join 它们 → 进程卡死等所有排队 task 跑完（单 task 上限 8h）。
+    这里自己管线程：先起线程再喂活，起不动就少起几个（最少 0 个 = 主线程串行），
+    线程全是 daemon，提前退出时清空待办队列，卡死没有可乘之机。
+
+    调用方 break / 抛异常时请用 contextlib.closing 包住本生成器，确保走到清理逻辑。
+    """
+    items = list(items)
+    if not items:
+        return
+
+    todo = queue.Queue()
+    for it in items:
+        todo.put(it)
+    out = queue.Queue()
+    stop = threading.Event()
+
+    def _worker():
+        while not stop.is_set():
+            try:
+                it = todo.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                out.put((True, fn(it)))
+            except BaseException as e:  # noqa: BLE001 —— fn 内部已兜常规异常；这里兜死角
+                out.put((False, e))     # 交回主线程抛，别让 worker 静默死掉
+
+    # 活儿比并发少时按活儿数起，别为 2 个 bundle 起 200 个线程（白占 pid、更容易撞上限）
+    want = max(1, min(int(concurrency), len(items)))
+    threads = []
+    for _ in range(want):
+        t = threading.Thread(target=_worker, name=f"blockx-{label}", daemon=True)
+        try:
+            t.start()
+        except RuntimeError:
+            break  # 本地线程/PID 上限：就用已经起来的这些，不往上报
+        threads.append(t)
+
+    if len(threads) < want:
+        _warn_degraded(label, want, len(threads) or 1)  # 0 个 = 主线程自己跑
+
+    try:
+        if not threads:  # 一个线程都起不来 → 主线程串行跑完，慢但能出结果
+            for it in items:
+                yield fn(it)
+            return
+        for _ in range(len(items)):
+            ok, payload = out.get()
+            if not ok:
+                raise payload
+            yield payload
+    finally:
+        stop.set()
+        while True:  # 清空待办：调用方提前 break / 出错时，让 worker 尽快收工
+            try:
+                todo.get_nowait()
+            except queue.Empty:
+                break
+        for t in threads:
+            t.join(timeout=0.1)  # 在途 task 不等；daemon 线程不挡解释器退出
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -247,7 +339,7 @@ def backfill_block_bundles(
                   MAX_CONCURRENCY（=200 天花板），靠 reserve 抢 slot 反压——抢不到（slot 占满/
                   RESOURCE_EXHAUSTED）就**无限退避**、不失败——真实并发自动落到"当前可用 slot 数"。
                   不需要、也不该由用户设。显式传值仍生效（封顶 MAX_CONCURRENCY），仅为兼容旧调用。
-                  天花板暂不能真去掉：撞到本地线程/PID 上限会失败（现已报错、非静默卡死）；真去掉
+                  天花板暂不能真去掉：撞到本地线程/PID 上限时自动降到起得来的线程数（不报错、不卡死）；真去掉
                   需 SDK 改 grpc.asyncio 单线程异步（去线程模型），非 proxy 改动。
         retry:   单 bundle 失败重试次数（默认 2，即最多尝试 3 次）。
         timeout: 单 task 在 worker 上的执行上限（秒）→ TaskInput.task_timeout_ms，由 worker
@@ -328,29 +420,15 @@ def backfill_block_bundles(
 
     t0 = time.monotonic()
     try:
-        # 不用 `with ThreadPoolExecutor`：撞到本地线程上限时它退出会 shutdown(wait=True)，
-        # 去 join 卡在在途 RPC 的已启动线程 → 把 RuntimeError 吞成"卡死"。手动管理才能在
-        # 起线程失败时 shutdown(wait=False) 并把错误抛出去。
-        pool = ThreadPoolExecutor(max_workers=concurrency)
-        try:
-            futs = [
-                pool.submit(_run_one, n, config, handler, resolver, retry, timeout)
-                for n in bundle_ids
-            ]
-        except RuntimeError as e:
-            # 撞到【本地线程/PID 上限】（小 runtime 容器 pids.max 满），起 worker 线程失败——
-            # 这不是 proxy / blockx 后端限制。shutdown(wait=False) 别去 join 卡住的在途线程
-            # （否则这 RuntimeError 会被 shutdown(wait=True) 吞成"卡死、前端无报错"），直接抛出。
-            pool.shutdown(wait=False)
-            raise RuntimeError(
-                f"起 worker 线程失败（本地线程/PID 上限，非 proxy/后端限制）：{e}；当前 "
-                f"concurrency={concurrency}。降低并发或换更大 runtime；根治需 SDK 改 grpc.asyncio "
-                f"单线程异步（去掉线程模型）。"
-            ) from e
-        try:
+        # 并发跑：线程起不够（小容器 pids.max）会自动降级，不报错、不卡死（见 _map_concurrent）
+        runs = _map_concurrent(
+            bundle_ids,
+            lambda n: _run_one(n, config, handler, resolver, retry, timeout),
+            concurrency, label="backfill",
+        )
+        with closing(runs):
             done = 0
-            for fut in as_completed(futs):
-                bundle_id, ok, code, message, written = fut.result()
+            for bundle_id, ok, code, message, written in runs:
                 if ok:
                     summary.succeeded += 1
                     summary.written_rows += written
@@ -375,8 +453,6 @@ def backfill_block_bundles(
                         on_progress(done, summary.total, bundle_id, ok)
                     except Exception:  # noqa: BLE001 —— 进度回调异常不影响回填
                         pass
-        finally:
-            pool.shutdown(wait=True)  # 正常路径收尾（起线程失败路径上面已 wait=False 抛出，不到这）
     finally:
         # spark staging 目录在全部 task 提交完后即可删（lifecycle 1 天兜底崩溃情形）
         if cleanup is not None:
