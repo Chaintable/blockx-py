@@ -61,7 +61,7 @@ def _run_one_block(triple, trigger_sources, make_handler, retry, timeout):
 
 def run_blocks(triples, trigger_sources, make_handler, *,
                concurrency=DEFAULT_BLOCK_CONCURRENCY, retry=DEFAULT_BLOCK_RETRY,
-               timeout=None, fail_fast=True):
+               timeout=None, fail_fast=True, abort_if_first_fails=False):
     """并发提交一小批 block task。
 
     Args:
@@ -95,6 +95,10 @@ def run_blocks(triples, trigger_sources, make_handler, *,
     )
     with closing(runs):
         for height, ok, code, msg, written in runs:
+            if not ok and abort_if_first_fails and done == 0 and not failures and len(triples) > 1:
+                # 第一块就挂 = 多半是配置问题，后面成百上千块只会撞同一堵墙（还每块都重试）。
+                # _map_concurrent 先在主线程跑第一件活儿，所以此刻其余的还没提交。
+                raise BlockBackfillError(height, code, msg)
             if ok:
                 done += 1
                 written_total += written

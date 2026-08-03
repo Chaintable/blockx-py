@@ -127,6 +127,28 @@ def _consensus_height(table_name) -> int:
     return int(rows[0].get("block_height_end", 0)) if rows else 0
 
 
+def _assert_table_exists(table_name, role):
+    """表不存在就直接报错（开跑前检查用）。
+
+    为什么不能只靠 `_block_table_meta`：它对**普通 L1 表**和**根本不存在的表**都返回 None
+    （`GetBlockTable` 两种情况都是 NOT_FOUND），只用它会把打错的表名默默当成 L1 表照跑，
+    然后每块/每 bundle 都 PLUGIN_FAILED。所以再查一次通用 `GetTable` 才能区分两者。
+    """
+    import grpc
+    from blockdb._grpc_client.blockdb import get_table
+
+    try:
+        resp = get_table(table_name)
+    except grpc.RpcError as e:
+        if e.code() == grpc.StatusCode.NOT_FOUND:
+            raise ValueError(
+                f"{role}表不存在：{table_name}（表名打错了？或者还没建）"
+            ) from None
+        raise
+    if not ((resp or {}).get("table") or {}).get("id"):
+        raise ValueError(f"{role}表不存在：{table_name}（表名打错了？或者还没建）")
+
+
 def _now_epoch_minus(seconds) -> int:
     """现在往前 `seconds` 秒的 Unix epoch（秒，int）。
 
@@ -395,6 +417,10 @@ class Pipeline:
                 f"请把 block_end 改成不超过 {source_ready:,}，或者不填 block_end（自动追到最新）。"
             )
 
+        # target 表必须存在。注意不能只看 _block_table_meta：它对 L1 表和"根本没这张表"
+        # 都返回 None，打错表名会被当成 L1 照跑，然后每块都 PLUGIN_FAILED（实测如此）。
+        _assert_table_exists(self.target_table, "target ")
+
         trigger_sources = self._trigger_sources()
         is_l2 = _block_table_meta(self.target_table) is not None  # 查一次，两段复用
         full_bundles, block_ranges = _split_bundle_range(block_start, block_end)
@@ -431,12 +457,16 @@ class Pipeline:
             make_handler = self._block_handler_factory(is_l2)
             total_tail = sum(hi - lo + 1 for lo, hi in block_ranges)
             t0 = time.monotonic()
+            first_batch = bundle_summary is None   # 前面没跑过 bundle 段 → 这批是整段的第一批
             for lo, hi in block_ranges:
                 for c in range(lo, hi + 1, BATCH):
                     triples = _fetch_block_triples(chain, c, min(hi, c + BATCH - 1))
                     if triples:
+                        # timeout 默认 None = 服务端最大；第一批的第一块失败即中止（试跑校验）
                         d, f, w = run_blocks(triples, trigger_sources, make_handler,
-                                             fail_fast=False)   # timeout 默认 None = 服务端最大
+                                             fail_fast=False,
+                                             abort_if_first_fails=first_batch)
+                        first_batch = False
                         tail_done += d
                         tail_failures += f
                         tail_written += w
