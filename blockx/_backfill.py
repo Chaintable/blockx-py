@@ -36,8 +36,95 @@ DEFAULT_RETRY = 2
 MAX_CONCURRENCY = int(os.environ.get("BLOCKX_MAX_CONCURRENCY", "200"))
 
 
+RESERVED_PIDS = 32       # 给 gRPC 内部线程 / 运行时留的 pid 余量，绝不占满
+THREADS_PER_VCPU = 16    # 每核允许的 worker 线程数（task 是 IO 等待型，但回调要抢 GIL）
+STALL_WARN_S = 300       # 多久没有新完成就打一次诊断（卡住时不能一声不吭）
+
 _degraded_seen = set()          # 已提示过的 (label, 实际并发)，避免每小批重复刷屏
 _degraded_lock = threading.Lock()
+
+
+def _read_int(path):
+    """读 cgroup 里的一个整数；读不到 / 是 "max" → None。"""
+    try:
+        with open(path) as f:
+            v = f.read().strip().split()[0]
+        return None if v in ("max", "-1") else int(v)
+    except Exception:  # noqa: BLE001 —— 没有 cgroup（本机跑）就是读不到，正常
+        return None
+
+
+def _pid_headroom():
+    """容器还能再起多少进程/线程；读不到限制 → None。cgroup v2 优先，回退 v1。"""
+    for limit_p, cur_p in (
+        ("/sys/fs/cgroup/pids.max", "/sys/fs/cgroup/pids.current"),
+        ("/sys/fs/cgroup/pids/pids.max", "/sys/fs/cgroup/pids/pids.current"),
+    ):
+        limit = _read_int(limit_p)
+        if limit is not None:
+            return max(0, limit - (_read_int(cur_p) or 0))
+    return None
+
+
+def _vcpu_quota():
+    """容器的 CPU 配额（核数，可小于 1）；读不到 → None（不是 os.cpu_count，那是宿主机核数）。"""
+    v2 = _read_int("/sys/fs/cgroup/cpu.max")   # 形如 "25000 100000"，第一段是 quota
+    if v2 is not None:
+        period = None
+        try:
+            with open("/sys/fs/cgroup/cpu.max") as f:
+                parts = f.read().split()
+            period = int(parts[1]) if len(parts) > 1 else None
+        except Exception:  # noqa: BLE001
+            period = None
+        if period:
+            return v2 / period
+    quota = _read_int("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+    period = _read_int("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+    if quota and period:
+        return quota / period
+    return None
+
+
+def _thread_budget(concurrency):
+    """能安全起多少 worker 线程 —— 按【容器配额】算，而不是硬上 concurrency。
+
+    小 runtime 容器（如 0.25 vCPU）里硬起 200 个线程会出两种**不报错**的故障，退避机制
+    根本兜不住（它只兜 RPC 报错）：
+      1. pid 配额被 worker 线程吃光 → gRPC 自己的 poller/callback 线程也起不来，
+         RPC 机器转不动，调用就那么静静地挂着；
+      2. 200 个线程在 0.25 核上抢 GIL，回调排队，慢到看着像卡死。
+    所以按 pid 余量（留 RESERVED_PIDS）和 CPU 配额（每核 THREADS_PER_VCPU）取小，
+    读不到配额（本机/无 cgroup）就按调用方给的来。
+    """
+    want = max(1, int(concurrency))
+    caps = [want]
+    free = _pid_headroom()
+    if free is not None:
+        caps.append(free - max(RESERVED_PIDS, free // 4))
+    vcpu = _vcpu_quota()
+    if vcpu:
+        caps.append(int(round(vcpu * THREADS_PER_VCPU)))
+    return max(1, min(caps))
+
+
+def _stall_report(label, done, total, workers):
+    """长时间没有新完成时，把各线程当前卡在哪儿摊出来（卡死不能一声不吭）。"""
+    import traceback
+
+    print(f"[{label}] ⚠ 已 {_fmt_duration(STALL_WARN_S)} 没有新的完成"
+          f"（已完成 {done}/{total}，worker 线程 {workers} 个）。各线程当前位置：", flush=True)
+    frames = sys._current_frames()
+    spots = Counter()
+    me = threading.get_ident()
+    for t in threading.enumerate():
+        frame = frames.get(t.ident)
+        if frame is None or t.ident == me:   # 别把"正在打诊断的自己"也算进去
+            continue
+        top = traceback.extract_stack(frame)[-1]
+        spots[f"{os.path.basename(top.filename)}:{top.lineno} {top.name}"] += 1
+    for spot, n in spots.most_common(8):
+        print(f"[{label}]   {n} 个线程 @ {spot}", flush=True)
 
 
 def _warn_degraded(label, want, got):
@@ -72,6 +159,13 @@ def _map_concurrent(items, fn, concurrency, *, label="task"):
     if not items:
         return
 
+    # 先在主线程把第一件活儿跑完：让 gRPC 的连接和它自己的内部线程在 pid 还宽裕时建好。
+    # 否则 worker 线程先把 pid 占满，gRPC 起不了内部线程，RPC 会静静地转不动（没有报错可退避）。
+    yield fn(items[0])
+    items = items[1:]
+    if not items:
+        return
+
     todo = queue.Queue()
     for it in items:
         todo.put(it)
@@ -89,8 +183,11 @@ def _map_concurrent(items, fn, concurrency, *, label="task"):
             except BaseException as e:  # noqa: BLE001 —— fn 内部已兜常规异常；这里兜死角
                 out.put((False, e))     # 交回主线程抛，别让 worker 静默死掉
 
-    # 活儿比并发少时按活儿数起，别为 2 个 bundle 起 200 个线程（白占 pid、更容易撞上限）
-    want = max(1, min(int(concurrency), len(items)))
+    # 起多少线程：活儿数、调用方要的并发、容器配额（pid 余量 / CPU 配额）三者取小。
+    # 别为 2 个 bundle 起 200 个线程，也别在 0.25 核的小容器里硬起 200 个（见 _thread_budget）。
+    want = max(1, min(_thread_budget(concurrency), len(items)))
+    if want < min(int(concurrency), len(items)):
+        _warn_degraded(label, min(int(concurrency), len(items)), want)
     threads = []
     for _ in range(want):
         t = threading.Thread(target=_worker, name=f"blockx-{label}", daemon=True)
@@ -108,8 +205,13 @@ def _map_concurrent(items, fn, concurrency, *, label="task"):
             for it in items:
                 yield fn(it)
             return
-        for _ in range(len(items)):
-            ok, payload = out.get()
+        for done in range(len(items)):
+            while True:
+                try:  # 带超时地等：卡住时打诊断而不是无声无息地挂着
+                    ok, payload = out.get(timeout=STALL_WARN_S)
+                    break
+                except queue.Empty:
+                    _stall_report(label, done, len(items), len(threads))
             if not ok:
                 raise payload
             yield payload
