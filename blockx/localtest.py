@@ -1,35 +1,94 @@
-"""localtest — LocalTestService：能力后端通用链路的最小验证件.
+"""localtest — LocalTestService：能力后端通用链路的最小验证件（重能力 / proto 样式）.
 
-只在 BlockX executor 运行时内可用：helloworld 经注入的 blockx_sdk provider 走
-capability_req("localtestservice", ...) 到 worker 侧同名 backend。本地/notebook
-环境没有 worker 可查，调用方法直接报错。
+wire 契约 = ``localtestservice.proto`` 的 gRPC 服务定义（真相源在 blockx 仓库
+``internal/sdk/localtestservice/proto/``，此处为逐字拷贝）。方法调用经生成
+stub → CapabilityBridgeChannel → ``provider.capability_req(binary_payload=...)``
+→ UDS 二进制 sidecar → worker 侧同名 backend 进程内分派（无监听 socket）。
+
+只在 BlockX executor 运行时内可用：本地/notebook 环境没有 worker 可查，调用
+方法直接报错。未来该能力成为独立 gRPC 服务时，同一 proto/stub 直连真实
+endpoint —— 只换 channel，类与调用方零改动。
 """
 
+import json
 from typing import Any
 
+from blockx._internal.capability_channel import CapabilityBridgeChannel
 from blockx.function import _in_executor_runtime
 
 _BACKEND = "localtestservice"
 
+# int64 范围外的整数 row_id 降级为字符串（与平台侧 blockdb Value 对
+# json.Number 的处理一致：UINT256 这类超宽整数按字符串键查行）。
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
 
-def _provider() -> Any:
-    # blockx_sdk 随 executor 部署，普通 blockx-py 用户不安装；保持 lazy import。
-    try:
-        from blockx_sdk import runtime
-    except ModuleNotFoundError as exc:
+
+def _pb2():
+    import blockx._grpc_client as _grpc_client  # noqa: F401  # pb2 path 注入
+
+    import localtestservice_pb2
+
+    return localtestservice_pb2
+
+
+def _stub():
+    import blockx._grpc_client as _grpc_client  # noqa: F401  # pb2 path 注入
+
+    import localtestservice_pb2_grpc
+
+    return localtestservice_pb2_grpc.LocalTestServiceStub(
+        CapabilityBridgeChannel(_BACKEND)
+    )
+
+
+def _require_executor_runtime() -> None:
+    if not _in_executor_runtime():
         raise RuntimeError(
-            "BLOCKX_EXECUTOR_RUNTIME is set but blockx_sdk is not available"
-        ) from exc
-    return runtime.get_provider()
+            "LocalTestService is only available inside the BlockX executor runtime"
+        )
+
+
+def _row_id_value(row_id: Any):
+    pb2 = _pb2()
+    if isinstance(row_id, bool):  # bool 是 int 子类，必须先判
+        return pb2.RowId(bool_value=row_id)
+    if isinstance(row_id, int):
+        if _INT64_MIN <= row_id <= _INT64_MAX:
+            return pb2.RowId(int_value=row_id)
+        return pb2.RowId(string_value=str(row_id))
+    if isinstance(row_id, float):
+        return pb2.RowId(double_value=row_id)
+    if isinstance(row_id, bytes):
+        return pb2.RowId(bytes_value=row_id)
+    if isinstance(row_id, str):
+        return pb2.RowId(string_value=row_id)
+    raise TypeError(f"unsupported row_id type: {type(row_id).__name__}")
 
 
 class LocalTestService:
-    """能力后端接入模板：构造器 + 实例方法（真实能力的常见形态）。"""
+    """能力后端接入模板：构造器 + 实例方法（真实能力的常见形态）。
+
+    ``helloworld`` 走纯进程内路径；``blockdb_get_row`` 是组合示范——能力后端在
+    worker 侧借用 blockdb 后端完成一次单行读，返回其 rows 载荷。
+    """
 
     def helloworld(self, name: str = "world") -> str:
-        if not _in_executor_runtime():
-            raise RuntimeError(
-                "LocalTestService is only available inside the BlockX executor runtime"
+        _require_executor_runtime()
+        resp = _stub().HelloWorld(_pb2().HelloWorldRequest(name=name))
+        return str(resp.message)
+
+    def blockdb_get_row(self, table_id: str, row_id: Any) -> Any:
+        """经 localtestservice 后端读 blockdb 单行，返回 rows 载荷。
+
+        真实 blockdb 下是行数组；dev stub 下是 stub 的固定对象——调用方拿到的
+        是 worker 侧 blockdb 后端的原样 JSON（rows_json 解码）。"""
+        _require_executor_runtime()
+        resp = _stub().BlockDBGetRow(
+            _pb2().BlockDBGetRowRequest(
+                table_id=table_id, row_id=_row_id_value(row_id)
             )
-        resp = _provider().capability_req(_BACKEND, "helloworld", {"name": name})
-        return str(resp["message"])
+        )
+        if not resp.rows_json:
+            return None
+        return json.loads(resp.rows_json)
