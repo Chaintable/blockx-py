@@ -131,13 +131,11 @@ def _intercepted_channel(addr: str) -> "grpc.Channel":
 
 
 # ─── UDS proxy ───────────────────────────────────────────────────────────────
-# Legacy direct endpoints (不再用于代码；proxy 启动脚本 rpm/emulator-proxy 里有完整配置):
+# Legacy direct endpoints (不再用于代码；proxy 的完整配置在 emulator 仓库 proxy.Dockerfile 的 ENV):
 #   prod coordinator:   blockx-coordinator-20ab999670379bc0.elb.ap-northeast-1.amazonaws.com:80
 #   prod worker ELB:    blockx-worker-11c6960bd596e55d.elb.ap-northeast-1.amazonaws.com:80
-#   prod sync-invoker:  blockx-sync-invoker-e6269644b6f01850.elb.ap-northeast-1.amazonaws.com:80
-#   dev coordinator:    chaintables-coordinator-dev-28755dcd3c9ee0a3.elb.ap-northeast-1.amazonaws.com:80
-#   dev worker ELB:     chaintables-blockx-worker-dev-fdb83af559ffc5b8.elb.ap-northeast-1.amazonaws.com:80
-#   dev sync-invoker:   chaintables-sync-invoker-dev-3ae7c71d945bdf99.elb.ap-northeast-1.amazonaws.com:80
+#   prod sync-invoker:  chaintables-blockx-syncinvoker-259e2be94eec2981.elb.ap-northeast-1.amazonaws.com:9900
+# dev 那套 ELB（coordinator / worker / sync-invoker）已下线、DNS 不再解析，故不再列出。
 _PROXY_ENV = "PROXY_SOCKET_PATH"
 
 _logged_services: set = set()
