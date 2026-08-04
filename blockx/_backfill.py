@@ -28,16 +28,21 @@ from blockx._task import TaskBuilder
 
 DEFAULT_CONCURRENCY = 10
 DEFAULT_RETRY = 2
-# 并发上限（默认 128）。**这是【本地线程上限】的策略闸门，不是 proxy 限制**——后端确认
-# "这不是 proxy api"：小 runtime 容器（vCPU=0.25）线程/pid 额度满后再起线程会
-# `RuntimeError: can't start new thread`。
-# 为什么是 128 而不是 200：notebook runtime 那边的额度就在 200 上下，取 200 等于**顶着人家的
-# 天花板**——额度被我们占光后 gRPC 起不了自己的内部线程，而那种失败【不报错】，只是 RPC 再也
-# 不返回（表现为卡死，退避机制没有异常可捕）。128 留出真实余量，且并发本来就受 slot 数封顶
-# （block 集群约 100），实际吞吐不受影响。撞到上限时 _map_concurrent 还会再退回来几个。
-# 需要更高可用 env BLOCKX_MAX_CONCURRENCY 调。
+# 两个数别混：MAX_CONCURRENCY 是**显式传值的硬上限**（超了报错），AUTO_CONCURRENCY 是**不传
+# concurrency 时的默认**（pipe.backfill 走这条）。
+# 两者都是【本地线程上限】的策略闸门，**不是 proxy 限制**——后端确认"这不是 proxy api"：小
+# runtime 容器（vCPU=0.25）线程/pid 额度满后再起线程会 `RuntimeError: can't start new thread`。
+#   - 200 = notebook runtime 那边的线程额度本身，也就是真正的天花板，拦在这里报错；
+#   - 128 = 默认不去顶那个天花板，留出真实余量：额度被我们占光后 gRPC 起不了自己的内部线程，
+#     而那种失败【不报错】，只是 RPC 再也不返回（表现为卡死，退避机制没有异常可捕）。并发本来
+#     就受 slot 数封顶（block 集群约 100），128 实际吞吐不受影响。
+# 想跑满 200 就显式传 concurrency=200（自担上面那点风险）；撞到线程上限时 _map_concurrent 会
+# 自动降到起得来的数量、还再退回来几个，不报错也不卡死。
+# 突破 200 用 env BLOCKX_MAX_CONCURRENCY 抬高上限（只抬上限，默认仍是 128；调到 128 以下时
+# 默认跟着降，见下）。
 # 真·拿掉这个上限 = SDK 改 grpc.asyncio 单线程异步（不起线程），不是 proxy 改动。
-MAX_CONCURRENCY = int(os.environ.get("BLOCKX_MAX_CONCURRENCY", "128"))
+MAX_CONCURRENCY = int(os.environ.get("BLOCKX_MAX_CONCURRENCY", "200"))
+AUTO_CONCURRENCY = min(128, MAX_CONCURRENCY)   # env 调低于 128 时默认跟着降
 
 
 STALL_WARN_S = 300       # 多久没有新完成就打一次诊断（卡住时不能一声不吭）
@@ -392,10 +397,11 @@ def backfill_block_bundles(
         start_bundle_id / end_bundle_id: bundle 区间，闭区间。
         config:  BlockBundleCallConfigTemplate（无 number），逐 bundle for_bundle(n)。
         handler: BlockBundleWriteResultHandlerTemplate（无 number），逐 bundle for_bundle(n)。
-        concurrency: 【DEPRECATED，将来去掉】in-flight task 上限。默认 None = 自适应：直接开到
-                  MAX_CONCURRENCY（=200 天花板），靠 reserve 抢 slot 反压——抢不到（slot 占满/
-                  RESOURCE_EXHAUSTED）就**无限退避**、不失败——真实并发自动落到"当前可用 slot 数"。
-                  不需要、也不该由用户设。显式传值仍生效（封顶 MAX_CONCURRENCY），仅为兼容旧调用。
+        concurrency: 【DEPRECATED，将来去掉】in-flight task 上限。默认 None = 自适应：开到
+                  AUTO_CONCURRENCY（=128，给线程额度留余量的默认），靠 reserve 抢 slot 反压——
+                  抢不到（slot 占满/RESOURCE_EXHAUSTED）就**无限退避**、不失败——真实并发自动落到
+                  "当前可用 slot 数"。不需要、也不该由用户设。显式传值仍生效，最高可到
+                  MAX_CONCURRENCY（=200 天花板，即容器线程额度本身），超了报错。
                   天花板暂不能真去掉：撞到本地线程/PID 上限时自动降到起得来的线程数（不报错、不卡死）；真去掉
                   需 SDK 改 grpc.asyncio 单线程异步（去线程模型），非 proxy 改动。
         retry:   单 bundle 失败重试次数（默认 2，即最多尝试 3 次）。
@@ -433,14 +439,15 @@ def backfill_block_bundles(
             f"end_bundle_id({end_bundle_id}) < start_bundle_id({start_bundle_id})"
         )
     if concurrency is None:
-        concurrency = MAX_CONCURRENCY  # 自适应默认：开满天花板，靠 reserve 反压
+        concurrency = AUTO_CONCURRENCY  # 自适应默认：留余量的 128，靠 reserve 抢 slot 反压
     if concurrency < 1:
         raise ValueError(f"concurrency 必须 >= 1，收到 {concurrency}")
     if concurrency > MAX_CONCURRENCY:
         raise ValueError(
-            f"concurrency={concurrency} 超过 proxy 单连接并发上限 {MAX_CONCURRENCY}；"
-            f"再高会因 gRPC stream 排队而静默卡死（不报错）。请降到 <= {MAX_CONCURRENCY}"
-            f"，或先调大 proxy 的 MaxConcurrentStreams 后再用 BLOCKX_MAX_CONCURRENCY 放开。"
+            f"concurrency={concurrency} 超过本地线程上限 {MAX_CONCURRENCY}（这不是 proxy 限制："
+            f"runtime 容器的线程/pid 额度就在这儿，再多起线程会 RuntimeError: can't start new "
+            f"thread，且额度被占光后 gRPC 起不了内部线程 → RPC 静默不返回）。请降到 <= "
+            f"{MAX_CONCURRENCY}，或用 env BLOCKX_MAX_CONCURRENCY 放开（自担风险）。"
         )
 
     on_progress = _DefaultProgress() if progress is None else progress
