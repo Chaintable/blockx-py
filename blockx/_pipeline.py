@@ -59,6 +59,11 @@ def _source_latest_height(source_names) -> int:
     return min(_consensus_height(name) for name in source_names)
 
 
+def _upstream_heights(names) -> dict:
+    """逐个上游表的共识高度 `{表名: 高度}`（一表一次 RPC，调用方拿去取 min / 报是谁拖后腿）。"""
+    return {name: _consensus_height(name) for name in names}
+
+
 def _block_table_meta(table_name):
     """查一张表是不是 L2 block 表，是则返回其 block_table 元信息，否则 None。
 
@@ -210,7 +215,7 @@ class _Ticker:
         return False
 
 
-def _print_update_header(target, source_names, start_height, latest):
+def _print_update_header(target, source_names, start_height, latest, depends=None):
     """update 开工前先把【当前高度分布】摊开讲清楚（尤其 start_height=0 这个坑）。
 
     start_height = target `_height` 的共识高度：target 表空 / 没 `_height` 记录时 **默认是 0**，
@@ -221,6 +226,9 @@ def _print_update_header(target, source_names, start_height, latest):
     print("=" * 56, flush=True)
     print(f"[update] target = {target}", flush=True)
     print(f"[update] source = {', '.join(source_names)}", flush=True)
+    if depends:
+        print(f"[update] depends = {', '.join(depends)}（严格依赖：它没就绪的高度不处理）",
+              flush=True)
     if start_height <= 0:
         print("[update] target 当前共识高度 start_height = 0"
               "  ← target 表还没有 _height 记录（空表/从没写过），将从高度 1 开始逐块补",
@@ -415,6 +423,21 @@ class Pipeline:
     def _source_names(self) -> list:
         return [_table_name(s.get("table")) for s in self._trigger_sources()]
 
+    def _upstream_names(self) -> list:
+        """所有**必须就绪**的上游表 = trigger 源 + depends。
+
+        depends 不触发函数、也不当入参，但函数会在 worker 里点查它——它没就绪就跑，等于拿
+        空/旧数据算出结果、还把该高度标记成已处理，和跨过 source 的洞回填是同一类错误。
+        所以凡是"上游到哪了"的判断（backfill 的缺省 end 与区间校验、update 的补块目标、
+        实时段的落后判定）都按这个集合取 min，不能只看 trigger 源。
+        实时段另有 Aligned strict_align 把关；补块/回填没有那道关，全靠这里。
+        """
+        return self._source_names() + self.depends
+
+    def _ready_height(self) -> int:
+        """所有上游（含 depends）都连续就绪到的最高高度。"""
+        return _source_latest_height(self._upstream_names())
+
     def _make_bundle_write_handler(self, is_l2):
         """bundle 段写入 handler（is_l2 由调用方查一次传入，避免重复查 meta）：
         L2 → `BlockBundleWriteResultHandlerTemplate`（condition 对 L2 无意义，忽略）；
@@ -445,25 +468,24 @@ class Pipeline:
         """
         if block_start < 0:
             raise ValueError(f"block_start({block_start}) 不能为负")
-        source_ready = None
+        # 一表查一次共识高度：缺省 end、区间校验共用（**含 depends**，见 _upstream_names）
+        heights = _upstream_heights(self._upstream_names())
+        source_ready = min(heights.values()) if heights else 0
         if block_end is None:
-            source_ready = _source_latest_height(self._source_names())
-            block_end = source_ready   # 自动模式：end 就是共识高度，下面校验直接复用，不重复查
+            block_end = source_ready   # 自动模式：追到所有上游都就绪的那个高度
         if block_end < block_start:
             raise ValueError(f"block_end({block_end}) < block_start({block_start})")
 
-        # 开跑前先校验区间落在 source 的【连续】数据里（共识高度，遇第一个 gap 即止）。
+        # 开跑前先校验区间落在上游的【连续】数据里（共识高度，遇第一个 gap 即止）。
         # 越界的高度上游其实还没就绪：bundle 解析不到文件会被当【空 bundle】空写，零头 block
         # 更是 scan 不到直接跳过——等于把下游那些高度**写成空的并标记成已处理**，将来上游数据
         # 到了也补不回来了。结果还报"成功、0 行"，用户填错（比如多打一位）毫无察觉。所以宁可
         # 跑之前就报错，一个 task 都不提交。
-        if source_ready is None:
-            source_ready = _source_latest_height(self._source_names())
         if block_end > source_ready:
+            slow = "、".join(n for n, h in heights.items() if h == source_ready)
             raise ValueError(
-                f"回填区间超出上游已就绪的范围：source（{', '.join(self._source_names())}）"
-                f"连续数据只到 {source_ready:,}，而你要回填到 {block_end:,}"
-                f"（多出 {block_end - source_ready:,} 块）。"
+                f"回填区间超出上游已就绪的范围：{slow} 连续数据只到 {source_ready:,}，"
+                f"而你要回填到 {block_end:,}（多出 {block_end - source_ready:,} 块）。"
                 f"这些高度上游还没就绪（没同步到，或中间有缺口），跨过去回填只会把下游写成空的、"
                 f"还标记成已处理，之后补不回来。"
                 f"请把 block_end 改成不超过 {source_ready:,}，或者不填 block_end（自动追到最新）。"
@@ -487,7 +509,7 @@ class Pipeline:
         else:
             how = f"{n_batched:,} 块全部成批补（快）"
         print(f"[backfill] {self.target_table} ← {', '.join(self._source_names())}"
-              f"（source 就绪到 {source_ready:,}）| "
+              f"（上游就绪到 {source_ready:,}）| "
               f"高度 [{block_start:,}, {block_end:,}] 共 {block_end - block_start + 1:,} 块：{how}",
               flush=True)
 
@@ -566,13 +588,14 @@ class Pipeline:
         tick = _Ticker()
         header = False
         while True:
-            latest = _source_latest_height(self._source_names())   # 上游能到哪（实时在涨，每批重读）
+            latest = self._ready_height()   # 上游（含 depends）能到哪，实时在涨、每批重读
             target_h = _consensus_height(self.target_table)         # target 现在到哪
             if target_h > cursor:                # 别人 backfill 把 target 顶过我了 → 跳过那段
                 cursor = target_h
             if not header:                       # 首轮才打（高度已含跳过修正，不额外多查一次共识）
                 start_height = cursor
-                _print_update_header(self.target_table, self._source_names(), cursor, latest)
+                _print_update_header(self.target_table, self._source_names(), cursor, latest,
+                                     depends=self.depends)
                 header = True
             if cursor >= latest:                 # 追平上游 → catch-up 结束
                 print(f"[update][补块] 已追平 source（高度 {cursor:,}）→ 转【实时】", flush=True)
@@ -636,8 +659,7 @@ class Pipeline:
                 if max_blocks is not None and n >= max_blocks:
                     return True
                 if break_if_lag:
-                    lag = (_source_latest_height(self._source_names())
-                           - _consensus_height(self.target_table))
+                    lag = self._ready_height() - _consensus_height(self.target_table)
                     if lag > FALLBACK_LAG:
                         print(f"[update][实时] 落后 source {lag} 块（> {FALLBACK_LAG}）"
                               f"→ 退回 catch-up 补齐", flush=True)
