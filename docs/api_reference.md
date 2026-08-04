@@ -47,6 +47,8 @@ from blockx import BlockTableCallConfig
 | `params` | `list` | 函数额外参数（支持 `${table.name}` 占位符） |
 | `operator` | `str \| dict` | Operator 管道 JSON（可选） |
 
+`func`、非空 `functionId`、非空 `code` 表示三种函数来源，只能选择一种。远端函数的 wire schema 可能包含 `code.sourceCode=""` 空占位；空占位不算 inline code。
+
 ### 方法
 
 | 方法 | 返回 | 说明 |
@@ -234,9 +236,9 @@ from blockx import Function
 
 | 方法 | 返回 | 说明 |
 |------|------|------|
-| `to_trigger_dict()` | `dict` | 渲染为 `{functionId, code}` 片段 |
+| `to_trigger_dict()` | `dict` | 渲染为 `functionId` 或 `code` 片段 |
 
-> ⚠️ 当前只支持 `mode="inline"`。`source_code` 和 `function_id` 至少传一个。
+> ⚠️ 当前只支持 `mode="inline"`。`source_code` 和 `function_id` 必须且只能传一个。
 
 ---
 

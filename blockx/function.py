@@ -1,7 +1,7 @@
 """Function — Function service 还没好，本轮把代码内联到 task 里直接传过去执行.
 
-triggerSources 里的 entry 优先看 functionId（远端 function service 已存的元信息），
-为空时退而求其次用 code.sourceCode 内联代码。详见 docs/blockx-grpc-tutorial.md
+triggerSources 里的 entry 必须在 functionId（远端 function service 已存的元信息）
+与 code.sourceCode（内联代码）之间二选一。详见 docs/blockx-grpc-tutorial.md
 里的 task JSON 例子。
 
 用法（v1.0 first cut）：
@@ -42,13 +42,15 @@ class Function:
             )
         if not source_code and not function_id:
             raise ValueError("Function 需要 source_code（内联模式）或 function_id（远端模式）")
+        if source_code and function_id:
+            raise ValueError("source_code 和 function_id 互斥，只能传一个")
         self.source_code = source_code or ""
         self.function_id = function_id or ""
         self.name = name
         self.mode = mode
 
     def to_trigger_dict(self) -> dict:
-        """渲染为 triggerSources[i] 里 functionId / code 两个字段的合体片段."""
+        """渲染为 triggerSources[i] 里的 functionId 或 code 片段。"""
         d = {"functionId": self.function_id}
         if self.source_code:
             d["code"] = {"sourceCode": self.source_code}

@@ -3,12 +3,14 @@
 triggerSources schema（v1.0，对齐 docs/blockx-grpc-tutorial.md 的 task JSON 例子）：
     [{
         table:  BlockTable | str,        # 表名（序列化为 .name）
-        func:   Function | str | None,   # 业务函数；Function 内联代码 / 字符串当 functionId / None 留空
+        func:   Function | str | None,   # 业务函数；Function 内联代码 / 字符串当 functionId
         functionId: str,                 # 也可直接传 functionId 跳过 func
         code:   str | None,              # 直接传 source_code 也行
         params: list,                    # 业务函数额外参数；含 ${chaintable.trace.eth} 之类 placeholder
         operator: str | dict,            # filter() 输出的 condition AST（v1 暂不测试，可空）
     }, ...]
+
+    func、非空 functionId、非空 code 三种来源只能选择一种。
 
 序列化产物（to_dict）：
     {
@@ -82,21 +84,30 @@ def _callable_to_source(func) -> str:
 
 
 def _resolve_func(t: dict) -> dict:
-    """从 trigger entry 抽取 functionId / code，多种来源：func / functionId / code."""
+    """从 trigger entry 抽取唯一的 functionId 或非空 code。"""
     func = t.get("func")
-    if isinstance(func, Function):
-        return func.to_trigger_dict()
-    if isinstance(func, str):
-        return {"functionId": func}
-    if callable(func):
-        return {"functionId": "", "code": {"sourceCode": _callable_to_source(func)}}
-
     function_id = t.get("functionId", "") or ""
     code = t.get("code")
     if isinstance(code, dict):
-        source_code = code.get("sourceCode", "")
+        source_code = code.get("sourceCode", "") or ""
     else:
         source_code = code or ""
+
+    if func is not None and (function_id or source_code):
+        raise ValueError("func、functionId 和 code 互斥，只能选择一种函数来源")
+    if isinstance(func, Function):
+        return func.to_trigger_dict()
+    if isinstance(func, str):
+        function_id = func
+    if callable(func):
+        source_code = _callable_to_source(func)
+    elif func is not None and not isinstance(func, str):
+        raise TypeError("func 必须是 Function、functionId 字符串或 callable")
+
+    if function_id and source_code:
+        raise ValueError("functionId 和 code.sourceCode 互斥，只能传一个")
+    if not function_id and not source_code:
+        raise ValueError("需要 functionId 或非空 code.sourceCode")
 
     out = {"functionId": function_id}
     if source_code:
