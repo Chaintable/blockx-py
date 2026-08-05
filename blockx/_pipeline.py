@@ -237,8 +237,10 @@ def _print_update_header(target, source_names, start_height, latest, depends=Non
         print(f"[update] target 当前共识高度 start_height = {start_height:,}"
               f"  ← 该高度及以前已处理，从 {start_height + 1:,} 续补", flush=True)
     print(f"[update] source 最新共识高度            = {latest:,}", flush=True)
-    print(f"[update] 待补 {todo:,} 块 → 先进【补块】阶段（一块一块补，最多同时补 "
-          f"{DEFAULT_BLOCK_CONCURRENCY} 块，慢），补到追平后自动转【实时】", flush=True)
+    pace = ("一块一块顺序补" if DEFAULT_BLOCK_CONCURRENCY <= 1
+            else f"一块一块补，最多同时补 {DEFAULT_BLOCK_CONCURRENCY} 块")
+    print(f"[update] 待补 {todo:,} 块 → 先进【补块】阶段（{pace}，慢），"
+          f"补到追平后自动转【实时】", flush=True)
     if todo > BUNDLE_SIZE:
         print(f"[update] ⚠ 差 {todo:,} 块，这样一块一块补会非常久。"
               f"建议先用 pipe.backfill 成批补（快得多）：", flush=True)

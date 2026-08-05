@@ -107,6 +107,11 @@ def _map_concurrent(items, fn, concurrency, *, label="task"):
     if not items:
         return
 
+    if int(concurrency) <= 1:   # 串行：不起线程也不排队，直接在主线程跑（block 路径的默认）
+        for it in items:
+            yield fn(it)
+        return
+
     # 先在主线程把第一件活儿跑完：让 gRPC 的连接和它自己的内部线程在 pid 还宽裕时建好。
     # 否则 worker 线程先把 pid 占满，gRPC 起不了内部线程，RPC 会静静地转不动（没有报错可退避）。
     yield fn(items[0])

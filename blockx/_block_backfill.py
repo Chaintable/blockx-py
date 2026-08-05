@@ -3,7 +3,8 @@
 与 _backfill.py（bundle 粒度、读 trigger 表的 S3 副本）平行，但这里：
   - 每个高度提交一个 `BlockTableCallConfig` task，源数据由 worker 在该高度**在线读**
     blockdb（慢，但不依赖 S3 副本，用来"续尾巴 / 没人回填时自己从 0 跑"）；
-  - 并发默认 4（写死上限；原来是 10，压低是因为逐块路径并发高了会出问题）、单块失败重试 `retry` 次；
+  - 并发默认 1 = **串行**（写死；10 → 4 → 1 一路压低：逐块路径并发高了会出问题）、
+    单块失败重试 `retry` 次；
   - **fail-fast**：某块重试后仍失败 → 停止、抛 `BlockBackfillError`（update 不跳过、报错停）。
 
 调用方（update）按 BATCH（默认 300）分小批喂进来，所以一次 run_blocks 处理的是一个有界
@@ -16,7 +17,7 @@ from blockx._backfill import _map_concurrent, _written_rows
 from blockx._call_config import BlockTableCallConfig
 from blockx._task import TaskBuilder
 
-DEFAULT_BLOCK_CONCURRENCY = 4
+DEFAULT_BLOCK_CONCURRENCY = 1
 DEFAULT_BLOCK_RETRY = 3
 
 
@@ -69,7 +70,7 @@ def run_blocks(triples, trigger_sources, make_handler, *,
         trigger_sources: 一批 task 共用的 triggerSources（Pipeline._trigger_sources() 产出）。
         make_handler:    make_handler(triple) -> ResultHandler；按 target L2/L1 给不同 handler，
                          L2 handler 需带该块的 block（写入锚定高度）。
-        concurrency:     在飞上限（默认 4）。
+        concurrency:     在飞上限（默认 1 = 串行）。
         retry:           单块重试次数（默认 3）。
         fail_fast:       True（update）= 任一块重试后仍失败即取消其余、抛 BlockBackfillError；
                          False（backfill 尾巴）= 不中断，收集失败继续，全部跑完返回。
