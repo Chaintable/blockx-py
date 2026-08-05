@@ -87,13 +87,18 @@ def run_blocks(triples, trigger_sources, make_handler, *,
     done = 0
     failures = []
     written_total = 0
+    first_height = triples[0].get("height")
+
+    def _one(t):
+        # 第一块是"试跑"：挂了就整段中止（abort_if_first_fails），不能被一次瞬时抖动误判成
+        # 配置错误 —— 哪怕调用方传了 retry=0（失败留到最后统一重试），它也照旧当场重试。
+        r = (max(retry, DEFAULT_BLOCK_RETRY)
+             if (abort_if_first_fails and t.get("height") == first_height) else retry)
+        return _run_one_block(t, trigger_sources, make_handler, r, timeout)
+
     # _map_concurrent：线程起不够会自动降级（最少主线程串行），不报错也不卡死；
     # closing 保证 fail_fast 抛出时清空待办、不留排队任务（见 _backfill._map_concurrent）
-    runs = _map_concurrent(
-        triples,
-        lambda t: _run_one_block(t, trigger_sources, make_handler, retry, timeout),
-        concurrency, label="block",
-    )
+    runs = _map_concurrent(triples, _one, concurrency, label="block")
     with closing(runs):
         for height, ok, code, msg, written in runs:
             if not ok and abort_if_first_fails and done == 0 and not failures and len(triples) > 1:
