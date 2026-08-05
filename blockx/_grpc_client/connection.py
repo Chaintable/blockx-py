@@ -181,3 +181,35 @@ def sync_invoker_channel() -> "grpc.Channel":
 # 旧名保留：留给 mock / 旧脚本
 def blockx_channel() -> "grpc.Channel":
     return worker_channel()
+
+
+# ─── channel factory override（executor 桥接接缝，与 blockdb-py 同款）────────
+# executor 内不走真实网络：启动时经 set_channel_factory 注入桥接 channel，把
+# gRPC 调用截回 worker 进程（blockdb-py connection.set_channel_factory 的同款
+# 接缝）。只有能力服务的 channel getter（localtest_channel 等）消费本工厂；
+# notebook 客户面（coordinator/worker/sync_invoker）恒走 proxy、不被拦截。
+_channel_factory = None
+
+
+def set_channel_factory(factory) -> None:
+    """安装 channel 工厂（executor 注入；传 None 复位）。
+
+    ``factory(kind: str)`` 返回 channel-like 对象（至少实现 ``unary_unary``）。
+    """
+    global _channel_factory
+    _channel_factory = factory
+
+
+def localtest_channel():
+    """LocalTestService 的 channel。
+
+    executor 内被工厂拦截（kind 即 backend 字符串）；该服务目前只活在 worker
+    进程内、无独立 endpoint，故工厂未安装时直接 raise。未来独立部署成真 gRPC
+    服务后，这里改走 proxy 路由（_proxy_channel），stub/调用方零改动。
+    """
+    if _channel_factory is not None:
+        return _channel_factory("localtestservice")
+    raise RuntimeError(
+        "LocalTestService has no reachable endpoint outside the BlockX "
+        "executor runtime (channel factory not installed)"
+    )

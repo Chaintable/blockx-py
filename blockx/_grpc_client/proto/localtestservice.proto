@@ -1,0 +1,45 @@
+syntax = "proto3";
+
+package localtestservice.v1;
+
+option go_package = "github.com/Chaintable/blockx/internal/sdk/localtestservice/gen;localtestservicepb";
+
+// LocalTestService 是能力后端通用链路的最小验证件（重能力 / proto 样式）。
+// 服务定义即 wire 契约：executor 内经 UDS 二进制信封进程内分派（adapter.go），
+// 未来作为独立 gRPC 服务时直接挂载同一实现（service.go）。
+service LocalTestService {
+  rpc HelloWorld(HelloWorldRequest) returns (HelloWorldResponse);
+  // BlockDBGetRow 是组合示范：能力后端借用 blockdb 后端完成一次单行读。
+  rpc BlockDBGetRow(BlockDBGetRowRequest) returns (BlockDBGetRowResponse);
+}
+
+message HelloWorldRequest {
+  string name = 1; // 空串视同 "world"
+}
+
+message HelloWorldResponse {
+  string message = 1;
+}
+
+// RowId 自包含镜像 blockdb.v1.Value 的标量 oneof：能力 proto 不 import
+// 平台后端的 proto，保持自身 wire 契约独立可演进。NULL = oneof 不设置。
+message RowId {
+  oneof kind {
+    string string_value = 1;
+    int64  int_value    = 2;
+    double double_value = 3;
+    bool   bool_value   = 4;
+    bytes  bytes_value  = 5;
+  }
+}
+
+message BlockDBGetRowRequest {
+  string table_id = 1;
+  RowId  row_id   = 2;
+}
+
+message BlockDBGetRowResponse {
+  // blockdb 后端返回的行数组 JSON 原文：能力保持自己的响应信封，
+  // 不把借用后端的载荷形状泄漏成自己的契约。
+  bytes rows_json = 1;
+}
