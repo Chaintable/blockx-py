@@ -13,6 +13,7 @@ except PackageNotFoundError:  # 源码树里没装时（未 build）
     __version__ = "0+unknown"
 
 from blockx._call_config import (
+    SOURCE_ROW,
     BlockTableCallConfig,
     CallListCallConfig,
     BlockBundleCallConfig,
@@ -33,6 +34,7 @@ from blockx._pipeline import Pipeline, Trigger, BackfillResult
 
 __all__ = [
     "__version__",
+    "SOURCE_ROW",
     "BlockTableCallConfig",
     "CallListCallConfig",
     "BlockBundleCallConfig",
