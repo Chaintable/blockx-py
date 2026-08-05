@@ -14,22 +14,33 @@ endpoint —— stub 与本类零改动。
 import json
 from typing import Any
 
-import blockx._grpc_client as _grpc_client  # noqa: F401  # pb2 path 注入
+from blockx.function import _in_executor_runtime
 
-import localtestservice_pb2  # noqa: E402
-import localtestservice_pb2_grpc  # noqa: E402
-
-from blockx._grpc_client import connection  # noqa: E402
-from blockx.function import _in_executor_runtime  # noqa: E402
-
+# 生成代码（pb2_grpc）与 connection 顶上都 import grpc，而本模块经 __init__.py
+# 在每次 ``import blockx`` 时被加载 —— 放模块顶层等于让所有调用方都付一遍 grpc
+# 的加载开销（实测 import blockx 0.04s → 0.11s），而绝大多数人根本用不到能力
+# 服务。故一律惰性导入，同 function.py 对 grpc 的处理。
+#
 # int64 范围外的整数 row_id 降级为字符串（与平台侧 blockdb Value 对
 # json.Number 的处理一致：UINT256 这类超宽整数按字符串键查行）。
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
 
 
+def _pb2():
+    import blockx._grpc_client  # noqa: F401  # pb2 path 注入
+    import localtestservice_pb2
+
+    return localtestservice_pb2
+
+
 def _stub():
     # channel 工厂由 executor 运行时注入，stub 必须逐调用构造（sync_invoker 同款）。
+    import blockx._grpc_client  # noqa: F401  # pb2 path 注入
+    import localtestservice_pb2_grpc
+
+    from blockx._grpc_client import connection
+
     return localtestservice_pb2_grpc.LocalTestServiceStub(
         connection.localtest_channel()
     )
@@ -43,7 +54,7 @@ def _require_executor_runtime() -> None:
 
 
 def _row_id_value(row_id: Any):
-    pb2 = localtestservice_pb2
+    pb2 = _pb2()
     if isinstance(row_id, bool):  # bool 是 int 子类，必须先判
         return pb2.RowId(bool_value=row_id)
     if isinstance(row_id, int):
@@ -68,7 +79,7 @@ class LocalTestService:
 
     def helloworld(self, name: str = "world") -> str:
         _require_executor_runtime()
-        resp = _stub().HelloWorld(localtestservice_pb2.HelloWorldRequest(name=name))
+        resp = _stub().HelloWorld(_pb2().HelloWorldRequest(name=name))
         return str(resp.message)
 
     def blockdb_get_row(self, table_id: str, row_id: Any) -> Any:
@@ -78,7 +89,7 @@ class LocalTestService:
         是 worker 侧 blockdb 后端的原样 JSON（rows_json 解码）。"""
         _require_executor_runtime()
         resp = _stub().BlockDBGetRow(
-            localtestservice_pb2.BlockDBGetRowRequest(
+            _pb2().BlockDBGetRowRequest(
                 table_id=table_id, row_id=_row_id_value(row_id)
             )
         )
