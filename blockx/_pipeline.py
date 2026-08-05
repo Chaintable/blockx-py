@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
-from blockx._backfill import backfill_block_bundles, _fmt_duration
+from blockx._backfill import backfill_block_bundles, run_bundle_ids, _fmt_duration
 from blockx._block_backfill import DEFAULT_BLOCK_CONCURRENCY, run_blocks, run_one_block
 from blockx._bundle import BUNDLE_SIZE, bundle_height_range
 from blockx._call_config import BlockBundleCallConfigTemplate
@@ -29,6 +29,11 @@ L1_LOOKBACK_S = 20 * 60              # L1 target 无高度进度 → 默认回�
 FALLBACK_LAG = 5                     # 实时中落后超过它 → 回 catch-up 并行补
 PROGRESS_INTERVAL_S = 5              # update 进度打印间隔（秒）：太密刷屏、太疏看不到动静
 MAX_FAIL_LINES = 20                  # 汇总里最多逐条列几段失败（再多只给个数，免得刷屏）
+# backfill 的重试策略：**不在中途重试**，整段跑完后把失败的统一扫 RETRY_ROUNDS 轮。
+# 当场重试多半撞的是同一堵墙（slot 被占满 / 后端在扩容 / 上游抖动），隔一段时间再来成功率
+# 高得多；也不会拖慢主流程。总尝试次数和原来的"当场重试 2 次"一样是 3 次，只是挪了时机。
+RETRY_ROUNDS = 2                     # 收尾自动重试的轮数
+RETRY_WAIT_S = 30                    # 每轮重试前先歇多久（给瞬时故障恢复的时间）
 
 
 def _table_name(t) -> str:
@@ -290,7 +295,9 @@ class BackfillResult:
     tail_written_rows: int = 0             # 首尾 block 段落库行数
     block_start: Optional[int] = None      # 本次回填的高度区间（打汇总用）
     block_end: Optional[int] = None
-    wall_seconds: float = 0.0              # 整段耗时（含成批段和逐块段）
+    retry_rounds: int = 0                  # 收尾自动重试跑了几轮（0 = 没失败过，没重试）
+    retry_recovered_blocks: int = 0        # 重试救回来多少块
+    wall_seconds: float = 0.0              # 整段耗时（含成批段、逐块段和收尾重试）
 
     @property
     def ok(self) -> bool:
@@ -348,6 +355,10 @@ class BackfillResult:
                      + (f" | 区间 {span}" if span else ""))
         lines.append(f"  耗时 {_fmt_duration(self.wall_seconds)} | 落库 {self.written_rows:,} 行")
         lines.append(f"  成功 {self.done_blocks:,} 块  |  失败 {n_failed_blocks:,} 块")
+        if self.retry_rounds:
+            lines.append(f"  期间自动重试了 {self.retry_rounds} 轮，"
+                         f"救回 {self.retry_recovered_blocks:,} 块"
+                         + ("（下面这些是重试完仍没成的）" if failed else ""))
 
         if failed:
             codes = {}
@@ -468,6 +479,9 @@ class Pipeline:
         - **并发/重试/timeout 不暴露给用户**：现用内部默认。timeout 一律 None = worker 默认
           （即服务端最大，当前部署 8h），Pipeline 不给用户设。TODO（大改，见 docs/pipeline-plan.md）：
           并发改成"抢到 slot 就多跑、抢不到退避"的自适应（不给固定 K）。
+        - **失败不在中途重试，整段跑完后统一扫 RETRY_ROUNDS(=2) 轮**：跑的时候失败的先记下
+          （✗ 那行会写明"稍后统一重试"），全部跑完歇 RETRY_WAIT_S 秒再单独重跑它们，救回多少
+          都会打出来。写入幂等，成功过的不会重跑。
         - **进度与汇总自动打印**：开头一行拆分计划，跑的过程中带 ETA，结束打整段汇总——
           用户不需要再 `print(result)`。
         - **跑之前先校验区间**：block_end 超出 source 的连续（共识）高度 → 直接 ValueError，
@@ -523,13 +537,19 @@ class Pipeline:
               f"高度 [{block_start:,}, {block_end:,}] 共 {block_end - block_start + 1:,} 块：{how}",
               flush=True)
 
+        # 两段共用的 config / handler（收尾重试还要拿它们再跑一次失败的那些）
+        bundle_config = BlockBundleCallConfigTemplate(triggerSources=trigger_sources)
+        bundle_handler = self._make_bundle_write_handler(is_l2)
+        make_handler = self._block_handler_factory(is_l2)
+
         # 整 bundle 段：走现成的 bundle 回填（失败收集进 summary、进度打印）
+        # retry=0：不在中途重试，失败的攒到最后统一扫（见 RETRY_ROUNDS）
         bundle_summary = None
         if full_bundles is not None:
             fb, lb = full_bundles
-            config = BlockBundleCallConfigTemplate(triggerSources=trigger_sources)
             bundle_summary = backfill_block_bundles(
-                fb, lb, config, self._make_bundle_write_handler(is_l2),
+                fb, lb, bundle_config, bundle_handler,
+                retry=0, retry_later=True,
                 use_spark=use_spark, progress=progress,   # timeout 不暴露：worker 默认（服务端最大，当前 8h）
             )
 
@@ -537,9 +557,9 @@ class Pipeline:
         tail_done = 0
         tail_failures = []
         tail_written = 0
+        failed_triples = {}   # height -> triple，留给收尾重试（重新 scan 一遍不划算）
         if block_ranges:
             chain = self._chain()
-            make_handler = self._block_handler_factory(is_l2)
             total_tail = sum(hi - lo + 1 for lo, hi in block_ranges)
             t0 = time.monotonic()
             first_batch = bundle_summary is None   # 前面没跑过 bundle 段 → 这批是整段的第一批
@@ -549,18 +569,63 @@ class Pipeline:
                     if triples:
                         # timeout 默认 None = 服务端最大；第一批的第一块失败即中止（试跑校验）
                         d, f, w = run_blocks(triples, trigger_sources, make_handler,
-                                             fail_fast=False,
+                                             retry=0, fail_fast=False,
                                              abort_if_first_fails=first_batch)
                         first_batch = False
                         tail_done += d
                         tail_failures += f
                         tail_written += w
+                        by_height = {t["height"]: t for t in triples}
+                        for h, _c, _m in f:
+                            failed_triples[h] = by_height[h]
                         _print_tail_progress(tail_done + len(tail_failures), total_tail, t0)
+
+        # —— 收尾统一重试 ——（见 RETRY_ROUNDS 的注释：为什么不在中途重试）
+        retry_rounds = 0
+        retry_recovered = 0
+        for rnd in range(1, RETRY_ROUNDS + 1):
+            bad_bundles = list(bundle_summary.failed_bundles) if bundle_summary else []
+            bad_blocks = [failed_triples[h] for h in sorted(failed_triples)]
+            if not bad_bundles and not bad_blocks:
+                break
+            n_bad = len(bad_bundles) * BUNDLE_SIZE + len(bad_blocks)
+            print(f"[backfill] ── 自动重试 第 {rnd}/{RETRY_ROUNDS} 轮 ──", flush=True)
+            print(f"[backfill] 刚才有 {n_bad:,} 块没跑成，先歇 {RETRY_WAIT_S}s 再单独重试这些"
+                  f"（已经成功的不会重跑；重复写也是幂等的）", flush=True)
+            time.sleep(RETRY_WAIT_S)
+            retry_rounds = rnd
+            if bad_bundles:
+                # 只重跑失败的那几个 bundle（不连续，所以走 run_bundle_ids 而不是区间版）。
+                # 这里不再走 spark 预过滤：spark 只是加速手段，走后端 duckdb 过滤结果一样。
+                sub = run_bundle_ids(
+                    bad_bundles, bundle_config, bundle_handler,
+                    retry=0, progress=progress, retry_later=(rnd < RETRY_ROUNDS))
+                bundle_summary.merge_retry(sub)
+            if bad_blocks:
+                d, f, w = run_blocks(bad_blocks, trigger_sources, make_handler,
+                                     retry=0, fail_fast=False)
+                tail_done += d
+                tail_written += w
+                tail_failures = list(f)
+                still = {h for h, _c, _m in f}
+                failed_triples = {h: t for h, t in failed_triples.items() if h in still}
+            left = ((len(bundle_summary.failed_bundles) if bundle_summary else 0) * BUNDLE_SIZE
+                    + len(failed_triples))
+            retry_recovered += n_bad - left
+            if left:
+                tail = "，进下一轮" if rnd < RETRY_ROUNDS else "，重试次数用完了，见下方汇总"
+                print(f"[backfill] 第 {rnd}/{RETRY_ROUNDS} 轮完：救回 {n_bad - left:,} 块，"
+                      f"还剩 {left:,} 块没跑成{tail}", flush=True)
+            else:
+                print(f"[backfill] 第 {rnd}/{RETRY_ROUNDS} 轮完：救回 {n_bad:,} 块，"
+                      f"全部补齐 ✓", flush=True)
+                break
 
         result = BackfillResult(
             bundle_summary=bundle_summary, tail_done=tail_done,
             tail_failures=tail_failures, tail_written_rows=tail_written,
             block_start=block_start, block_end=block_end,
+            retry_rounds=retry_rounds, retry_recovered_blocks=retry_recovered,
             wall_seconds=time.monotonic() - t_all)
         print(result, flush=True)   # 自动打印汇总；返回值留给需要程序化判断的调用方
         return result

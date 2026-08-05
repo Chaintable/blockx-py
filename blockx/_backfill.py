@@ -288,6 +288,24 @@ class BackfillSummary:
     def ok(self) -> bool:
         return self.failed == 0
 
+    def merge_retry(self, retry_summary) -> int:
+        """把"重试本 summary 失败集合"的结果并回来，返回这一轮救回几个 bundle。
+
+        约定 retry_summary 跑的**正是** self.failed_bundles 那一整份，所以剩余失败直接以
+        retry_summary 为准（失败原因也换成最新一次的）。total 不动 —— 它是本次回填的规模，
+        不因重试而变；succeeded / written_rows / wall_seconds 累加。
+        """
+        recovered = retry_summary.succeeded
+        self.succeeded += recovered
+        self.written_rows += retry_summary.written_rows
+        self.wall_seconds += retry_summary.wall_seconds
+        self.failed = retry_summary.failed
+        self.failed_bundles = sorted(retry_summary.failed_bundles)
+        self.failure_codes = Counter(retry_summary.failure_codes)
+        self.failure_details = sorted(retry_summary.failure_details,
+                                      key=lambda d: d.bundle_id)
+        return recovered
+
     def __str__(self) -> str:
         rate = (100.0 * self.failed / self.total) if self.total else 0.0
         lines = [
@@ -380,6 +398,115 @@ def _run_one(bundle_id, config, handler, resolver, retry, timeout):
     return (bundle_id, False, last_code, last_message, 0)
 
 
+def _check_concurrency(concurrency):
+    """None → 自适应默认（AUTO_CONCURRENCY）；越界报错。返回归一化后的值。"""
+    if concurrency is None:
+        concurrency = AUTO_CONCURRENCY  # 自适应默认：留余量的 128，靠 reserve 抢 slot 反压
+    if concurrency < 1:
+        raise ValueError(f"concurrency 必须 >= 1，收到 {concurrency}")
+    if concurrency > MAX_CONCURRENCY:
+        raise ValueError(
+            f"concurrency={concurrency} 超过本地线程上限 {MAX_CONCURRENCY}（这不是 proxy 限制："
+            f"runtime 容器的线程/pid 额度就在这儿，再多起线程会 RuntimeError: can't start new "
+            f"thread，且额度被占光后 gRPC 起不了内部线程 → RPC 静默不返回）。请降到 <= "
+            f"{MAX_CONCURRENCY}，或用 env BLOCKX_MAX_CONCURRENCY 放开（自担风险）。"
+        )
+    return concurrency
+
+
+def run_bundle_ids(
+    bundle_ids,
+    config,
+    handler,
+    *,
+    concurrency: Optional[int] = None,
+    retry: int = DEFAULT_RETRY,
+    timeout: Optional[float] = None,
+    resolver=None,
+    prefetch_resolve: bool = True,
+    progress=None,
+    abort_if_first_fails: bool = False,
+    retry_later: bool = False,
+) -> BackfillSummary:
+    """对**给定的一组** bundle id 各提交一个 task —— 不要求连续。
+
+    `backfill_block_bundles` 是它的"连续区间"版（多做区间校验和 spark 预过滤后调进来）；
+    整段跑完后重试那几个零散的失败 bundle 也走这里。参数含义同 `backfill_block_bundles`，
+    另有：
+
+        retry_later: 只影响提示措辞——True 表示调用方跑完还会统一重试，失败那行会写明
+                     "稍后统一重试"，免得用户看到 ✗ 以为已经定案。
+    """
+    bundle_ids = list(bundle_ids)
+    concurrency = _check_concurrency(concurrency)
+    on_progress = _DefaultProgress() if progress is None else progress
+
+    # 预解析：一次性把 [min,max] 的 bundle→文件 映射拿回来，替代逐 bundle 各来一次重解析。
+    # proxy 侧 Glue.ResolveDataFiles 对大 trigger 表每次都 LoadTable+PlanFiles（~1.5s 且并发
+    # 扩展性差 —— 这是 concurrency 拉不上去的真正瓶颈）；整段一次调用同样 ~1.5s，于是 N 个
+    # bundle 的解析从 N×1.5s 降到 1×1.5s。未命中的 bundle（空 / 非 bundle= 布局）回退逐
+    # bundle 权威解析，正确性不变。
+    if resolver is None and prefetch_resolve and bundle_ids:
+        resolver = _build_prefetch_resolver(config, min(bundle_ids), max(bundle_ids))
+
+    summary = BackfillSummary(total=len(bundle_ids))
+    t0 = time.monotonic()
+
+    first = bundle_ids[0] if bundle_ids else None
+
+    def _one(n):
+        # 第一个单元是"试跑"：它挂了就整段中止（abort_if_first_fails），所以不能被一次瞬时
+        # 抖动误判成配置错误 —— 哪怕调用方传了 retry=0（失败留到最后统一重试），它也照旧
+        # 当场重试。_map_concurrent 先在主线程跑第一件活儿，这里的 n == first 就是那一件。
+        r = max(retry, DEFAULT_RETRY) if (abort_if_first_fails and n == first) else retry
+        return _run_one(n, config, handler, resolver, r, timeout)
+
+    # 并发跑：线程起不够（小容器 pids.max）会自动降级，不报错、不卡死（见 _map_concurrent）
+    runs = _map_concurrent(bundle_ids, _one, concurrency, label="backfill")
+    with closing(runs):
+        done = 0
+        for bundle_id, ok, code, message, written in runs:
+            if not ok and done == 0 and abort_if_first_fails and len(bundle_ids) > 1:
+                # 第一个就挂 = 多半是配置问题（函数不存在 / target 不可写 / 参数不对），
+                # 后面几百上千个只会撞同一堵墙。_map_concurrent 是先在主线程跑第一件活儿
+                # 再铺开的，所以此刻其余的还没提交，停在这里代价最小。
+                raise RuntimeError(
+                    f"第一个 bundle（{bundle_id}）就失败了：{code}"
+                    + (f" — {message}" if message else "")
+                    + f"。多半是配置问题（函数不存在 / target 表不可写 / 入参不对），"
+                      f"剩下 {len(bundle_ids) - 1} 个已停止提交。"
+                      f"确认无误后重跑；要跳过这个检查传 abort_if_first_fails=False。"
+                )
+            if ok:
+                summary.succeeded += 1
+                summary.written_rows += written
+            else:
+                summary.failed += 1
+                summary.failed_bundles.append(bundle_id)
+                summary.failure_codes[code] += 1
+                summary.failure_details.append(BackfillFailure(bundle_id, code, message))
+                # 失败当场打出来，别让用户等整批跑完才知道哪挂了。主线程内单点打印，不会
+                # 和 worker 线程交错。末尾 summary 仍给全量汇总（分布 + 列表）。
+                lo, hi = bundle_height_range(bundle_id)   # 报高度，用户才好直接重跑
+                print(
+                    f"[backfill] ✗ 高度 [{lo:,}, {hi:,}] 失败: {code}"
+                    + (f" — {message}" if message else "")
+                    + ("（先记下，整段跑完统一重试）" if retry_later else ""),
+                    flush=True,
+                )
+            done += 1
+            if on_progress is not None:
+                try:
+                    on_progress(done, summary.total, bundle_id, ok)
+                except Exception:  # noqa: BLE001 —— 进度回调异常不影响回填
+                    pass
+
+    summary.wall_seconds = time.monotonic() - t0
+    summary.failed_bundles.sort()
+    summary.failure_details.sort(key=lambda d: d.bundle_id)
+    return summary
+
+
 def backfill_block_bundles(
     start_bundle_id: int,
     end_bundle_id: int,
@@ -395,6 +522,7 @@ def backfill_block_bundles(
     prefetch_resolve: bool = True,
     progress=None,
     abort_if_first_fails: bool = True,
+    retry_later: bool = False,
 ) -> BackfillSummary:
     """对 [start_bundle_id, end_bundle_id]（闭区间）每个 bundle 提交一个 blockX task。
 
@@ -409,7 +537,9 @@ def backfill_block_bundles(
                   MAX_CONCURRENCY（=200 天花板，即容器线程额度本身），超了报错。
                   天花板暂不能真去掉：撞到本地线程/PID 上限时自动降到起得来的线程数（不报错、不卡死）；真去掉
                   需 SDK 改 grpc.asyncio 单线程异步（去线程模型），非 proxy 改动。
-        retry:   单 bundle 失败重试次数（默认 2，即最多尝试 3 次）。
+        retry:   单 bundle **当场**重试次数（默认 2，即最多尝试 3 次）。`pipe.backfill` 传 0
+                  —— 它不在中途重试，而是整段跑完后把失败的统一扫两轮（见 Pipeline.backfill）。
+        retry_later: 只影响提示措辞，见 run_bundle_ids。
         abort_if_first_fails: 第一个 bundle 重试后仍失败就整段中止（默认 True）。第一个就挂
                   基本是配置问题（函数不存在 / target 不可写 / 入参不对），让剩下几百上千个
                   去撞同一堵墙纯属浪费（还每个都重试）。传 False 恢复"收集失败继续跑"。
@@ -443,19 +573,7 @@ def backfill_block_bundles(
         raise ValueError(
             f"end_bundle_id({end_bundle_id}) < start_bundle_id({start_bundle_id})"
         )
-    if concurrency is None:
-        concurrency = AUTO_CONCURRENCY  # 自适应默认：留余量的 128，靠 reserve 抢 slot 反压
-    if concurrency < 1:
-        raise ValueError(f"concurrency 必须 >= 1，收到 {concurrency}")
-    if concurrency > MAX_CONCURRENCY:
-        raise ValueError(
-            f"concurrency={concurrency} 超过本地线程上限 {MAX_CONCURRENCY}（这不是 proxy 限制："
-            f"runtime 容器的线程/pid 额度就在这儿，再多起线程会 RuntimeError: can't start new "
-            f"thread，且额度被占光后 gRPC 起不了内部线程 → RPC 静默不返回）。请降到 <= "
-            f"{MAX_CONCURRENCY}，或用 env BLOCKX_MAX_CONCURRENCY 放开（自担风险）。"
-        )
-
-    on_progress = _DefaultProgress() if progress is None else progress
+    concurrency = _check_concurrency(concurrency)
     bundle_count = end_bundle_id - start_bundle_id + 1
     # Phase 2 决策：显式 use_spark=True + 有 operator → spark 预过滤，结果换进 config/resolver。
     # 默认（use_spark=False）一律不走 spark。spark job 失败 → runner 抛 RuntimeError，整批
@@ -479,64 +597,13 @@ def backfill_block_bundles(
             resolver = new_resolver
             cleanup = getattr(new_resolver, "cleanup", None)
 
-    # 预解析：默认（非 spark、未显式传 resolver）路径下，一次性把整段 [start,end] 的
-    # bundle→文件 映射拿回来，替代逐 bundle 各来一次重解析。proxy 侧 Glue.ResolveDataFiles
-    # 对大 trigger 表每次都 LoadTable+PlanFiles（~1.5s 且并发扩展性差 —— 这是 concurrency
-    # 拉不上去的真正瓶颈）；整段一次调用同样 ~1.5s，于是 N 个 bundle 的解析从 N×1.5s 降到
-    # 1×1.5s。未命中的 bundle（空 / 非 bundle= 布局）回退逐 bundle 权威解析，正确性不变。
-    if resolver is None and prefetch_resolve:
-        resolver = _build_prefetch_resolver(config, start_bundle_id, end_bundle_id)
-
-    bundle_ids = list(range(start_bundle_id, end_bundle_id + 1))
-    summary = BackfillSummary(total=len(bundle_ids))
-
-    t0 = time.monotonic()
     try:
-        # 并发跑：线程起不够（小容器 pids.max）会自动降级，不报错、不卡死（见 _map_concurrent）
-        runs = _map_concurrent(
-            bundle_ids,
-            lambda n: _run_one(n, config, handler, resolver, retry, timeout),
-            concurrency, label="backfill",
+        return run_bundle_ids(
+            range(start_bundle_id, end_bundle_id + 1), config, handler,
+            concurrency=concurrency, retry=retry, timeout=timeout, resolver=resolver,
+            prefetch_resolve=prefetch_resolve, progress=progress,
+            abort_if_first_fails=abort_if_first_fails, retry_later=retry_later,
         )
-        with closing(runs):
-            done = 0
-            for bundle_id, ok, code, message, written in runs:
-                if not ok and done == 0 and abort_if_first_fails and len(bundle_ids) > 1:
-                    # 第一个就挂 = 多半是配置问题（函数不存在 / target 不可写 / 参数不对），
-                    # 后面几百上千个只会撞同一堵墙。_map_concurrent 是先在主线程跑第一件活儿
-                    # 再铺开的，所以此刻其余的还没提交，停在这里代价最小。
-                    raise RuntimeError(
-                        f"第一个 bundle（{bundle_id}）就失败了：{code}"
-                        + (f" — {message}" if message else "")
-                        + f"。多半是配置问题（函数不存在 / target 表不可写 / 入参不对），"
-                          f"剩下 {len(bundle_ids) - 1} 个已停止提交。"
-                          f"确认无误后重跑；要跳过这个检查传 abort_if_first_fails=False。"
-                    )
-                if ok:
-                    summary.succeeded += 1
-                    summary.written_rows += written
-                else:
-                    summary.failed += 1
-                    summary.failed_bundles.append(bundle_id)
-                    summary.failure_codes[code] += 1
-                    summary.failure_details.append(
-                        BackfillFailure(bundle_id, code, message)
-                    )
-                    # 失败当场打出来，别让用户等整批跑完才知道哪挂了。主线程内单点
-                    # 打印，不会和 worker 线程交错；只在重试耗尽的最终失败才到这，不误报
-                    # 重试后自愈的瞬时错。末尾 summary 仍给全量汇总（分布 + 列表）。
-                    lo, hi = bundle_height_range(bundle_id)   # 报高度，用户才好直接重跑
-                    print(
-                        f"[backfill] ✗ 高度 [{lo:,}, {hi:,}] 失败: {code}"
-                        + (f" — {message}" if message else ""),
-                        flush=True,
-                    )
-                done += 1
-                if on_progress is not None:
-                    try:
-                        on_progress(done, summary.total, bundle_id, ok)
-                    except Exception:  # noqa: BLE001 —— 进度回调异常不影响回填
-                        pass
     finally:
         # spark staging 目录在全部 task 提交完后即可删（lifecycle 1 天兜底崩溃情形）
         if cleanup is not None:
@@ -544,8 +611,3 @@ def backfill_block_bundles(
                 cleanup()
             except Exception:  # noqa: BLE001 —— 清理失败不影响回填结果，有 lifecycle 兜底
                 pass
-
-    summary.wall_seconds = time.monotonic() - t0
-    summary.failed_bundles.sort()
-    summary.failure_details.sort(key=lambda d: d.bundle_id)
-    return summary
