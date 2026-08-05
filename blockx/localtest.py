@@ -52,8 +52,8 @@ def _row_id_value(row_id: Any):
         return pb2.RowId(string_value=str(row_id))
     if isinstance(row_id, float):
         return pb2.RowId(double_value=row_id)
-    if isinstance(row_id, bytes):
-        return pb2.RowId(bytes_value=row_id)
+    if isinstance(row_id, (bytes, bytearray)):
+        return pb2.RowId(bytes_value=bytes(row_id))
     if isinstance(row_id, str):
         return pb2.RowId(string_value=row_id)
     raise TypeError(f"unsupported row_id type: {type(row_id).__name__}")
