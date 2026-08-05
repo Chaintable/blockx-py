@@ -372,10 +372,18 @@ class BackfillResult:
 
 @dataclass
 class Trigger:
-    """一个触发源：源表 + 要跑的函数 + 位置参数（+ 可选预过滤 operator）。
+    """一个触发源：这张表来了新块，就拿它的行跑这个函数（+ 可选预过滤 operator）。
 
     func 接受 callable / Function / functionId 字符串；或用 code 传源码串
     （二选一，透传给底层 _resolve_func）。
+
+    params 是函数的位置参数，源表行的位置写 `SOURCE_ROW`：
+
+        Trigger(table="chain.trace.op", func="token.trace_to_token_transfer",
+                params=["op", SOURCE_ROW])      # 函数签名 fn(chain_id, record)
+
+    行放第几个由函数自己定，SOURCE_ROW 放对应位置即可。老写法
+    `f"${{{表名}}}"` 仍然有效（SOURCE_ROW 就是它的免手拼版本）。
     """
 
     table: object

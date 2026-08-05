@@ -6,7 +6,7 @@ triggerSources schema（v1.0，对齐 docs/blockx-grpc-tutorial.md 的 task JSON
         func:   Function | str | None,   # 业务函数；Function 内联代码 / 字符串当 functionId / None 留空
         functionId: str,                 # 也可直接传 functionId 跳过 func
         code:   str | None,              # 直接传 source_code 也行
-        params: list,                    # 业务函数额外参数；含 ${chaintable.trace.eth} 之类 placeholder
+        params: list,                    # 业务函数位置参数；源表行的位置放 SOURCE_ROW（见下）
         operator: str | dict,            # filter() 输出的 condition AST（v1 暂不测试，可空）
     }, ...]
 
@@ -32,6 +32,40 @@ import json
 import textwrap
 
 from blockx.function import Function
+
+
+class _SourceRow(str):
+    """`SOURCE_ROW` 的类型：本身是字符串，序列化时被换成 `${源表名}`（见 _expand_source_row）。"""
+
+    __slots__ = ()
+
+    def __repr__(self):
+        return "SOURCE_ROW"
+
+
+# 源表行占位符：放在 params 里表示"这个位置传源表的那一行"。
+# wire 上的写法是 `${源表名}`，但一条 trigger 只有一张源表，表名是冗余的——用户还得写
+# `f"${{{table}}}"`（三层花括号是 f-string 的锅），写错表名也不会报错。所以给个常量：
+#     params=[chain_id, SOURCE_ROW]
+# 位置由用户决定（现有函数有的把行放第一个、有的放第二个），SDK 只做替换不调顺序。
+# 手写 `"${chain.trace.eth}"` 的老写法继续有效，wire 产物完全一致。
+SOURCE_ROW = _SourceRow("${__source_row__}")
+
+
+def _expand_source_row(value, table_name):
+    """把 params 里的 SOURCE_ROW 换成 `${源表名}`（递归进 list/tuple/dict，一般用不到）。"""
+    if isinstance(value, _SourceRow):
+        if not table_name:
+            raise ValueError("SOURCE_ROW 要靠 trigger 的 table 展开成 ${源表名}，"
+                             "但这条 trigger 没有 table")
+        return "${%s}" % table_name
+    if isinstance(value, list):
+        return [_expand_source_row(v, table_name) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_expand_source_row(v, table_name) for v in value)
+    if isinstance(value, dict):
+        return {k: _expand_source_row(v, table_name) for k, v in value.items()}
+    return value
 
 
 def _json_default(o):
@@ -128,7 +162,7 @@ def _trigger_to_dict(t: dict) -> dict:
     entry.update(_resolve_func(t))
     if "code" not in entry:  # 服务端解析需要 code 字段；空 source 也补一个
         entry["code"] = {"sourceCode": ""}
-    entry["params"] = list(t.get("params") or [])
+    entry["params"] = _expand_source_row(list(t.get("params") or []), table_name)
     op = _normalize_operator(t.get("operator"))
     if op is not None:
         entry["operator"] = op
@@ -209,7 +243,12 @@ def _bundle_trigger_to_dict(t: dict) -> dict:
     if "code" in resolved:
         entry["code"] = resolved["code"]
 
-    entry["param"] = list(t.get("params") or t.get("param") or [])
+    # bundle 路径的 entry 里 table 仍在（for_bundle 只是往副本里加了 bundleBucket），
+    # SOURCE_ROW 照样能展开
+    table = t.get("table")
+    table_name = getattr(table, "name", table) if table is not None else ""
+    entry["param"] = _expand_source_row(
+        list(t.get("params") or t.get("param") or []), table_name)
 
     op = _normalize_operator(t.get("operator"))
     if op is not None:
