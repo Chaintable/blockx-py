@@ -40,15 +40,18 @@ def _require_executor_runtime() -> None:
 class Router:
     """Router 能力后端：按参数发现匹配的函数名列表。
 
-    用于在 executor 运行时内根据 contract_id / tx_id 等参数查询
-    平台侧注册的可调用函数。
+    用于在 executor 运行时内根据 chain、contract_id、code_hash、router_id
+    等参数查询平台侧注册的可调用函数。其中 code_hash（selector hash）是
+    当前服务端唯一实际使用的键，缺失时后端直接返回空列表。
     """
 
     def find_functions(self, params: Optional[dict[str, str]] = None) -> list[str]:
         """查询匹配给定参数的函数名列表。
 
         Args:
-            params: 查询参数字典，典型键包括 contract_id、tx_id 等。
+            params: 查询参数字典。约定键：chain、contract_id、code_hash、router_id；
+                其中 code_hash（selector hash）是当前服务端唯一实际使用的键，
+                缺失时后端直接返回空列表。
 
         Returns:
             匹配的函数名列表。
@@ -56,6 +59,8 @@ class Router:
         _require_executor_runtime()
         if params is None:
             params = {}
+        if "code_hash" not in params:
+            raise ValueError("code_hash is required")
         req = _pb2().FindFunctionsRequest()
         for k, v in params.items():
             req.params[k] = v
