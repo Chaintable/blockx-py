@@ -55,6 +55,17 @@ _SPARK_RUNNER_URI = os.environ.get(
 # 所以一个 socket、一个开关即可全切。bundle 这层走 S3/EMR/Glue 三个「操作级」service。
 _PROXY_ENV = "PROXY_SOCKET_PATH"
 
+# gRPC 客户端默认 max_receive_message_length = 4MB，而 proxy(Go server) 的发送上限是默认的
+# ~2GB —— 所以卡的一律是**客户端接收**这一侧。Glue.ResolveDataFiles 的响应是一条条完整
+# S3 路径，条数 = 区间内的 bundle 数（路径约 142B/条），整段预解析 ~29000 个 bundle 就撑破
+# 4MB，回填区间一宽必 RESOURCE_EXHAUSTED；而 _build_prefetch_resolver 会把它吞掉、静默退化
+# 成逐 bundle 解析（N 次全表 PlanFiles，proxy CPU 打满）。与 blockdb-py 同款处理：抬到 64MB。
+_MAX_MSG_BYTES = 64 * 1024 * 1024
+_CHANNEL_OPTIONS = [
+    ("grpc.max_receive_message_length", _MAX_MSG_BYTES),
+    ("grpc.max_send_message_length", _MAX_MSG_BYTES),
+]
+
 
 def split_s3_uri(uri: str):
     """``s3://bucket/key`` -> ``(bucket, key)``。纯函数，无 IO。"""
@@ -237,7 +248,8 @@ class _ProxyIO(BundleIO):
                 glue_pb2_grpc,
             )
             # 文件系统 UDS：unix:<abs-path>（无 authority）
-            self._chan = grpc.insecure_channel(f"unix:{self._sock}")
+            self._chan = grpc.insecure_channel(
+                f"unix:{self._sock}", options=_CHANNEL_OPTIONS)
             self._s3 = s3_pb2_grpc.S3Stub(self._chan)
             self._emr = emr_containers_pb2_grpc.EMRContainersStub(self._chan)
             self._glue = glue_pb2_grpc.GlueStub(self._chan)

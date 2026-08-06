@@ -344,8 +344,15 @@ def _build_prefetch_resolver(config, start_bundle_id, end_bundle_id):
             continue
         try:
             maps[tname] = resolve_bundle_file_map(tname, start_bundle_id, end_bundle_id)
-        except Exception:  # noqa: BLE001 —— 预解析失败不致命：整表回退逐 bundle
+        except Exception as e:  # noqa: BLE001 —— 预解析失败不致命：整表回退逐 bundle
+            # 但**必须说出来**：退化后每个 bundle 各来一次全表 PlanFiles，代价是几百倍，
+            # 且只表现为「慢 + proxy CPU 打满」，不报错——以前这里静默吞，问题查不出来。
             maps[tname] = None
+            print(
+                f"[backfill] ⚠ {tname} 整段预解析失败，退化成逐 bundle 解析"
+                f"（慢几百倍，且会打满 proxy CPU）：{type(e).__name__}: {e}",
+                flush=True,
+            )
 
     def resolver(table_name, number):
         mp = maps.get(table_name)
