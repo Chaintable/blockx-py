@@ -213,3 +213,18 @@ def localtest_channel():
         "LocalTestService has no reachable endpoint outside the BlockX "
         "executor runtime (channel factory not installed)"
     )
+
+
+def router_channel():
+    """Router 的 channel。
+
+    executor 内被工厂拦截（kind 即 backend 字符串）；该服务目前只活在 worker
+    进程内、无独立 endpoint，故工厂未安装时直接 raise。未来独立部署成真 gRPC
+    服务后，这里改走 proxy 路由（_proxy_channel），stub/调用方零改动。
+    """
+    if _channel_factory is not None:
+        return _channel_factory("router")
+    raise RuntimeError(
+        "Router has no reachable endpoint outside the BlockX "
+        "executor runtime (channel factory not installed)"
+    )

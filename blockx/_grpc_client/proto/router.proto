@@ -1,0 +1,17 @@
+syntax = "proto3";
+
+package router.v1;
+
+option go_package = "github.com/chaintable/router/go/gen;routerpb";
+
+service Router {
+  rpc FindFunctions(FindFunctionsRequest) returns (FindFunctionsResponse);
+}
+
+message FindFunctionsRequest {
+  map<string, string> params = 1;
+}
+
+message FindFunctionsResponse {
+  repeated string functions = 1;
+}
