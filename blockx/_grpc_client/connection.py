@@ -5,6 +5,7 @@
 直连 ELB 或内网 endpoint 不再支持；显式传入 addr 参数仅供调试使用。
 """
 
+import asyncio
 import logging
 import os
 import random
@@ -12,6 +13,7 @@ import time
 from functools import lru_cache
 
 import grpc
+from grpc import aio as grpc_aio
 
 _LOG = logging.getLogger(__name__)
 
@@ -172,6 +174,94 @@ def coordinator_channel() -> "grpc.Channel":
 
 def worker_channel() -> "grpc.Channel":
     return _proxy_channel("worker")
+
+
+# ─── asyncio 通道（grpc.aio）──────────────────────────────────────────────────
+# 回填的提交路径走单线程事件循环（见 blockx/_async_engine.py）：一个在飞 task 占一个协程而
+# 不是一个线程，所以并发不再撞容器的线程/pid 额度。这里是给它的一套平行 channel，行为对齐
+# 上面的同步版（同一个 UDS、同样的消息上限、同样的 x-instance-id 和 UNAVAILABLE 重试）。
+#
+# 两点和同步版不一样，都是 grpc.aio 的硬性要求：
+#   1. aio channel 绑定创建它的事件循环，所以缓存键要带上 loop（不能像同步版那样只按地址
+#      lru_cache）——否则换个循环拿到的 channel 是死的；
+#   2. 拦截器是另一套基类（方法是 async 的），下面重写一遍。
+_AIO_CHANNELS = {}
+
+
+def _aio_augment(ccd):
+    """给 metadata 追加 x-instance-id（aio 版 _augment）。"""
+    metadata = grpc_aio.Metadata(*(tuple(ccd.metadata) if ccd.metadata else ()))
+    metadata.add(_INSTANCE_ID_HEADER, _instance_id())
+    return ccd._replace(metadata=metadata)   # ClientCallDetails 是 namedtuple
+
+
+class _AioInstanceIdInterceptor(grpc_aio.UnaryUnaryClientInterceptor,
+                                grpc_aio.UnaryStreamClientInterceptor):
+    async def intercept_unary_unary(self, continuation, client_call_details, request):
+        return await continuation(_aio_augment(client_call_details), request)
+
+    async def intercept_unary_stream(self, continuation, client_call_details, request):
+        return await continuation(_aio_augment(client_call_details), request)
+
+
+class _AioRetryInterceptor(grpc_aio.UnaryUnaryClientInterceptor):
+    """UNAVAILABLE 退避重试（同步 _RetryInterceptor 的 aio 版，参数共用）。
+
+    aio 的 continuation 返回的是 call 对象而不是结果：await 它才知道成败。await 过的 call
+    会把结果/异常缓存住，所以这里 await 完再把同一个 call 交回去，调用方再 await 拿到的是
+    同一份结果（失败则同样再抛一次）。
+    """
+
+    async def intercept_unary_unary(self, continuation, client_call_details, request):
+        call = None
+        for attempt in range(_RETRY_MAX_ATTEMPTS):
+            call = await continuation(client_call_details, request)
+            try:
+                await call
+                return call
+            except grpc_aio.AioRpcError as e:
+                if (e.code() not in _RETRYABLE_STATUS
+                        or attempt == _RETRY_MAX_ATTEMPTS - 1):
+                    return call
+                backoff = _retry_backoff(attempt)
+                _LOG.warning(
+                    "gRPC %s 第 %d/%d 次失败(%s)，%.2fs 后重试: %s",
+                    getattr(client_call_details, "method", "?"),
+                    attempt + 1, _RETRY_MAX_ATTEMPTS, e.code().name,
+                    backoff, e.details(),
+                )
+                await asyncio.sleep(backoff)
+        return call
+
+
+_AIO_INTERCEPTORS = (_AioRetryInterceptor(), _AioInstanceIdInterceptor())
+
+
+def _aio_proxy_channel(service: str):
+    """经 UDS proxy 的 aio channel；按 (事件循环, 地址) 缓存复用。必须在循环内调用。"""
+    pt = proxy_target()
+    if not pt:
+        raise RuntimeError(
+            "PROXY_SOCKET_PATH not set; blockx only supports proxy connections. "
+            "Set PROXY_SOCKET_PATH to the proxy Unix socket path."
+        )
+    _log_route(f"{service}(aio)", pt)
+    key = (id(asyncio.get_running_loop()), pt)
+    chan = _AIO_CHANNELS.get(key)
+    if chan is None:
+        chan = grpc_aio.insecure_channel(
+            pt, options=_CHANNEL_OPTIONS, interceptors=list(_AIO_INTERCEPTORS),
+        )
+        _AIO_CHANNELS[key] = chan
+    return chan
+
+
+def coordinator_channel_async():
+    return _aio_proxy_channel("coord")
+
+
+def worker_channel_async():
+    return _aio_proxy_channel("worker")
 
 
 def sync_invoker_channel() -> "grpc.Channel":
