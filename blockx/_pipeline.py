@@ -420,8 +420,27 @@ class Pipeline:
     Args:
         triggers:     list[Trigger]（或等价 dict）。至少一个。
         target_table: 目标表名（或有 .name 的表对象）。
-        depends:      严格依赖的上游表（只用于 update 的 Aligned 对齐；backfill 不用）。
+        depends:      严格依赖的上游表：不触发函数、也不当入参，但函数会在 worker 里点查它，
+                      所以它没就绪的高度一律不处理。实时段由 Aligned 的 strict_align 把关；
+                      backfill / 补块段和 trigger 源一起纳入高度门槛（见 `_upstream_names`）。
         condition:    可选，仅写 L1 普通表时有意义，透传给 TableUpsertsResultHandler。
+
+    **同一张表可以既在 triggers 又在 depends 里**（下称「两栖」），比如既要拿它的新行触发
+    函数、又要在函数里点查它自己已经处理好的历史行：
+
+        Pipeline(
+            triggers=[Trigger(table="contract.contract_raw.eth", func=...),
+                      Trigger(table="chain.event.eth", func=...)],
+            depends=["contract.contract_raw.eth"],   # 同一张表再写一遍，这是对的
+            target_table="...")
+
+    两个位置的职责不同，写一边不能替代另一边：写进 triggers，它的新块才会产生候选高度、
+    才会参与「每张 trigger 表在这个高度是否都到齐」的判定、yield 出去的 block 也取自它；
+    写进 depends，才会去查它 `_height` 的共识高度、要求该高度确实已经处理完。
+
+    ⚠ 两栖写法要求 **blockdb-py >= v0.1.23**。更早的版本 `Aligned._process` 是
+    `if loose / elif strict`，两栖表的事件只走 loose 那支，它的共识水位永远停在 0，
+    实时段一条都放不出来（表现为静默卡住）。
     """
 
     def __init__(self, triggers=None, target_table=None, depends=None, condition=None):
@@ -445,15 +464,22 @@ class Pipeline:
         return [_table_name(s.get("table")) for s in self._trigger_sources()]
 
     def _upstream_names(self) -> list:
-        """所有**必须就绪**的上游表 = trigger 源 + depends。
+        """所有**必须就绪**的上游表 = trigger 源 + depends（去重、保序）。
 
         depends 不触发函数、也不当入参，但函数会在 worker 里点查它——它没就绪就跑，等于拿
         空/旧数据算出结果、还把该高度标记成已处理，和跨过 source 的洞回填是同一类错误。
         所以凡是"上游到哪了"的判断（backfill 的缺省 end 与区间校验、update 的补块目标、
         实时段的落后判定）都按这个集合取 min，不能只看 trigger 源。
         实时段另有 Aligned strict_align 把关；补块/回填没有那道关，全靠这里。
+
+        去重：两栖表（既 trigger 又 depends，见类 docstring）在两个列表里各出现一次，不去
+        重就要为同一张表多查一次 `_height`——门槛是取 min，查两遍结果也一样，纯浪费 RPC。
         """
-        return self._source_names() + self.depends
+        names = []
+        for n in self._source_names() + self.depends:
+            if n not in names:
+                names.append(n)
+        return names
 
     def _ready_height(self) -> int:
         """所有上游（含 depends）都连续就绪到的最高高度。"""
@@ -711,10 +737,11 @@ class Pipeline:
         from blockdb import Subscribe  # 懒导入
 
         start_at = _now_epoch_minus(lookback_s)
-        print(f"[update][实时] 订阅 {', '.join(self._source_names() + self.depends)}"
+        watched = self._upstream_names()   # 去重后的 trigger + depends（两栖表只订一次）
+        print(f"[update][实时] 订阅 {', '.join(watched)}"
               f"（从 {int(lookback_s // 60)} 分钟前起，重叠窗口幂等兜底），逐块处理中…",
               flush=True)
-        sub = Subscribe(tables=(self._source_names() + self.depends), start_at=start_at)
+        sub = Subscribe(tables=watched, start_at=start_at)
         trigger_sources = self._trigger_sources()
         blocks = self._blocks(sub)   # 生成器，退出时要 close 掉底层订阅 gRPC 流
         n = 0
