@@ -267,7 +267,7 @@ from blockx import callFunction
 | CallConfig | `BlockTableCallConfig` | `CallListCallConfig` |
 | Handler | `BlockWriteHandler`（写 L2）/ `TableUpsertsResultHandler`（写 L1） | `BlockWriteHandler` 或 `ReturnValueResultHandler` |
 | 单 task 触发 | 一个 block | 一段 callList |
-| 并发 | 单流按 block 顺序 | ThreadPool 多 task 并行 |
+| 并发 | 单流按 block 顺序 | 一个 task 一个协程并行（并发上限由后端 slot 决定，客户端不设） |
 
 ---
 

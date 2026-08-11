@@ -4,18 +4,15 @@ P0 范围：trigger 表 = block table，目标表 = block table。
 
 策略（见 docs/block_bundle/block_bundle文档.md SDK 设计）：
   1. 逐 bundle 用 template.for_bundle(n) 实例化 BlockBundleCallConfig + Handler；
-  2. 自管 worker 线程滑动并发提交（见 _map_concurrent；起不到那么多线程会自动降级），
-     每个 bundle 失败重试默认 2 次；
+  2. 一个 bundle 一个协程并发提交（见 blockx/_async_engine.py），每个 bundle 失败重试默认
+     2 次；并发多高由后端还给不给得出 slot 决定，客户端不设上限；
   3. 全部完成后返回 BackfillSummary，汇报失败情况。
 
 Phase 1：bundleBucket 恒指 trigger 表的 S3 副本，不走 spark 预处理；operator 若传则
 原样透传到 config（后端 duckdb-go 处理小规模），阈值/spark 决策见 Phase 2/3。
 """
 
-import os
-import queue
-import sys
-import threading
+import asyncio
 import time
 from collections import Counter
 from contextlib import closing
@@ -23,171 +20,11 @@ from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+from blockx._async_engine import map_submit, run_blocking
 from blockx._bundle import bundle_height_range
 from blockx._task import TaskBuilder
 
-DEFAULT_CONCURRENCY = 10
 DEFAULT_RETRY = 2
-# 两个数别混：MAX_CONCURRENCY 是**显式传值的硬上限**（超了报错），AUTO_CONCURRENCY 是**不传
-# concurrency 时的默认**（pipe.backfill 走这条）。
-# 两者都是【本地线程上限】的策略闸门，**不是 proxy 限制**——后端确认"这不是 proxy api"：小
-# runtime 容器（vCPU=0.25）线程/pid 额度满后再起线程会 `RuntimeError: can't start new thread`。
-#   - 200 = notebook runtime 那边的线程额度本身，也就是真正的天花板，拦在这里报错；
-#   - 128 = 默认不去顶那个天花板，留出真实余量：额度被我们占光后 gRPC 起不了自己的内部线程，
-#     而那种失败【不报错】，只是 RPC 再也不返回（表现为卡死，退避机制没有异常可捕）。并发本来
-#     就受 slot 数封顶（block 集群约 100），128 实际吞吐不受影响。
-# 想跑满 200 就显式传 concurrency=200（自担上面那点风险）；撞到线程上限时 _map_concurrent 会
-# 自动降到起得来的数量、还再退回来几个，不报错也不卡死。
-# 突破 200 用 env BLOCKX_MAX_CONCURRENCY 抬高上限（只抬上限，默认仍是 128；调到 128 以下时
-# 默认跟着降，见下）。
-# 真·拿掉这个上限 = SDK 改 grpc.asyncio 单线程异步（不起线程），不是 proxy 改动。
-MAX_CONCURRENCY = int(os.environ.get("BLOCKX_MAX_CONCURRENCY", "200"))
-AUTO_CONCURRENCY = min(128, MAX_CONCURRENCY)   # env 调低于 128 时默认跟着降
-
-
-STALL_WARN_S = 300       # 多久没有新完成就打一次诊断（卡住时不能一声不吭）
-
-_degraded_seen = set()          # 已提示过的 (label, 实际并发)，避免每小批重复刷屏
-_degraded_lock = threading.Lock()
-
-
-def _stall_report(label, done, total, workers):
-    """长时间没有新完成时，把各线程当前卡在哪儿摊出来（卡死不能一声不吭）。"""
-    import traceback
-
-    print(f"[{label}] ⚠ 已 {_fmt_duration(STALL_WARN_S)} 没有新的完成"
-          f"（已完成 {done}/{total}，worker 线程 {workers} 个）。各线程当前位置：", flush=True)
-    frames = sys._current_frames()
-    spots = Counter()
-    me = threading.get_ident()
-    for t in threading.enumerate():
-        frame = frames.get(t.ident)
-        if frame is None or t.ident == me:   # 别把"正在打诊断的自己"也算进去
-            continue
-        top = traceback.extract_stack(frame)[-1]
-        spots[f"{os.path.basename(top.filename)}:{top.lineno} {top.name}"] += 1
-    for spot, n in spots.most_common(8):
-        print(f"[{label}]   {n} 个线程 @ {spot}", flush=True)
-
-
-def _warn_degraded(label, want, got):
-    """线程起不够时提示一次（同一 label + 同一降级结果只说一遍）。
-
-    调用方按小批循环调用 _map_concurrent（尾巴 block 每 300 块一批），逐批打会刷屏；
-    但降到更低时值得再说一次，所以按结果去重而不是只说一次。
-    """
-    key = (label, got)
-    with _degraded_lock:
-        if key in _degraded_seen:
-            return
-        _degraded_seen.add(key)
-    print(f"[{label}] 提示：运行环境能起的线程有限，同时处理数从 {want} 降到 {got}"
-          f"（结果不受影响，只是慢一些）", flush=True)
-
-
-def _map_concurrent(items, fn, concurrency, *, label="task"):
-    """并发跑 `fn(item)`，按【完成顺序】yield 结果；线程起不够就用起得来的，绝不报错/卡死。
-
-    为什么不用 ThreadPoolExecutor（这是踩过的坑）：
-      1. `submit()` 是**先把任务塞进队列、再起线程**，起线程失败（小容器 pids.max 满→
-         `RuntimeError: can't start new thread`）时，前面已提交的任务全在队列里；
-      2. 池里的线程**非 daemon**，`shutdown(wait=False)` 也不取消队列里的任务，解释器退出时
-         atexit 会 join 它们 → 进程卡死等所有排队 task 跑完（单 task 上限 8h）。
-    这里自己管线程：先起线程再喂活，起不动就少起几个（最少 0 个 = 主线程串行），
-    线程全是 daemon，提前退出时清空待办队列，卡死没有可乘之机。
-
-    另有两处保命设计（都是为了那种**不报错**的卡死，退避机制对它无能为力）：
-      - 第一件活儿在主线程跑完再铺开 worker：让 gRPC 的连接和它自己的内部线程在线程额度
-        还宽裕时建好；否则 worker 先把额度占满，gRPC 起不了内部线程，RPC 静静地转不动；
-      - 真撞到上限时从上限**退回来几个**线程，不把额度占到一个不剩（见下面 hit_ceiling）。
-
-    调用方 break / 抛异常时请用 contextlib.closing 包住本生成器，确保走到清理逻辑。
-    """
-    items = list(items)
-    if not items:
-        return
-
-    if int(concurrency) <= 1:   # 串行：不起线程也不排队，直接在主线程跑（block 路径的默认）
-        for it in items:
-            yield fn(it)
-        return
-
-    # 先在主线程把第一件活儿跑完：让 gRPC 的连接和它自己的内部线程在 pid 还宽裕时建好。
-    # 否则 worker 线程先把 pid 占满，gRPC 起不了内部线程，RPC 会静静地转不动（没有报错可退避）。
-    yield fn(items[0])
-    items = items[1:]
-    if not items:
-        return
-
-    todo = queue.Queue()
-    for it in items:
-        todo.put(it)
-    out = queue.Queue()
-    stop = threading.Event()
-
-    retire = threading.Semaphore(0)  # 点名让几个 worker 提前收工（给 gRPC 腾出线程额度）
-
-    def _worker():
-        while not stop.is_set():
-            if retire.acquire(blocking=False):
-                return  # 被点名退休：干完手上的就走，把线程额度让出来
-            try:
-                it = todo.get_nowait()
-            except queue.Empty:
-                return
-            try:
-                out.put((True, fn(it)))
-            except BaseException as e:  # noqa: BLE001 —— fn 内部已兜常规异常；这里兜死角
-                out.put((False, e))     # 交回主线程抛，别让 worker 静默死掉
-
-    # 活儿比并发少时按活儿数起，别为 2 个 bundle 起 200 个线程（白占额度、更容易撞上限）
-    want = max(1, min(int(concurrency), len(items)))
-    threads = []
-    hit_ceiling = False
-    for _ in range(want):
-        if todo.empty():
-            break  # 活儿已经被前面的线程抢完了，别再白起（少占一个是一个）
-        t = threading.Thread(target=_worker, name=f"blockx-{label}", daemon=True)
-        try:
-            t.start()
-        except RuntimeError:
-            hit_ceiling = True  # 撞到本地线程/PID 上限：就用已经起来的这些，不往上报
-            break
-        threads.append(t)
-
-    if hit_ceiling:
-        # **别站在悬崖边上**：刚才是一路起到起不动为止，此刻线程额度已被我们占光，而 gRPC
-        # 自己也要起内部线程（poller/callback）——它起不来时【不会报错】，只是 RPC 再也不返回，
-        # 于是表现为"卡住"，退避机制根本没有异常可捕。所以从上限退回来几个，留出余量。
-        margin = min(max(1, len(threads) // 8), 8, max(0, len(threads) - 1))
-        for _ in range(margin):
-            retire.release()
-        _warn_degraded(label, want, len(threads) - margin or 1)  # 0 个 = 主线程自己跑
-
-    try:
-        if not threads:  # 一个线程都起不来 → 主线程串行跑完，慢但能出结果
-            for it in items:
-                yield fn(it)
-            return
-        for done in range(len(items)):
-            while True:
-                try:  # 带超时地等：卡住时打诊断而不是无声无息地挂着
-                    ok, payload = out.get(timeout=STALL_WARN_S)
-                    break
-                except queue.Empty:
-                    _stall_report(label, done, len(items), len(threads))
-            if not ok:
-                raise payload
-            yield payload
-    finally:
-        stop.set()
-        while True:  # 清空待办：调用方提前 break / 出错时，让 worker 尽快收工
-            try:
-                todo.get_nowait()
-            except queue.Empty:
-                break
-        for t in threads:
-            t.join(timeout=0.1)  # 在途 task 不等；daemon 线程不挡解释器退出
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -374,23 +211,23 @@ def _written_rows(result) -> int:
     return 0
 
 
-def _run_one(bundle_id, config, handler, resolver, retry, timeout):
+async def _run_one(bundle_id, config, handler, resolver, retry, timeout, gate):
     """解析 + 提交单个 bundle，失败重试至多 retry 次。返回 (bundle_id, ok, code, msg, written)。
 
     每次尝试：config.for_bundle(n) 经 resolver 把 trigger 表解析成该 bundle 的具体
     parquet 文件路径（iceberg），再重建 Task（拿新 task_id）submit，避免重试复用同一 id。
-    解析放进 worker 线程，让多 bundle 的 iceberg 解析也并发。
+    解析是同步阻塞的（没命中预解析时要现连 Glue），丢进线程池，别卡住事件循环。
     """
     last_code = "UNKNOWN"
     last_message = ""
     for _ in range(retry + 1):
         try:
-            call_config = config.for_bundle(bundle_id, resolver=resolver)
+            call_config = await run_blocking(config.for_bundle, bundle_id, resolver)
             result_handler = handler.for_bundle(bundle_id)
             task = TaskBuilder.build(call_config=call_config, handler=result_handler)
-            # 集群由 Task.submit 按 config/handler 类型自动判定（BlockBundleCallConfig →
-            # bundle 集群）；不显式传 cluster，见 blockx/_task.py _route_cluster。
-            result = task.submit(timeout=timeout)
+            # 集群由 Task.submit_async 按 config/handler 类型自动判定（BlockBundleCallConfig
+            # → bundle 集群）；不显式传 cluster，见 blockx/_task.py _route_cluster。
+            result = await task.submit_async(timeout=timeout, gate=gate)
             if bool(result.task_result.success):
                 return (bundle_id, True, None, "", _written_rows(result))
             last_code = getattr(result.task_result, "failure_code", "") or "UNKNOWN"
@@ -399,6 +236,8 @@ def _run_one(bundle_id, config, handler, resolver, retry, timeout):
                 or getattr(result.task_result, "message", "")
                 or ""
             )
+        except asyncio.CancelledError:   # 整段中止时别当成"这个 bundle 失败了"去重试
+            raise
         except Exception as e:  # noqa: BLE001 —— 解析/提交任意异常都计入失败码，继续重试
             last_code = f"EXC:{type(e).__name__}"
             last_message = str(e)
@@ -406,18 +245,12 @@ def _run_one(bundle_id, config, handler, resolver, retry, timeout):
 
 
 def _check_concurrency(concurrency):
-    """None → 自适应默认（AUTO_CONCURRENCY）；越界报错。返回归一化后的值。"""
+    """None → 不设上限（真实并发由后端 slot 反压决定）；<1 报错。返回归一化后的值。"""
     if concurrency is None:
-        concurrency = AUTO_CONCURRENCY  # 自适应默认：留余量的 128，靠 reserve 抢 slot 反压
+        return None
+    concurrency = int(concurrency)
     if concurrency < 1:
         raise ValueError(f"concurrency 必须 >= 1，收到 {concurrency}")
-    if concurrency > MAX_CONCURRENCY:
-        raise ValueError(
-            f"concurrency={concurrency} 超过本地线程上限 {MAX_CONCURRENCY}（这不是 proxy 限制："
-            f"runtime 容器的线程/pid 额度就在这儿，再多起线程会 RuntimeError: can't start new "
-            f"thread，且额度被占光后 gRPC 起不了内部线程 → RPC 静默不返回）。请降到 <= "
-            f"{MAX_CONCURRENCY}，或用 env BLOCKX_MAX_CONCURRENCY 放开（自担风险）。"
-        )
     return concurrency
 
 
@@ -461,22 +294,22 @@ def run_bundle_ids(
 
     first = bundle_ids[0] if bundle_ids else None
 
-    def _one(n):
+    async def _one(n, gate):
         # 第一个单元是"试跑"：它挂了就整段中止（abort_if_first_fails），所以不能被一次瞬时
         # 抖动误判成配置错误 —— 哪怕调用方传了 retry=0（失败留到最后统一重试），它也照旧
-        # 当场重试。_map_concurrent 先在主线程跑第一件活儿，这里的 n == first 就是那一件。
+        # 当场重试。map_submit 先把第一件活儿单独跑完，这里的 n == first 就是那一件。
         r = max(retry, DEFAULT_RETRY) if (abort_if_first_fails and n == first) else retry
-        return _run_one(n, config, handler, resolver, r, timeout)
+        return await _run_one(n, config, handler, resolver, r, timeout, gate)
 
-    # 并发跑：线程起不够（小容器 pids.max）会自动降级，不报错、不卡死（见 _map_concurrent）
-    runs = _map_concurrent(bundle_ids, _one, concurrency, label="backfill")
+    # 并发跑：一个 bundle 一个协程，不占线程；能同时跑多少由后端还给不给得出 slot 决定
+    runs = map_submit(bundle_ids, _one, concurrency=concurrency, label="backfill")
     with closing(runs):
         done = 0
         for bundle_id, ok, code, message, written in runs:
             if not ok and done == 0 and abort_if_first_fails and len(bundle_ids) > 1:
                 # 第一个就挂 = 多半是配置问题（函数不存在 / target 不可写 / 参数不对），
-                # 后面几百上千个只会撞同一堵墙。_map_concurrent 是先在主线程跑第一件活儿
-                # 再铺开的，所以此刻其余的还没提交，停在这里代价最小。
+                # 后面几百上千个只会撞同一堵墙。map_submit 是先把第一件活儿单独跑完再铺开
+                # 其余的，所以此刻其余的还没提交，停在这里代价最小。
                 raise RuntimeError(
                     f"第一个 bundle（{bundle_id}）就失败了：{code}"
                     + (f" — {message}" if message else "")
@@ -492,8 +325,8 @@ def run_bundle_ids(
                 summary.failed_bundles.append(bundle_id)
                 summary.failure_codes[code] += 1
                 summary.failure_details.append(BackfillFailure(bundle_id, code, message))
-                # 失败当场打出来，别让用户等整批跑完才知道哪挂了。主线程内单点打印，不会
-                # 和 worker 线程交错。末尾 summary 仍给全量汇总（分布 + 列表）。
+                # 失败当场打出来，别让用户等整批跑完才知道哪挂了。结果是经队列回到调用
+                # 线程后单点打印的，不会交错。末尾 summary 仍给全量汇总（分布 + 列表）。
                 lo, hi = bundle_height_range(bundle_id)   # 报高度，用户才好直接重跑
                 print(
                     f"[backfill] ✗ 高度 [{lo:,}, {hi:,}] 失败: {code}"
@@ -537,13 +370,13 @@ def backfill_block_bundles(
         start_bundle_id / end_bundle_id: bundle 区间，闭区间。
         config:  BlockBundleCallConfigTemplate（无 number），逐 bundle for_bundle(n)。
         handler: BlockBundleWriteResultHandlerTemplate（无 number），逐 bundle for_bundle(n)。
-        concurrency: 【DEPRECATED，将来去掉】in-flight task 上限。默认 None = 自适应：开到
-                  AUTO_CONCURRENCY（=128，给线程额度留余量的默认），靠 reserve 抢 slot 反压——
-                  抢不到（slot 占满/RESOURCE_EXHAUSTED）就**无限退避**、不失败——真实并发自动落到
-                  "当前可用 slot 数"。不需要、也不该由用户设。显式传值仍生效，最高可到
-                  MAX_CONCURRENCY（=200 天花板，即容器线程额度本身），超了报错。
-                  天花板暂不能真去掉：撞到本地线程/PID 上限时自动降到起得来的线程数（不报错、不卡死）；真去掉
-                  需 SDK 改 grpc.asyncio 单线程异步（去线程模型），非 proxy 改动。
+        concurrency: 【DEPRECATED，将来去掉】in-flight task 上限。**默认 None = 不设上限**：
+                  一个 bundle 一个协程（不占线程），抢不到 slot（占满 / RESOURCE_EXHAUSTED）
+                  就**无限退避**、不失败 —— 于是真实并发自动等于"后端此刻给得出的 slot 数"，
+                  后端扩缩容就跟着涨落，不需要、也不该由用户设。
+                  以前那个 200 天花板是**客户端线程/pid 额度**（一个在飞 task 一个线程），
+                  改协程后不存在了，所以上限一并去掉。显式传值仍生效（当同时在飞的软上限），
+                  但只会把你限得比后端能给的更少。
         retry:   单 bundle **当场**重试次数（默认 2，即最多尝试 3 次）。`pipe.backfill` 传 0
                   —— 它不在中途重试，而是整段跑完后把失败的统一扫两轮（见 Pipeline.backfill）。
         retry_later: 只影响提示措辞，见 run_bundle_ids。

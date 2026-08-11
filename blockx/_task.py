@@ -196,10 +196,30 @@ class Task:
             use_watch=use_watch,
             cluster=target_cluster,
         )
-        plugin_name = (self.handler.to_proto_type()
-                       if self.handler is not None
-                       else _HANDLER_PLUGIN_NAME)
-        return _parse_response(resp, plugin_name)
+        return _parse_response(resp, self._plugin_name())
+
+    async def submit_async(self, timeout: Optional[float] = None,
+                           cluster: Optional[str] = None,
+                           gate=None) -> TaskResult:
+        """submit 的异步版（回填批量提交走这条；见 blockx/_async_engine.py）。
+
+        语义与 submit 完全一致，只是不占线程：一个在飞 task 占一个协程。
+
+        gate: 只给「抢 slot」限流/记数的闸门（SlotGate），None = 不限。抢到 slot 之后的
+              等待不占闸门，所以在飞数量自然等于后端此刻给得出的 slot 数。
+        """
+        dto = self._to_dto()
+        target_cluster = (cluster if cluster is not None
+                          else _route_cluster(self.call_config))
+        resp = await _client.submit_and_wait_async(
+            dto, timeout=timeout, cluster=target_cluster, gate=gate,
+        )
+        return _parse_response(resp, self._plugin_name())
+
+    def _plugin_name(self) -> str:
+        return (self.handler.to_proto_type()
+                if self.handler is not None
+                else _HANDLER_PLUGIN_NAME)
 
 
 class TaskBuilder:
