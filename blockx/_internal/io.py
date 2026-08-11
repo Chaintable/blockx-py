@@ -389,15 +389,28 @@ def resolve_bundle_file(table_name: str, bundle_number: int) -> str:
 # 整段预解析的分批粒度（每批最多几个 bundle）。
 #
 # Glue.ResolveDataFiles 的响应是一条条完整 S3 路径，条数 = 该批的 bundle 数，**响应大小由
-# 客户端要多宽的区间说了算**。链路上每一跳都有 gRPC 单条消息上限：SDK 侧收发已抬到 64MB
-# （_CHANNEL_OPTIONS），但 proxy 转发去上游 glue 的那一跳（emulator proxy/egress/glue/
-# client.go）没设，吃 Go 客户端默认的 4MB —— 一段要宽了就 RESOURCE_EXHAUSTED，回填整表退化
-# 成逐 bundle 解析（慢几百倍 + 打满 proxy CPU）。
+# 客户端要多宽的区间说了算**。而服务端的**成本与区间宽窄无关**（每次都是 LoadTable + 全表
+# PlanFiles，把 47MB manifest 整个翻一遍），所以一批取得越宽，同一次回填要翻的遍数就越少。
+# 批大小唯一的约束就是响应别撑爆链路上的 gRPC 消息上限。
 #
-# 所以不赌上限有多大，自己分批把每批响应压小：prod 实测路径约 145B/条，1 万条 ≈ 1.5MB，对
-# 4MB 有 2.7x 余量。别贴着上限取：145B 不是常量（表名更长、S3 前缀更深都会涨），2 万条在
-# 200B/条时正好顶满 4MB。代价只是调用次数从 1 变 ceil(N/1万)——每次 ~1.5s，相对整段回填可忽略。
-_RESOLVE_CHUNK_BUNDLES = 10_000
+# 这个数原本是 10_000，按 4MB 倒推的（prod 实测路径约 145B/条 → 1.45MB，2.7x 余量）：当时
+# proxy 转发去上游 glue 那一跳（emulator proxy/egress/glue/client.go）没设上限，吃 Go 默认的
+# 4MB。该跳已在 emulator 06df442 抬到 64MB（proxy/egress/interceptor.go），SDK 侧收发也是
+# 64MB（_CHANNEL_OPTIONS），约束没了 —— 10 万条 ≈ 14.5MB，对 64MB 仍有 4.4x 余量，而 op 链
+# 全链才 15.5 万个 bundle，于是整条链的回填从 16 次翻账降到 2 次。
+#
+# 别贴着上限取：145B 不是常量（表名更长、S3 前缀更深都会涨）。
+#
+# 线上 proxy 未必都带了 06df442，所以不赌：撞上限（RESOURCE_EXHAUSTED）就把批大小减半重试，
+# 见 resolve_bundle_file_map。老 proxy 上多花几次探测，之后进程内沿用降下来的值；不会像以前
+# 那样整表退化成逐 bundle。
+_RESOLVE_CHUNK_BUNDLES = 100_000
+
+# 减半重试的下限：再小就不如认命（每批 2500 条 ≈ 0.36MB，比原来的 4MB 预算还保守一截）。
+_MIN_RESOLVE_CHUNK_BUNDLES = 2_500
+
+# 进程内实际生效的批大小。撞上限会自降，降下来之后同进程后续批次沿用，不再重复探测。
+_resolve_chunk_bundles = _RESOLVE_CHUNK_BUNDLES
 
 # data 文件物理路径里的 bundle 分区目录：.../bundle=<N>/bundle-data-*.parquet。
 # 表在 iceberg 视角是 unpartitioned（按 block_height 统计裁剪），但写入布局仍把每个
@@ -488,8 +501,38 @@ def _resolve_with_archive_fallback(table_name: str, lo: int, hi: int) -> str:
     return resolved
 
 
-def resolve_bundle_file_map(table_name: str, start_bundle: int, end_bundle: int) -> dict:
-    """解析 [start_bundle, end_bundle] 全区间的 {bundle_number: file_path} 映射。
+def resolve_chunk_count(start_bundle: int, end_bundle: int) -> int:
+    """整段预解析 [start, end] 要几次 ResolveDataFiles（每张 trigger 表）。
+
+    调用方拿它跟「逐 bundle 各解析一次」的次数比大小：两者**单次成本相同**（都是一趟
+    LoadTable+PlanFiles，与区间宽窄无关），所以谁的次数少谁划算。整段连续回填时预解析小
+    几个数量级；但对零散的少数几个 bundle（收尾重试），跨度仍是整段，预解析反而更贵。
+
+    按进程内当前生效的批大小算（撞过上限自降后会变大），估的是接下来真要发几次。
+    """
+    span = end_bundle - start_bundle + 1
+    if span <= 0:
+        return 0
+    return -(-span // _resolve_chunk_bundles)
+
+
+def _is_msg_too_large(e) -> bool:
+    """响应撑爆了链路上某一跳的 gRPC 单条消息上限（= 这批取得太宽）。
+
+    只认状态码。RESOURCE_EXHAUSTED 偶尔也用来表示服务端限流，误判的代价只是批取小一点，
+    无害；而漏判的代价是整表退化成逐 bundle，几百倍。
+    """
+    code = getattr(e, "code", None)
+    if not callable(code):
+        return False
+    try:
+        return getattr(code(), "name", None) == "RESOURCE_EXHAUSTED"
+    except Exception:  # noqa: BLE001 —— 拿不到状态码就当不是
+        return False
+
+
+def resolve_bundle_file_map(table_name: str, start_bundle: int, end_bundle: int):
+    """解析 [start_bundle, end_bundle] 全区间，返回 ({bundle_number: file_path}, complete)。
 
     对逐 bundle 各调一次 resolve 的替代：一次 resolve_data_files 拿回一大段的所有 live
     文件，再按路径里的 bundle=N 分桶。proxy 侧 Glue.ResolveDataFiles 对大 trigger 表每次都要
@@ -497,28 +540,57 @@ def resolve_bundle_file_map(table_name: str, start_bundle: int, end_bundle: int)
     bundle 的解析从 N×1.5s 降到 ceil(N/_RESOLVE_CHUNK_BUNDLES)×1.5s。
 
     区间按 _RESOLVE_CHUNK_BUNDLES 分批解析（见该常量），各批结果合并；bundle 号在批之间不重
-    叠，合并不会互相覆盖。
+    叠，合并不会互相覆盖。某一批把链路上的 gRPC 消息上限撑爆时，批大小减半重来这一批，降下来
+    的值同进程后续沿用 —— 于是批大小可以按"新 proxy 的 64MB"来定，老 proxy 上也只是多探测
+    几次，不会像以前那样整表退化成逐 bundle。
 
-    返回的 map 只含解析到 bundle= 目录、且高度落在 [start, end] 内的文件。路径不含 bundle=
-    （非该布局）或某 bundle 无文件的，不进 map —— 调用方对未命中项回退逐 bundle 权威解析，
-    正确性与逐 bundle 完全一致（空 bundle → NO_BUNDLE_FILE）。
+    返回的 map 只含解析到 bundle= 目录、且高度落在 [start, end] 内的文件。
+
+    第二个返回值 complete 说的是**未命中该怎么解释**：
+      True  —— 这一整段是在 bundle=N/ 布局下权威扫过的，map 里没有的 bundle 就是空 bundle，
+               调用方直接当 NO_BUNDLE_FILE，别再逐 bundle 问一遍。稀疏表、或回填区间超出该表
+               已有高度时，未命中才是常态，逐个回头问等于把整段解析退化回 N 次全表 PlanFiles。
+      False —— 布局存疑：扫到的文件不在 bundle=N/ 目录下（state 快照），又没有 ._archive
+               派生表可回退。此时未命中项必须交回逐 bundle 权威解析，由它给出与
+               _resolve_with_archive_fallback 一致的结论（多半是报错）。
 
     与 resolve_bundle_file 同一套原表名→._archive 回退：原表名整段无 bundle= 命中（state
-    快照 / 解析报错）时改解析 archive 派生表；两者都不可用时返回空 map 或抛错，逐 bundle
-    兜底路径会给出与 _resolve_with_archive_fallback 一致的权威结果。第一批解析完就把有效表名
-    记进 _effective_table_cache，后续批次只解析一个名字，不重复双查。
+    快照 / 解析报错）时改解析 archive 派生表；两者都不可用时返回空 map 或抛错。第一批解析完
+    就把有效表名记进 _effective_table_cache，后续批次只解析一个名字，不重复双查。
     """
+    global _resolve_chunk_bundles
     result = {}
+    complete = True
     lo_b = start_bundle
     while lo_b <= end_bundle:
-        hi_b = min(lo_b + _RESOLVE_CHUNK_BUNDLES - 1, end_bundle)
-        result.update(_resolve_bundle_file_map_chunk(table_name, lo_b, hi_b))
+        hi_b = min(lo_b + _resolve_chunk_bundles - 1, end_bundle)
+        try:
+            chunk, chunk_complete = _resolve_bundle_file_map_chunk(table_name, lo_b, hi_b)
+        except Exception as e:  # noqa: BLE001 —— 只接「这批太宽」，其余原样抛
+            if (not _is_msg_too_large(e)
+                    or _resolve_chunk_bundles <= _MIN_RESOLVE_CHUNK_BUNDLES):
+                raise
+            _resolve_chunk_bundles = max(
+                _resolve_chunk_bundles // 2, _MIN_RESOLVE_CHUNK_BUNDLES
+            )
+            print(
+                f"[backfill] ⚠ 预解析响应撑爆链路上的 gRPC 消息上限，批大小降到 "
+                f"{_resolve_chunk_bundles:,} 个 bundle 重试"
+                f"（多半是 proxy 还没带 emulator 06df442 的 64MB egress 上限）",
+                flush=True,
+            )
+            continue    # lo_b 不动，用新批大小重来这一批
+        result.update(chunk)
+        complete = complete and chunk_complete
         lo_b = hi_b + 1
-    return result
+    return result, complete
 
 
-def _resolve_bundle_file_map_chunk(table_name: str, start_bundle: int, end_bundle: int) -> dict:
-    """resolve_bundle_file_map 的单批实现：一次 resolve_data_files + 按 bundle= 分桶。"""
+def _resolve_bundle_file_map_chunk(table_name: str, start_bundle: int, end_bundle: int):
+    """resolve_bundle_file_map 的单批实现：一次 resolve_data_files + 按 bundle= 分桶。
+
+    返回 (map, complete)，complete 的含义见 resolve_bundle_file_map。
+    """
     from blockx._bundle import bundle_height_range
     lo, _ = bundle_height_range(start_bundle)
     _, hi = bundle_height_range(end_bundle)
@@ -526,6 +598,8 @@ def _resolve_bundle_file_map_chunk(table_name: str, start_bundle: int, end_bundl
 
     effective = _effective_table_cache.get(table_name)
     if effective is not None:
+        # 有效表名已有结构性证据（原名命中过 bundle= / archive 派生表存在），这一段扫出
+        # 什么就是什么：没扫到的 bundle 就是空 bundle，不必再逐个回头问。
         files = io.resolve_data_files(effective, lo, hi)
         return _bundle_map_from_files(effective, files, start_bundle, end_bundle)
 
@@ -534,10 +608,12 @@ def _resolve_bundle_file_map_chunk(table_name: str, start_bundle: int, end_bundl
         base_err = None
     except Exception as e:  # noqa: BLE001 —— 记下来试 archive
         files, base_err = None, e
-    result = _bundle_map_from_files(table_name, files or [], start_bundle, end_bundle)
+    result, layout_ok = _bundle_map_from_files(
+        table_name, files or [], start_bundle, end_bundle
+    )
     if result:
         _effective_table_cache[table_name] = table_name
-        return result
+        return result, layout_ok
 
     if base_err is not None and _is_transport_error(base_err):
         raise base_err
@@ -545,16 +621,19 @@ def _resolve_bundle_file_map_chunk(table_name: str, start_bundle: int, end_bundl
     if table_name.endswith(_ARCHIVE_SUFFIX):
         if base_err is not None:
             raise base_err
-        return {}
+        # 就是 archive 表本身，没有再上一层派生表可回退：空即是空
+        return {}, layout_ok
 
     archive = table_name + _ARCHIVE_SUFFIX
     try:
         archive_files = io.resolve_data_files(archive, lo, hi)
     except Exception as arch_err:  # noqa: BLE001
         if base_err is None:
-            # 原表名可读但整段无 bundle= 命中且无 archive 派生表（event 空区间 /
-            # 非常规布局）→ 空 map，逐 bundle 兜底给权威结论
-            return {}
+            # 原表名可读、整段无 bundle= 命中，又没有 archive 派生表。两种情形靠 layout_ok
+            # 分开：一个文件都没扫到 → 区间真空，是权威结论（complete 保持 True，未命中
+            # 直接当空 bundle）；扫到了文件但不在 bundle=N/ 目录 → 布局存疑
+            # （layout_ok=False），交回逐 bundle 兜底给权威结论。
+            return {}, layout_ok
         raise RuntimeError(
             f"{table_name} 原表名与 {archive} 都解析失败；"
             f"原表名: {base_err}；archive: {arch_err}"
@@ -564,13 +643,20 @@ def _resolve_bundle_file_map_chunk(table_name: str, start_bundle: int, end_bundl
     return _bundle_map_from_files(archive, archive_files, start_bundle, end_bundle)
 
 
-def _bundle_map_from_files(table_name, files, start_bundle, end_bundle) -> dict:
-    """按路径里的 bundle=N 把文件列表分桶成 {bundle: file}；重复命中同 bundle 抛错。"""
+def _bundle_map_from_files(table_name, files, start_bundle, end_bundle):
+    """按路径里的 bundle=N 把文件列表分桶成 {bundle: file}；重复命中同 bundle 抛错。
+
+    返回 (map, layout_ok)。layout_ok=False 表示扫到的文件里有不在 bundle=N/ 目录下的
+    （非该布局），这一段的「未命中」就不能当空 bundle 看 —— 见 resolve_bundle_file_map 的
+    complete。落在 [start, end] 之外的 bundle= 文件是区间边界的正常富余项，不影响 layout_ok。
+    """
     result = {}
+    layout_ok = True
     for f in files:
         mo = _BUNDLE_DIR_RE.search(f)
         if mo is None:
-            continue  # 非 bundle=N/ 布局 → 交回逐 bundle 兜底
+            layout_ok = False  # 非 bundle=N/ 布局 → 交回逐 bundle 兜底
+            continue
         n = int(mo.group(1))
         if not (start_bundle <= n <= end_bundle):
             continue  # 区间边界文件的富余项，忽略
@@ -580,4 +666,4 @@ def _bundle_map_from_files(table_name, files, start_bundle, end_bundle) -> dict:
                 f"{result[n]} / {f}"
             )
         result[n] = f
-    return result
+    return result, layout_ok
