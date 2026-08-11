@@ -22,7 +22,7 @@ from typing import List, Optional
 
 from blockx._async_engine import map_submit, run_blocking
 from blockx._bundle import bundle_height_range
-from blockx._task import TaskBuilder
+from blockx._task import BLOCK_ONLY_HANDLERS, TaskBuilder, handler_proto_type
 
 DEFAULT_RETRY = 2
 
@@ -244,6 +244,21 @@ async def _run_one(bundle_id, config, handler, resolver, retry, timeout, gate):
     return (bundle_id, False, last_code, last_message, 0)
 
 
+def _check_handler(handler):
+    """回填固定跑在 bundle 集群，handler 必须是那边注册了的；不是就当场报错。
+
+    否则要等 task 把一个 bundle 的 call 全算完，才在 writer 阶段收到 plugin not found，
+    几百上千个 bundle 一起白烧。回填也不该用 ReturnValue —— 结果只回到客户端不落库。
+    """
+    handler_type = handler_proto_type(handler)
+    if handler_type in BLOCK_ONLY_HANDLERS:
+        raise ValueError(
+            f"回填走 bundle 集群，不支持 {handler_type}（该集群的 worker 没注册这个 plugin）。"
+            "回填请传写表 handler（BlockBundleWriteResultHandler / TableUpsertsResultHandler）；"
+            "只想把结果取回客户端就别用回填，直接 TaskBuilder.build(...).submit() 单发 task。"
+        )
+
+
 def _check_concurrency(concurrency):
     """None → 不设上限（真实并发由后端 slot 反压决定）；<1 报错。返回归一化后的值。"""
     if concurrency is None:
@@ -278,6 +293,7 @@ def run_bundle_ids(
                      "稍后统一重试"，免得用户看到 ✗ 以为已经定案。
     """
     bundle_ids = list(bundle_ids)
+    _check_handler(handler)
     concurrency = _check_concurrency(concurrency)
     on_progress = _DefaultProgress() if progress is None else progress
 
@@ -415,6 +431,8 @@ def backfill_block_bundles(
         raise ValueError(
             f"end_bundle_id({end_bundle_id}) < start_bundle_id({start_bundle_id})"
         )
+    # handler 在 spark 预过滤之前就查——别为一个注定跑不成的回填先提交一个 EMR job
+    _check_handler(handler)
     concurrency = _check_concurrency(concurrency)
     bundle_count = end_bundle_id - start_bundle_id + 1
     # Phase 2 决策：显式 use_spark=True + 有 operator → spark 预过滤，结果换进 config/resolver。

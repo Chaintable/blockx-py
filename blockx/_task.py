@@ -110,20 +110,36 @@ def _parse_response(resp, handler_plugin_name: str) -> TaskResult:
     )
 
 
-def _route_cluster(call_config) -> str:
-    """按 task 的 config 类型判断落哪个后端集群（block / bundle）。
+# bundle 集群的 worker 只注册了 BlockBundleWrite / TableUpserts 两个 plugin（见 blockx
+# cmd/bundle_worker/main.go 的 profile 白名单），ReturnValue 只有 block 集群有。
+BLOCK_ONLY_HANDLERS = frozenset({"ReturnValueResultHandler"})
+
+
+def handler_proto_type(handler) -> str:
+    """handler 的 resultHandler.type；handler 为 None 或模板类（无 to_proto_type）返回 ""。"""
+    to_proto_type = getattr(handler, "to_proto_type", None)
+    return to_proto_type() if to_proto_type is not None else ""
+
+
+def _route_cluster(call_config, handler=None) -> str:
+    """按 task 的 handler / config 类型判断落哪个后端集群（block / bundle）。
 
     blockx 有两套 coordinator：block（原集群，实时 / 单块）与 bundle（backfill 集群，独立
     部署）；proxy 按 gRPC method path 分流（见 blockx/_grpc_client/blockx/task.py 的
-    CLUSTER_*）。**只有实时单块（BlockTableCallConfig）走 block，其余一律 bundle**：
+    CLUSTER_*）。
 
+    **handler 先判**：bundle 集群的 worker 只注册了写表那两个 plugin，
+    ReturnValueResultHandler 落过去必挂 —— 而且不是提交时被拒，是所有 call 都算完了才在
+    writer 阶段报 "plugin not registered"，白烧一遍算力。所以「要把结果取回客户端」的 task
+    一律走 block，哪怕 config 是 CallList。
+
+      - handler 在 BLOCK_ONLY_HANDLERS 里          -> block（结果回传客户端）
       - BlockTableCallConfig                       -> block（实时 / 单块）
       - CallListCallConfig / BlockBundleCallConfig  -> bundle（回填 / 离线批处理）
       - 其它 / 未知 config                         -> bundle（默认按 backfill 处理）
-
-    handler 不影响集群：同一 backfill 无论 ReturnValueResultHandler 还是写表 handler 都走
-    bundle 集群。
     """
+    if handler_proto_type(handler) in BLOCK_ONLY_HANDLERS:
+        return "block"
     if isinstance(call_config, BlockTableCallConfig):
         return "block"
     if isinstance(call_config, (CallListCallConfig, BlockBundleCallConfig)):
@@ -137,7 +153,9 @@ class Task:
 
         典型组合：
           - 实时：BlockTableCallConfig + BlockWriteHandler
-          - 回填：CallListCallConfig + ReturnValueResultHandler / BlockWriteHandler
+          - 单发取结果：CallListCallConfig + ReturnValueResultHandler（走 block 集群，
+            见 _route_cluster）
+          - 回填：BlockBundleCallConfig + BlockBundleWriteResultHandler / TableUpsertsResultHandler
         """
         # task_id 由 SDK 内部生成；不暴露给用户. 每次 build 都是新 uuid.
         self.call_config = call_config
@@ -187,7 +205,7 @@ class Task:
         """
         dto = self._to_dto()
         target_cluster = (cluster if cluster is not None
-                          else _route_cluster(self.call_config))
+                          else _route_cluster(self.call_config, self.handler))
         resp = _client.submit_and_wait(
             dto,
             poll_interval=poll_interval,
@@ -210,7 +228,7 @@ class Task:
         """
         dto = self._to_dto()
         target_cluster = (cluster if cluster is not None
-                          else _route_cluster(self.call_config))
+                          else _route_cluster(self.call_config, self.handler))
         resp = await _client.submit_and_wait_async(
             dto, timeout=timeout, cluster=target_cluster, gate=gate,
         )
