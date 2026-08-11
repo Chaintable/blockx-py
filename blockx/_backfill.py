@@ -431,11 +431,12 @@ def backfill_block_bundles(
                   时，先用 spark 预过滤（Phase 2）；否则一律走 Phase 1（iceberg 解析 +
                   operator 透传给后端 duckdb-go），与 bundle 数无关。
         prefetch_resolve: 是否整段预解析 bundle→文件 映射（默认 True）。仅在未显式传
-                  resolver 时生效，且只在**次数确实更少**时才真去预解析（ceil(跨度/1万)
+                  resolver 时生效，且只在**次数确实更少**时才真去预解析（ceil(跨度/批大小)
                   比 bundle 个数少；零散重试那几个 bundle 就不划算了）。开时 N 个 bundle
-                  的 iceberg 解析从 N 次 proxy 调用降到 ceil(N/1万) 次（对大 trigger 表这是
-                  并发拉不上去的主因）；整段权威扫过后的未命中直接当空 bundle，只有布局
-                  存疑 / 预解析失败才回退逐 bundle 权威解析。
+                  的 iceberg 解析从 N 次 proxy 调用降到 ceil(N/批大小) 次（批大小见
+                  io._RESOLVE_CHUNK_BUNDLES；对大 trigger 表这是并发拉不上去的主因）；整段
+                  权威扫过后的未命中直接当空 bundle，只有布局存疑 / 预解析失败才回退逐
+                  bundle 权威解析。
                   传 False 复原逐 bundle 解析（做对照 / 排查用）。
         spark_runner: Phase 2 spark 提交器，签名 (config, start, end, *, timeout) ->
                   (config_for_submit, resolver)：config_for_submit 是 operator 已剥离的模板，

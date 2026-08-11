@@ -389,15 +389,28 @@ def resolve_bundle_file(table_name: str, bundle_number: int) -> str:
 # 整段预解析的分批粒度（每批最多几个 bundle）。
 #
 # Glue.ResolveDataFiles 的响应是一条条完整 S3 路径，条数 = 该批的 bundle 数，**响应大小由
-# 客户端要多宽的区间说了算**。链路上每一跳都有 gRPC 单条消息上限：SDK 侧收发已抬到 64MB
-# （_CHANNEL_OPTIONS），但 proxy 转发去上游 glue 的那一跳（emulator proxy/egress/glue/
-# client.go）没设，吃 Go 客户端默认的 4MB —— 一段要宽了就 RESOURCE_EXHAUSTED，回填整表退化
-# 成逐 bundle 解析（慢几百倍 + 打满 proxy CPU）。
+# 客户端要多宽的区间说了算**。而服务端的**成本与区间宽窄无关**（每次都是 LoadTable + 全表
+# PlanFiles，把 47MB manifest 整个翻一遍），所以一批取得越宽，同一次回填要翻的遍数就越少。
+# 批大小唯一的约束就是响应别撑爆链路上的 gRPC 消息上限。
 #
-# 所以不赌上限有多大，自己分批把每批响应压小：prod 实测路径约 145B/条，1 万条 ≈ 1.5MB，对
-# 4MB 有 2.7x 余量。别贴着上限取：145B 不是常量（表名更长、S3 前缀更深都会涨），2 万条在
-# 200B/条时正好顶满 4MB。代价只是调用次数从 1 变 ceil(N/1万)——每次 ~1.5s，相对整段回填可忽略。
-_RESOLVE_CHUNK_BUNDLES = 10_000
+# 这个数原本是 10_000，按 4MB 倒推的（prod 实测路径约 145B/条 → 1.45MB，2.7x 余量）：当时
+# proxy 转发去上游 glue 那一跳（emulator proxy/egress/glue/client.go）没设上限，吃 Go 默认的
+# 4MB。该跳已在 emulator 06df442 抬到 64MB（proxy/egress/interceptor.go），SDK 侧收发也是
+# 64MB（_CHANNEL_OPTIONS），约束没了 —— 10 万条 ≈ 14.5MB，对 64MB 仍有 4.4x 余量，而 op 链
+# 全链才 15.5 万个 bundle，于是整条链的回填从 16 次翻账降到 2 次。
+#
+# 别贴着上限取：145B 不是常量（表名更长、S3 前缀更深都会涨）。
+#
+# 线上 proxy 未必都带了 06df442，所以不赌：撞上限（RESOURCE_EXHAUSTED）就把批大小减半重试，
+# 见 resolve_bundle_file_map。老 proxy 上多花几次探测，之后进程内沿用降下来的值；不会像以前
+# 那样整表退化成逐 bundle。
+_RESOLVE_CHUNK_BUNDLES = 100_000
+
+# 减半重试的下限：再小就不如认命（每批 2500 条 ≈ 0.36MB，比原来的 4MB 预算还保守一截）。
+_MIN_RESOLVE_CHUNK_BUNDLES = 2_500
+
+# 进程内实际生效的批大小。撞上限会自降，降下来之后同进程后续批次沿用，不再重复探测。
+_resolve_chunk_bundles = _RESOLVE_CHUNK_BUNDLES
 
 # data 文件物理路径里的 bundle 分区目录：.../bundle=<N>/bundle-data-*.parquet。
 # 表在 iceberg 视角是 unpartitioned（按 block_height 统计裁剪），但写入布局仍把每个
@@ -494,11 +507,28 @@ def resolve_chunk_count(start_bundle: int, end_bundle: int) -> int:
     调用方拿它跟「逐 bundle 各解析一次」的次数比大小：两者**单次成本相同**（都是一趟
     LoadTable+PlanFiles，与区间宽窄无关），所以谁的次数少谁划算。整段连续回填时预解析小
     几个数量级；但对零散的少数几个 bundle（收尾重试），跨度仍是整段，预解析反而更贵。
+
+    按进程内当前生效的批大小算（撞过上限自降后会变大），估的是接下来真要发几次。
     """
     span = end_bundle - start_bundle + 1
     if span <= 0:
         return 0
-    return -(-span // _RESOLVE_CHUNK_BUNDLES)
+    return -(-span // _resolve_chunk_bundles)
+
+
+def _is_msg_too_large(e) -> bool:
+    """响应撑爆了链路上某一跳的 gRPC 单条消息上限（= 这批取得太宽）。
+
+    只认状态码。RESOURCE_EXHAUSTED 偶尔也用来表示服务端限流，误判的代价只是批取小一点，
+    无害；而漏判的代价是整表退化成逐 bundle，几百倍。
+    """
+    code = getattr(e, "code", None)
+    if not callable(code):
+        return False
+    try:
+        return getattr(code(), "name", None) == "RESOURCE_EXHAUSTED"
+    except Exception:  # noqa: BLE001 —— 拿不到状态码就当不是
+        return False
 
 
 def resolve_bundle_file_map(table_name: str, start_bundle: int, end_bundle: int):
@@ -510,7 +540,9 @@ def resolve_bundle_file_map(table_name: str, start_bundle: int, end_bundle: int)
     bundle 的解析从 N×1.5s 降到 ceil(N/_RESOLVE_CHUNK_BUNDLES)×1.5s。
 
     区间按 _RESOLVE_CHUNK_BUNDLES 分批解析（见该常量），各批结果合并；bundle 号在批之间不重
-    叠，合并不会互相覆盖。
+    叠，合并不会互相覆盖。某一批把链路上的 gRPC 消息上限撑爆时，批大小减半重来这一批，降下来
+    的值同进程后续沿用 —— 于是批大小可以按"新 proxy 的 64MB"来定，老 proxy 上也只是多探测
+    几次，不会像以前那样整表退化成逐 bundle。
 
     返回的 map 只含解析到 bundle= 目录、且高度落在 [start, end] 内的文件。
 
@@ -526,12 +558,28 @@ def resolve_bundle_file_map(table_name: str, start_bundle: int, end_bundle: int)
     快照 / 解析报错）时改解析 archive 派生表；两者都不可用时返回空 map 或抛错。第一批解析完
     就把有效表名记进 _effective_table_cache，后续批次只解析一个名字，不重复双查。
     """
+    global _resolve_chunk_bundles
     result = {}
     complete = True
     lo_b = start_bundle
     while lo_b <= end_bundle:
-        hi_b = min(lo_b + _RESOLVE_CHUNK_BUNDLES - 1, end_bundle)
-        chunk, chunk_complete = _resolve_bundle_file_map_chunk(table_name, lo_b, hi_b)
+        hi_b = min(lo_b + _resolve_chunk_bundles - 1, end_bundle)
+        try:
+            chunk, chunk_complete = _resolve_bundle_file_map_chunk(table_name, lo_b, hi_b)
+        except Exception as e:  # noqa: BLE001 —— 只接「这批太宽」，其余原样抛
+            if (not _is_msg_too_large(e)
+                    or _resolve_chunk_bundles <= _MIN_RESOLVE_CHUNK_BUNDLES):
+                raise
+            _resolve_chunk_bundles = max(
+                _resolve_chunk_bundles // 2, _MIN_RESOLVE_CHUNK_BUNDLES
+            )
+            print(
+                f"[backfill] ⚠ 预解析响应撑爆链路上的 gRPC 消息上限，批大小降到 "
+                f"{_resolve_chunk_bundles:,} 个 bundle 重试"
+                f"（多半是 proxy 还没带 emulator 06df442 的 64MB egress 上限）",
+                flush=True,
+            )
+            continue    # lo_b 不动，用新批大小重来这一批
         result.update(chunk)
         complete = complete and chunk_complete
         lo_b = hi_b + 1
