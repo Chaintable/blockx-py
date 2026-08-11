@@ -167,9 +167,14 @@ class BackfillSummary:
 def _build_prefetch_resolver(config, start_bundle_id, end_bundle_id):
     """整段一次预解析每个 trigger 源表的 {bundle: file} map，返回带兜底的 resolver。
 
-    map 命中 → 直接返回（内存查表，零 IO）；未命中（空 bundle / 非 bundle= 布局 / 预解析
-    失败）→ 回退 resolve_bundle_file 逐 bundle 权威解析，语义与不预解析完全一致。
+    map 命中 → 直接返回（内存查表，零 IO）。未命中分两种，靠预解析回来的 complete 区分：
+      整段已权威扫过 → 就是空 bundle，直接给 NO_BUNDLE_FILE，同样零 IO。稀疏表、或回填
+        区间超出该表已有高度时，未命中才是常态；每个都回头问一次服务端，等于把整段预解析
+        又退化成 N 次全表 PlanFiles（有效表名没定下来时还是 base + ._archive 两次）。
+      布局存疑 / 预解析失败 → 回退 resolve_bundle_file 逐 bundle 权威解析，语义与不预解析
+        完全一致（该报错的照样报错）。
     """
+    from blockx._bundle import NO_BUNDLE_FILE
     from blockx._internal.io import resolve_bundle_file, resolve_bundle_file_map
 
     sources = getattr(config, "triggerSources", None) or []
@@ -192,9 +197,13 @@ def _build_prefetch_resolver(config, start_bundle_id, end_bundle_id):
             )
 
     def resolver(table_name, number):
-        mp = maps.get(table_name)
-        if mp is not None and number in mp:
-            return mp[number]
+        entry = maps.get(table_name)
+        if entry is not None:
+            mp, complete = entry
+            if number in mp:
+                return mp[number]
+            if complete:
+                return NO_BUNDLE_FILE   # 整段权威扫过，没有就是空 bundle —— 不再问服务端
         return resolve_bundle_file(table_name, number)
 
     return resolver
@@ -214,15 +223,21 @@ def _written_rows(result) -> int:
 async def _run_one(bundle_id, config, handler, resolver, retry, timeout, gate):
     """解析 + 提交单个 bundle，失败重试至多 retry 次。返回 (bundle_id, ok, code, msg, written)。
 
-    每次尝试：config.for_bundle(n) 经 resolver 把 trigger 表解析成该 bundle 的具体
-    parquet 文件路径（iceberg），再重建 Task（拿新 task_id）submit，避免重试复用同一 id。
-    解析是同步阻塞的（没命中预解析时要现连 Glue），丢进线程池，别卡住事件循环。
+    config.for_bundle(n) 经 resolver 把 trigger 表解析成该 bundle 的具体 parquet 文件路径
+    （iceberg）；每次尝试重建 Task（拿新 task_id）submit，避免重试复用同一 id。解析是同步
+    阻塞的（没命中预解析时要现连 Glue），丢进线程池，别卡住事件循环。
+
+    解析结果**跨尝试复用**：重试要的只是新 task_id，而同一个 bundle 解析出来的文件路径不会
+    变。每次尝试重解析 = 每次尝试再来一趟全表 PlanFiles（retry 默认 2 → 最多 3 趟），纯属
+    白烧服务端 CPU。解析本身失败时 call_config 仍是 None，照旧会重试。
     """
     last_code = "UNKNOWN"
     last_message = ""
+    call_config = None
     for _ in range(retry + 1):
         try:
-            call_config = await run_blocking(config.for_bundle, bundle_id, resolver)
+            if call_config is None:
+                call_config = await run_blocking(config.for_bundle, bundle_id, resolver)
             result_handler = handler.for_bundle(bundle_id)
             task = TaskBuilder.build(call_config=call_config, handler=result_handler)
             # 集群由 Task.submit_async 按 config/handler 类型自动判定（BlockBundleCallConfig
@@ -301,10 +316,17 @@ def run_bundle_ids(
     # proxy 侧 Glue.ResolveDataFiles 对大 trigger 表每次都 LoadTable+PlanFiles（~1.5s 且并发
     # 扩展性差 —— 这是 concurrency 拉不上去的真正瓶颈）；一段区间一次调用同样 ~1.5s，于是 N 个
     # bundle 的解析从 N×1.5s 降到几×1.5s（区间按 _RESOLVE_CHUNK_BUNDLES 分批，见 io.py：
-    # 响应大小随 bundle 数线性涨，一批要太宽会顶爆链路上的 gRPC 消息上限）。未命中的 bundle
-    # （空 / 非 bundle= 布局）回退逐 bundle 权威解析，正确性不变。
+    # 响应大小随 bundle 数线性涨，一批要太宽会顶爆链路上的 gRPC 消息上限）。
+    #
+    # 但只在**确实更省**时才预解析：两条路单次成本一样（都是一趟全表 PlanFiles），比的是次数
+    # ——预解析 ceil(跨度/批大小) 次 vs 逐 bundle len(bundle_ids) 次。整段连续回填时前者小几个
+    # 数量级；而收尾统一重试拿着零散的几个失败 bundle 再进来时，跨度还是整段，预解析反而更贵
+    # （3 个失败 bundle 散在 30 万跨度里 = 30 次调用只为查 3 个，且每轮重试都来一遍）。
     if resolver is None and prefetch_resolve and bundle_ids:
-        resolver = _build_prefetch_resolver(config, min(bundle_ids), max(bundle_ids))
+        from blockx._internal.io import resolve_chunk_count
+        lo_b, hi_b = min(bundle_ids), max(bundle_ids)
+        if resolve_chunk_count(lo_b, hi_b) < len(bundle_ids):
+            resolver = _build_prefetch_resolver(config, lo_b, hi_b)
 
     summary = BackfillSummary(total=len(bundle_ids))
     t0 = time.monotonic()
@@ -409,9 +431,11 @@ def backfill_block_bundles(
                   时，先用 spark 预过滤（Phase 2）；否则一律走 Phase 1（iceberg 解析 +
                   operator 透传给后端 duckdb-go），与 bundle 数无关。
         prefetch_resolve: 是否整段预解析 bundle→文件 映射（默认 True）。仅在未显式传
-                  resolver 时生效。开时 N 个 bundle 的 iceberg 解析从 N 次 proxy 调用降到
-                  ceil(N/1万) 次（对大 trigger 表这是并发拉不上去的主因）；未命中项回退逐
-                  bundle 权威解析。
+                  resolver 时生效，且只在**次数确实更少**时才真去预解析（ceil(跨度/1万)
+                  比 bundle 个数少；零散重试那几个 bundle 就不划算了）。开时 N 个 bundle
+                  的 iceberg 解析从 N 次 proxy 调用降到 ceil(N/1万) 次（对大 trigger 表这是
+                  并发拉不上去的主因）；整段权威扫过后的未命中直接当空 bundle，只有布局
+                  存疑 / 预解析失败才回退逐 bundle 权威解析。
                   传 False 复原逐 bundle 解析（做对照 / 排查用）。
         spark_runner: Phase 2 spark 提交器，签名 (config, start, end, *, timeout) ->
                   (config_for_submit, resolver)：config_for_submit 是 operator 已剥离的模板，

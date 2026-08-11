@@ -488,8 +488,21 @@ def _resolve_with_archive_fallback(table_name: str, lo: int, hi: int) -> str:
     return resolved
 
 
-def resolve_bundle_file_map(table_name: str, start_bundle: int, end_bundle: int) -> dict:
-    """解析 [start_bundle, end_bundle] 全区间的 {bundle_number: file_path} 映射。
+def resolve_chunk_count(start_bundle: int, end_bundle: int) -> int:
+    """整段预解析 [start, end] 要几次 ResolveDataFiles（每张 trigger 表）。
+
+    调用方拿它跟「逐 bundle 各解析一次」的次数比大小：两者**单次成本相同**（都是一趟
+    LoadTable+PlanFiles，与区间宽窄无关），所以谁的次数少谁划算。整段连续回填时预解析小
+    几个数量级；但对零散的少数几个 bundle（收尾重试），跨度仍是整段，预解析反而更贵。
+    """
+    span = end_bundle - start_bundle + 1
+    if span <= 0:
+        return 0
+    return -(-span // _RESOLVE_CHUNK_BUNDLES)
+
+
+def resolve_bundle_file_map(table_name: str, start_bundle: int, end_bundle: int):
+    """解析 [start_bundle, end_bundle] 全区间，返回 ({bundle_number: file_path}, complete)。
 
     对逐 bundle 各调一次 resolve 的替代：一次 resolve_data_files 拿回一大段的所有 live
     文件，再按路径里的 bundle=N 分桶。proxy 侧 Glue.ResolveDataFiles 对大 trigger 表每次都要
@@ -499,26 +512,37 @@ def resolve_bundle_file_map(table_name: str, start_bundle: int, end_bundle: int)
     区间按 _RESOLVE_CHUNK_BUNDLES 分批解析（见该常量），各批结果合并；bundle 号在批之间不重
     叠，合并不会互相覆盖。
 
-    返回的 map 只含解析到 bundle= 目录、且高度落在 [start, end] 内的文件。路径不含 bundle=
-    （非该布局）或某 bundle 无文件的，不进 map —— 调用方对未命中项回退逐 bundle 权威解析，
-    正确性与逐 bundle 完全一致（空 bundle → NO_BUNDLE_FILE）。
+    返回的 map 只含解析到 bundle= 目录、且高度落在 [start, end] 内的文件。
+
+    第二个返回值 complete 说的是**未命中该怎么解释**：
+      True  —— 这一整段是在 bundle=N/ 布局下权威扫过的，map 里没有的 bundle 就是空 bundle，
+               调用方直接当 NO_BUNDLE_FILE，别再逐 bundle 问一遍。稀疏表、或回填区间超出该表
+               已有高度时，未命中才是常态，逐个回头问等于把整段解析退化回 N 次全表 PlanFiles。
+      False —— 布局存疑：扫到的文件不在 bundle=N/ 目录下（state 快照），又没有 ._archive
+               派生表可回退。此时未命中项必须交回逐 bundle 权威解析，由它给出与
+               _resolve_with_archive_fallback 一致的结论（多半是报错）。
 
     与 resolve_bundle_file 同一套原表名→._archive 回退：原表名整段无 bundle= 命中（state
-    快照 / 解析报错）时改解析 archive 派生表；两者都不可用时返回空 map 或抛错，逐 bundle
-    兜底路径会给出与 _resolve_with_archive_fallback 一致的权威结果。第一批解析完就把有效表名
-    记进 _effective_table_cache，后续批次只解析一个名字，不重复双查。
+    快照 / 解析报错）时改解析 archive 派生表；两者都不可用时返回空 map 或抛错。第一批解析完
+    就把有效表名记进 _effective_table_cache，后续批次只解析一个名字，不重复双查。
     """
     result = {}
+    complete = True
     lo_b = start_bundle
     while lo_b <= end_bundle:
         hi_b = min(lo_b + _RESOLVE_CHUNK_BUNDLES - 1, end_bundle)
-        result.update(_resolve_bundle_file_map_chunk(table_name, lo_b, hi_b))
+        chunk, chunk_complete = _resolve_bundle_file_map_chunk(table_name, lo_b, hi_b)
+        result.update(chunk)
+        complete = complete and chunk_complete
         lo_b = hi_b + 1
-    return result
+    return result, complete
 
 
-def _resolve_bundle_file_map_chunk(table_name: str, start_bundle: int, end_bundle: int) -> dict:
-    """resolve_bundle_file_map 的单批实现：一次 resolve_data_files + 按 bundle= 分桶。"""
+def _resolve_bundle_file_map_chunk(table_name: str, start_bundle: int, end_bundle: int):
+    """resolve_bundle_file_map 的单批实现：一次 resolve_data_files + 按 bundle= 分桶。
+
+    返回 (map, complete)，complete 的含义见 resolve_bundle_file_map。
+    """
     from blockx._bundle import bundle_height_range
     lo, _ = bundle_height_range(start_bundle)
     _, hi = bundle_height_range(end_bundle)
@@ -526,6 +550,8 @@ def _resolve_bundle_file_map_chunk(table_name: str, start_bundle: int, end_bundl
 
     effective = _effective_table_cache.get(table_name)
     if effective is not None:
+        # 有效表名已有结构性证据（原名命中过 bundle= / archive 派生表存在），这一段扫出
+        # 什么就是什么：没扫到的 bundle 就是空 bundle，不必再逐个回头问。
         files = io.resolve_data_files(effective, lo, hi)
         return _bundle_map_from_files(effective, files, start_bundle, end_bundle)
 
@@ -534,10 +560,12 @@ def _resolve_bundle_file_map_chunk(table_name: str, start_bundle: int, end_bundl
         base_err = None
     except Exception as e:  # noqa: BLE001 —— 记下来试 archive
         files, base_err = None, e
-    result = _bundle_map_from_files(table_name, files or [], start_bundle, end_bundle)
+    result, layout_ok = _bundle_map_from_files(
+        table_name, files or [], start_bundle, end_bundle
+    )
     if result:
         _effective_table_cache[table_name] = table_name
-        return result
+        return result, layout_ok
 
     if base_err is not None and _is_transport_error(base_err):
         raise base_err
@@ -545,16 +573,19 @@ def _resolve_bundle_file_map_chunk(table_name: str, start_bundle: int, end_bundl
     if table_name.endswith(_ARCHIVE_SUFFIX):
         if base_err is not None:
             raise base_err
-        return {}
+        # 就是 archive 表本身，没有再上一层派生表可回退：空即是空
+        return {}, layout_ok
 
     archive = table_name + _ARCHIVE_SUFFIX
     try:
         archive_files = io.resolve_data_files(archive, lo, hi)
     except Exception as arch_err:  # noqa: BLE001
         if base_err is None:
-            # 原表名可读但整段无 bundle= 命中且无 archive 派生表（event 空区间 /
-            # 非常规布局）→ 空 map，逐 bundle 兜底给权威结论
-            return {}
+            # 原表名可读、整段无 bundle= 命中，又没有 archive 派生表。两种情形靠 layout_ok
+            # 分开：一个文件都没扫到 → 区间真空，是权威结论（complete 保持 True，未命中
+            # 直接当空 bundle）；扫到了文件但不在 bundle=N/ 目录 → 布局存疑
+            # （layout_ok=False），交回逐 bundle 兜底给权威结论。
+            return {}, layout_ok
         raise RuntimeError(
             f"{table_name} 原表名与 {archive} 都解析失败；"
             f"原表名: {base_err}；archive: {arch_err}"
@@ -564,13 +595,20 @@ def _resolve_bundle_file_map_chunk(table_name: str, start_bundle: int, end_bundl
     return _bundle_map_from_files(archive, archive_files, start_bundle, end_bundle)
 
 
-def _bundle_map_from_files(table_name, files, start_bundle, end_bundle) -> dict:
-    """按路径里的 bundle=N 把文件列表分桶成 {bundle: file}；重复命中同 bundle 抛错。"""
+def _bundle_map_from_files(table_name, files, start_bundle, end_bundle):
+    """按路径里的 bundle=N 把文件列表分桶成 {bundle: file}；重复命中同 bundle 抛错。
+
+    返回 (map, layout_ok)。layout_ok=False 表示扫到的文件里有不在 bundle=N/ 目录下的
+    （非该布局），这一段的「未命中」就不能当空 bundle 看 —— 见 resolve_bundle_file_map 的
+    complete。落在 [start, end] 之外的 bundle= 文件是区间边界的正常富余项，不影响 layout_ok。
+    """
     result = {}
+    layout_ok = True
     for f in files:
         mo = _BUNDLE_DIR_RE.search(f)
         if mo is None:
-            continue  # 非 bundle=N/ 布局 → 交回逐 bundle 兜底
+            layout_ok = False  # 非 bundle=N/ 布局 → 交回逐 bundle 兜底
+            continue
         n = int(mo.group(1))
         if not (start_bundle <= n <= end_bundle):
             continue  # 区间边界文件的富余项，忽略
@@ -580,4 +618,4 @@ def _bundle_map_from_files(table_name, files, start_bundle, end_bundle) -> dict:
                 f"{result[n]} / {f}"
             )
         result[n] = f
-    return result
+    return result, layout_ok
