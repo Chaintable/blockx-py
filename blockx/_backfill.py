@@ -281,11 +281,12 @@ def run_bundle_ids(
     concurrency = _check_concurrency(concurrency)
     on_progress = _DefaultProgress() if progress is None else progress
 
-    # 预解析：一次性把 [min,max] 的 bundle→文件 映射拿回来，替代逐 bundle 各来一次重解析。
+    # 预解析：把 [min,max] 的 bundle→文件 映射整段拿回来，替代逐 bundle 各来一次重解析。
     # proxy 侧 Glue.ResolveDataFiles 对大 trigger 表每次都 LoadTable+PlanFiles（~1.5s 且并发
-    # 扩展性差 —— 这是 concurrency 拉不上去的真正瓶颈）；整段一次调用同样 ~1.5s，于是 N 个
-    # bundle 的解析从 N×1.5s 降到 1×1.5s。未命中的 bundle（空 / 非 bundle= 布局）回退逐
-    # bundle 权威解析，正确性不变。
+    # 扩展性差 —— 这是 concurrency 拉不上去的真正瓶颈）；一段区间一次调用同样 ~1.5s，于是 N 个
+    # bundle 的解析从 N×1.5s 降到几×1.5s（区间按 _RESOLVE_CHUNK_BUNDLES 分批，见 io.py：
+    # 响应大小随 bundle 数线性涨，一批要太宽会顶爆链路上的 gRPC 消息上限）。未命中的 bundle
+    # （空 / 非 bundle= 布局）回退逐 bundle 权威解析，正确性不变。
     if resolver is None and prefetch_resolve and bundle_ids:
         resolver = _build_prefetch_resolver(config, min(bundle_ids), max(bundle_ids))
 
@@ -391,9 +392,10 @@ def backfill_block_bundles(
         use_spark: 是否启用 spark 预过滤（默认 False）。为 True **且** config 带 operator
                   时，先用 spark 预过滤（Phase 2）；否则一律走 Phase 1（iceberg 解析 +
                   operator 透传给后端 duckdb-go），与 bundle 数无关。
-        prefetch_resolve: 是否整段一次性预解析 bundle→文件 映射（默认 True）。仅在未显式传
-                  resolver 时生效。开时 N 个 bundle 的 iceberg 解析从 N 次 proxy 调用降到 1 次
-                  （对大 trigger 表这是并发拉不上去的主因）；未命中项回退逐 bundle 权威解析。
+        prefetch_resolve: 是否整段预解析 bundle→文件 映射（默认 True）。仅在未显式传
+                  resolver 时生效。开时 N 个 bundle 的 iceberg 解析从 N 次 proxy 调用降到
+                  ceil(N/1万) 次（对大 trigger 表这是并发拉不上去的主因）；未命中项回退逐
+                  bundle 权威解析。
                   传 False 复原逐 bundle 解析（做对照 / 排查用）。
         spark_runner: Phase 2 spark 提交器，签名 (config, start, end, *, timeout) ->
                   (config_for_submit, resolver)：config_for_submit 是 operator 已剥离的模板，

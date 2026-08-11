@@ -386,6 +386,19 @@ def resolve_bundle_file(table_name: str, bundle_number: int) -> str:
     return _resolve_with_archive_fallback(table_name, lo, hi)
 
 
+# 整段预解析的分批粒度（每批最多几个 bundle）。
+#
+# Glue.ResolveDataFiles 的响应是一条条完整 S3 路径，条数 = 该批的 bundle 数，**响应大小由
+# 客户端要多宽的区间说了算**。链路上每一跳都有 gRPC 单条消息上限：SDK 侧收发已抬到 64MB
+# （_CHANNEL_OPTIONS），但 proxy 转发去上游 glue 的那一跳（emulator proxy/egress/glue/
+# client.go）没设，吃 Go 客户端默认的 4MB —— 一段要宽了就 RESOURCE_EXHAUSTED，回填整表退化
+# 成逐 bundle 解析（慢几百倍 + 打满 proxy CPU）。
+#
+# 所以不赌上限有多大，自己分批把每批响应压小：prod 实测路径约 145B/条，1 万条 ≈ 1.5MB，对
+# 4MB 有 2.7x 余量。别贴着上限取：145B 不是常量（表名更长、S3 前缀更深都会涨），2 万条在
+# 200B/条时正好顶满 4MB。代价只是调用次数从 1 变 ceil(N/1万)——每次 ~1.5s，相对整段回填可忽略。
+_RESOLVE_CHUNK_BUNDLES = 10_000
+
 # data 文件物理路径里的 bundle 分区目录：.../bundle=<N>/bundle-data-*.parquet。
 # 表在 iceberg 视角是 unpartitioned（按 block_height 统计裁剪），但写入布局仍把每个
 # bundle 落在独立的 bundle=N/ 目录，故可从路径反解出该文件属于哪个 bundle。
@@ -403,6 +416,32 @@ _BUNDLE_DIR_RE = re.compile(r"/bundle=(\d+)/")
 # 存在）才写入，之后每 bundle 只解析一次有效名，不重复双查。
 _ARCHIVE_SUFFIX = "._archive"
 _effective_table_cache = {}
+
+# archive 回退只对付**布局差异**（原表名不是 bundle= 布局 / 该派生表不存在）。链路本身出问题
+# 时再去试 archive 是白试：archive 走同一条链路，同样会挂，最后拼出一条「原表名与 xxx._archive
+# 都解析失败」——把真因（链路）埋在后半句的 table does not exist 里，读的人全被带偏。故这些
+# 状态码直接抛原错。UNKNOWN / NOT_FOUND **不在**表里：proxy 侧「表不存在」正是 UNKNOWN 回来的，
+# 那恰恰是该走 archive 回退的情形。
+_TRANSPORT_ERROR_CODES = frozenset({
+    "RESOURCE_EXHAUSTED",
+    "UNAVAILABLE",
+    "DEADLINE_EXCEEDED",
+    "CANCELLED",
+    "UNAUTHENTICATED",
+    "PERMISSION_DENIED",
+})
+
+
+def _is_transport_error(e) -> bool:
+    """grpc 错误里属于「链路问题」的那批（换个表名重试也没用）。非 grpc 异常一律 False。"""
+    code = getattr(e, "code", None)
+    if not callable(code):
+        return False
+    try:
+        name = getattr(code(), "name", None)
+    except Exception:  # noqa: BLE001 —— 拿不到状态码就按「不是链路错」处理，走原回退
+        return False
+    return name in _TRANSPORT_ERROR_CODES
 
 
 def _resolve_with_archive_fallback(table_name: str, lo: int, hi: int) -> str:
@@ -422,6 +461,9 @@ def _resolve_with_archive_fallback(table_name: str, lo: int, hi: int) -> str:
     if base is not None and base != NO_BUNDLE_FILE and _BUNDLE_DIR_RE.search(base):
         _effective_table_cache[table_name] = table_name
         return base
+
+    if base_err is not None and _is_transport_error(base_err):
+        raise base_err
 
     # 显式传了 ._archive 名：没有再上一层的派生表，原名结果就是最终结果
     if table_name.endswith(_ARCHIVE_SUFFIX):
@@ -447,12 +489,15 @@ def _resolve_with_archive_fallback(table_name: str, lo: int, hi: int) -> str:
 
 
 def resolve_bundle_file_map(table_name: str, start_bundle: int, end_bundle: int) -> dict:
-    """一次性解析 [start_bundle, end_bundle] 全区间的 {bundle_number: file_path} 映射。
+    """解析 [start_bundle, end_bundle] 全区间的 {bundle_number: file_path} 映射。
 
-    对逐 bundle 各调一次 resolve 的替代：整段高度区间**一次** resolve_data_files 拿回所有
-    live 文件，再按路径里的 bundle=N 分桶。proxy 侧 Glue.ResolveDataFiles 对大 trigger 表
-    每次都要 LoadTable+PlanFiles（~1.5s 且并发扩展性差），整段一次调用同样 ~1.5s —— 于是
-    N 个 bundle 的解析从 N×1.5s 降到 1×1.5s。
+    对逐 bundle 各调一次 resolve 的替代：一次 resolve_data_files 拿回一大段的所有 live
+    文件，再按路径里的 bundle=N 分桶。proxy 侧 Glue.ResolveDataFiles 对大 trigger 表每次都要
+    LoadTable+PlanFiles（~1.5s 且并发扩展性差），一段区间一次调用同样 ~1.5s —— 于是 N 个
+    bundle 的解析从 N×1.5s 降到 ceil(N/_RESOLVE_CHUNK_BUNDLES)×1.5s。
+
+    区间按 _RESOLVE_CHUNK_BUNDLES 分批解析（见该常量），各批结果合并；bundle 号在批之间不重
+    叠，合并不会互相覆盖。
 
     返回的 map 只含解析到 bundle= 目录、且高度落在 [start, end] 内的文件。路径不含 bundle=
     （非该布局）或某 bundle 无文件的，不进 map —— 调用方对未命中项回退逐 bundle 权威解析，
@@ -460,8 +505,20 @@ def resolve_bundle_file_map(table_name: str, start_bundle: int, end_bundle: int)
 
     与 resolve_bundle_file 同一套原表名→._archive 回退：原表名整段无 bundle= 命中（state
     快照 / 解析报错）时改解析 archive 派生表；两者都不可用时返回空 map 或抛错，逐 bundle
-    兜底路径会给出与 _resolve_with_archive_fallback 一致的权威结果。
+    兜底路径会给出与 _resolve_with_archive_fallback 一致的权威结果。第一批解析完就把有效表名
+    记进 _effective_table_cache，后续批次只解析一个名字，不重复双查。
     """
+    result = {}
+    lo_b = start_bundle
+    while lo_b <= end_bundle:
+        hi_b = min(lo_b + _RESOLVE_CHUNK_BUNDLES - 1, end_bundle)
+        result.update(_resolve_bundle_file_map_chunk(table_name, lo_b, hi_b))
+        lo_b = hi_b + 1
+    return result
+
+
+def _resolve_bundle_file_map_chunk(table_name: str, start_bundle: int, end_bundle: int) -> dict:
+    """resolve_bundle_file_map 的单批实现：一次 resolve_data_files + 按 bundle= 分桶。"""
     from blockx._bundle import bundle_height_range
     lo, _ = bundle_height_range(start_bundle)
     _, hi = bundle_height_range(end_bundle)
@@ -481,6 +538,9 @@ def resolve_bundle_file_map(table_name: str, start_bundle: int, end_bundle: int)
     if result:
         _effective_table_cache[table_name] = table_name
         return result
+
+    if base_err is not None and _is_transport_error(base_err):
+        raise base_err
 
     if table_name.endswith(_ARCHIVE_SUFFIX):
         if base_err is not None:
