@@ -32,6 +32,45 @@ DEFAULT_POLL_INTERVAL = 1.0
 DEFAULT_RESERVE_TIMEOUT = 30.0
 DEFAULT_RESERVE_RETRY_INTERVAL = 0.1
 
+# 等 slot 期间的"还在排队"提示。抢不到 slot 是常态不是故障（集群满了就得排队），但一直没动静
+# 又必须让用户知道 —— 实测过一次 bundle 集群被占满：coordinator 1ms 就回，回的全是
+# RESOURCE_EXHAUSTED，150s 只漏出 6 个 slot。那种时候这行提示是唯一的线索，所以第一条不能太晚。
+# 治噪音靠另外两条规则（原先是"每 60s 每协程一行"，几百个协程排队时刷屏）：
+#   1. 间隔递增：第一条等满 RESERVE_WARN_FIRST_S，之后每打一条就翻倍，封顶 RESERVE_WARN_MAX_S。
+#      满一小时约 7 行，而不是 480 行。
+#   2. 按集群全局去重：这行说的是"集群满了"，是集群的事不是某个 task 的事 —— 多少协程一起等，
+#      到点也只由撞上的那一个打一行。
+RESERVE_WARN_FIRST_S = float(os.environ.get("BLOCKX_RESERVE_WARN_S", "60"))
+RESERVE_WARN_MAX_S = float(os.environ.get("BLOCKX_RESERVE_WARN_MAX_S", "900"))
+# 间隔下限：first 被调成 0（"立刻告诉我"）时，只该让第一条来得早，不该退化成每次重试
+# 都打 —— 退避是 0.1s 一次的。
+RESERVE_WARN_MIN_INTERVAL_S = 1.0
+
+# cluster -> [下一条允许打印的时刻(monotonic), 当前间隔]。sync / async 两条路共用这一份，
+# 所以时钟统一用 time.monotonic()（不用 loop.time()，两者 epoch 不保证一致）。
+_reserve_warn_state = {}
+
+
+def _maybe_warn_waiting(cluster: str, waited_s: float,
+                        first: float = None, cap: float = None) -> None:
+    """按集群全局节流地打一行"还在排队"；调用方只管报自己连续等了多久。"""
+    first = RESERVE_WARN_FIRST_S if first is None else first
+    cap = RESERVE_WARN_MAX_S if cap is None else cap
+    if waited_s < first:            # 自己还没等够，先不吭声
+        return
+    now = time.monotonic()
+    start = max(first, RESERVE_WARN_MIN_INTERVAL_S)
+    due, interval = _reserve_warn_state.get(cluster, (0.0, start))
+    if due and now - due > 2 * cap:  # 上次提示是很久以前的事了，重新从头起算
+        due, interval = 0.0, start
+    if now < due:
+        return
+    _reserve_warn_state[cluster] = (now + interval, min(interval * 2, cap))
+    print(f"[reserve] 排队等 slot 中：{cluster} 集群暂时没有空闲 slot，已等 "
+          f"{int(waited_s)}s。这是正常排队不是错误，会一直重试；若长时间不动，"
+          f"多半是后端算力被占满，需要扩容。", file=sys.stderr)
+
+
 # submit 的 timeout 现在是「任务在 worker 上的执行上限」（秒）→ TaskInput.task_timeout_ms，
 # 由 worker enforce（到点 kill、返回 TIMED_OUT），不再是「客户端等多久」。
 # 客户端自己仍需一个等待上限，纯防 proxy/worker 异常时 SDK 永久挂死：SDK 走本地 UDS proxy，
@@ -92,7 +131,10 @@ def reserve_worker_slot(task_id: str,
     表达：空 `slot_id`，或 `RESOURCE_EXHAUSTED`（实测：抢满后第 N 次直接返回这个错误码）。对这
     两种**一直退避重试、不受 `timeout` 约束**（backfill 的 reserve 因此不会因"一时抢不到"失败，
     任务/整段 backfill 多长都无所谓）。只有**别的错误**（coordinator 真出问题）才在 `timeout`
-    内有限重试、超时后 raise。等 slot 期间每 ~60s 打一行 stderr，免得"无限退避"看着像卡死。
+    内有限重试、超时后 raise。
+
+    等 slot 期间往 stderr 打"还在排队"，节流规则见 _maybe_warn_waiting，免得"无限退避"
+    看着像卡死。
 
     cluster: CLUSTER_BLOCK 走 CoordinatorService，CLUSTER_BUNDLE 走 BundleCoordinatorService
              （proxy 按 gRPC method path 分流到对应集群）。
@@ -107,7 +149,6 @@ def reserve_worker_slot(task_id: str,
     deadline = time.monotonic() + timeout
     last_err = None
     waiting_since = None
-    last_warn = 0.0
     while True:
         transient = False
         try:
@@ -128,11 +169,7 @@ def reserve_worker_slot(task_id: str,
             now = time.monotonic()
             if waiting_since is None:
                 waiting_since = now
-                last_warn = now  # 从现在起算，等满 ~60s 才第一次提示
-            elif now - last_warn >= 60.0:
-                last_warn = now
-                print(f"[reserve] 仍在等 slot（{cluster} 集群 slot 占满，已等 "
-                      f"{int(now - waiting_since)}s，继续退避）", file=sys.stderr)
+            _maybe_warn_waiting(cluster, now - waiting_since)
         else:
             # 非暂时错误 → 在 timeout 内有限重试，超时 raise
             waiting_since = None
