@@ -12,7 +12,6 @@ proto 转换、常量、终态判断全部复用同步版（task.py），避免�
 """
 
 import asyncio
-import sys
 
 import grpc
 
@@ -29,6 +28,7 @@ from blockx._grpc_client.blockx.task import (  # 复用同步版的定义，别�
     _COORDINATOR_STUBS,
     _TERMINAL_STATES,
     _adapt_update_to_get_result,
+    _maybe_warn_waiting,
     _to_proto_task_input,
 )
 
@@ -65,7 +65,9 @@ async def reserve_slot(task_id: str,
 
     **slot 耗尽是【暂时】状态**（空 slot_id 或 RESOURCE_EXHAUSTED）→ 一直退避重试、不受
     `timeout` 约束；只有别的错误（coordinator 真出问题）才在 `timeout` 内有限重试、超时 raise。
-    等 slot 期间每 ~60s 打一行 stderr，免得"无限退避"看着像卡死。
+
+    "还在排队"提示与同步版共用一份按集群的节流状态（_maybe_warn_waiting）——这条路上几百个
+    协程一起等，各喊各的就成刷屏了。
     """
     try:
         stub_cls, request_cls = _COORDINATOR_STUBS[cluster]
@@ -77,7 +79,6 @@ async def reserve_slot(task_id: str,
     deadline = asyncio.get_running_loop().time() + timeout
     last_err = None
     waiting_since = None
-    last_warn = 0.0
     while True:
         transient = False
         try:
@@ -100,11 +101,7 @@ async def reserve_slot(task_id: str,
             # slot 耗尽 → 无限退避，不看 deadline
             if waiting_since is None:
                 waiting_since = now
-                last_warn = now  # 从现在起算，等满 ~60s 才第一次提示
-            elif now - last_warn >= 60.0:
-                last_warn = now
-                print(f"[reserve] 仍在等 slot（{cluster} 集群 slot 占满，已等 "
-                      f"{int(now - waiting_since)}s，继续退避）", file=sys.stderr)
+            _maybe_warn_waiting(cluster, now - waiting_since)
         else:
             # 非暂时错误 → 在 timeout 内有限重试，超时 raise
             waiting_since = None
