@@ -393,7 +393,8 @@ class BackfillResult:
 
         措辞上一律说"已提交"不说"成功"：task 返回成功只代表 worker 受理了这段活儿、写库
         任务已经派下去，落库是后台异步做的，这一刻数据不一定都进表了。所以最后固定附一句
-        去哪看真实进度，免得用户拿这份汇总当"数据已经齐了"的凭证。
+        去哪看真实进度（前端 table 页面的 `_write` 表），免得用户拿这份汇总当"数据已经齐了"
+        的凭证。不指路 `._height` / `._bundle`——那是内部登记表，不作为推荐用法。
         """
         span = (f"[{self.block_start:,}, {self.block_end:,}] 共 "
                 f"{self.block_end - self.block_start + 1:,} 块"
@@ -432,8 +433,7 @@ class BackfillResult:
         lines.append("  ⚠ 这里的「已提交」= 任务派下去了、worker 受理了，不等于数据已经落表：")
         lines.append("    写库是后台异步做的，提交完还要一段时间才陆续可查。")
         tbl = self.target_table or "目标表"
-        lines.append(f"    看真实进度：到前端 table 页面看 {tbl}，")
-        lines.append(f"    或查登记表 `{tbl}._height` / `._bundle`（真正登记进去的高度区间）。")
+        lines.append(f"    看真实进度：到前端 table 页面看 {tbl} 的 _write 表。")
         lines.append("=" * 56)
         return "\n".join(lines)
 

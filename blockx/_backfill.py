@@ -162,8 +162,7 @@ class BackfillSummary:
                     lines.append(f"    - {detail}")
         lines.append("  ⚠ 「已提交」= worker 受理了这段活儿，不等于数据已经落表："
                      "写库是后台异步做的。")
-        lines.append("    看真实进度：到前端 table 页面看目标表，"
-                     "或查登记表 `<表>._height` / `<表>._bundle`。")
+        lines.append("    看真实进度：到前端 table 页面看目标表的 _write 表。")
         lines.append("=" * 56)
         return "\n".join(lines)
 
