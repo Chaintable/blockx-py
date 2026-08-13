@@ -150,8 +150,8 @@ class BackfillSummary:
             f"[backfill] bundles={self.total}  wall={_fmt_duration(self.wall_seconds)}"
             + (f"  (~{self.total / self.wall_seconds:.1f} bundle/s)"
                if self.wall_seconds > 0 else ""),
-            f"  成功 / 失败 = {self.succeeded} / {self.failed}  (失败率 {rate:.1f}%)",
-            f"  落库行数 = {self.written_rows}",
+            f"  已提交 / 提交失败 = {self.succeeded} / {self.failed}  (失败率 {rate:.1f}%)",
+            f"  worker 报告写入行数 = {self.written_rows}",
         ]
         if self.failed:
             lines.append(f"  失败码分布  = {dict(self.failure_codes)}")
@@ -160,6 +160,10 @@ class BackfillSummary:
                 lines.append("  失败详情:")
                 for detail in self.failure_details:
                     lines.append(f"    - {detail}")
+        lines.append("  ⚠ 「已提交」= worker 受理了这段活儿，不等于数据已经落表："
+                     "写库是后台异步做的。")
+        lines.append("    看真实进度：到前端 table 页面看目标表，"
+                     "或查登记表 `<表>._height` / `<表>._bundle`。")
         lines.append("=" * 56)
         return "\n".join(lines)
 
