@@ -23,7 +23,9 @@ from blockx._handler import (
 )
 
 # —— update 编排常量（见 docs/pipeline-plan.md §1/§3；proxy 实测后可调）——
-BATCH = 300                       # catch-up 每小批高度数（= scan 批 = 共识检查粒度）
+ORIGIN_HEIGHT = 0                 # 链起点高度（chain.*._height 就是从 0 起登记的）
+BATCH = 300                       # catch-up 每小批高度数（= scan 批 = 提交粒度）
+RESCAN_S = 60                     # 补块时隔多久重扫一次 target `_height`（看别人补到哪了）
 REALTIME_SEAM_LOOKBACK_S = 5 * 60    # 追平转订阅：小窗重叠起点（幂等兜底）
 L1_LOOKBACK_S = 20 * 60              # L1 target 无高度进度 → 默认回看
 FALLBACK_LAG = 5                     # 实时中落后超过它 → 回 catch-up 并行补
@@ -138,6 +140,51 @@ def _consensus_height(table_name) -> int:
     return int(rows[0].get("block_height_end", 0)) if rows else 0
 
 
+def _covered_intervals(table_name):
+    """`<table>._height` 的**全部**已处理区间，按起点升序 `[(start, end), ...]`。
+
+    每行是一段已提交的高度闭区间，写入侧已把相邻/重叠的合并成极大区间。这里一次全量拉
+    （`limit=0`）：实测 `token.token_transfer.eth._height` 碎到 9249 段时也只要 0.1s，
+    不值得分页。
+
+    与 `_consensus_height`（只取第一段的右端）的区别：那个一遇到 gap 就停，看不见 gap
+    之后的部分；补块要跳过"别人已经补好的中段"，就必须拿到完整区间表。
+    """
+    from blockdb import Table  # 懒导入：运行期依赖 blockdb-py
+
+    rows = Table(f"{table_name}._height").filter_rows(
+        filters="", order_by="block_height_start asc", limit=0)
+    return sorted((int(r.get("block_height_start", 0)), int(r.get("block_height_end", 0)))
+                  for r in rows)
+
+
+def _missing_ranges(covered, lo, hi):
+    """`[lo, hi]`（闭区间）里 **没被 covered 覆盖** 的高度段，升序 `[(lo, hi), ...]`。
+
+    covered 来自 `_covered_intervals`（允许乱序/重叠/相邻，这里自己归一）。这就是补块的
+    待办清单：
+      - `_height` 空 → 整段 `[lo, hi]` 都要补；
+      - 最小一段不从 lo 起（底部有洞，eth token_transfer 实测 [12518, ...]）→ 第一个洞
+        就是 `[lo, 12517]`，不会像旧的"第一段右端"那样把底部的洞当成已处理；
+      - 中段已被别人（backfill / 另一条 update）补好 → 不出现在洞里，整段跳过。
+    """
+    holes = []
+    cur = lo
+    for start, end in sorted(covered):
+        if end < cur:            # 整段在已补位置之前 → 无关
+            continue
+        if start > hi:           # 已经越过右界 → 后面的更不用看
+            break
+        if start > cur:
+            holes.append((cur, min(start - 1, hi)))
+        cur = max(cur, end + 1)
+        if cur > hi:
+            return holes
+    if cur <= hi:
+        holes.append((cur, hi))
+    return holes
+
+
 def _assert_table_exists(table_name, role):
     """表不存在就直接报错（开跑前检查用）。
 
@@ -220,53 +267,52 @@ class _Ticker:
         return False
 
 
-def _print_update_header(target, source_names, start_height, latest, depends=None):
-    """update 开工前先把【当前高度分布】摊开讲清楚（尤其 start_height=0 这个坑）。
+def _print_update_header(target, source_names, holes, latest, depends=None):
+    """update 开工前先把【当前高度分布】摊开讲清楚（尤其"要从 0 开始补"这个坑）。
 
-    start_height = target `_height` 的共识高度：target 表空 / 没 `_height` 记录时 **默认是 0**，
-    意味着 catch-up 会从头（高度 1）一块一块补——数据量大时非常慢，用户必须先知道这件事，
+    holes = `_missing_ranges` 算出的待补段。target 表空 / `_height` 底部有洞时第一个洞就是
+    从 0 起的，意味着 catch-up 会从头一块一块补——数据量大时非常慢，用户必须先知道这件事，
     才能决定是不是先用 pipe.backfill(...) 走 bundle 快速回填。
     """
-    todo = max(0, latest - start_height)
+    todo = sum(hi - lo + 1 for lo, hi in holes)
     print("=" * 56, flush=True)
     print(f"[update] target = {target}", flush=True)
     print(f"[update] source = {', '.join(source_names)}", flush=True)
     if depends:
         print(f"[update] depends = {', '.join(depends)}（严格依赖：它没就绪的高度不处理）",
               flush=True)
-    if start_height <= 0:
-        print("[update] target 当前共识高度 start_height = 0"
-              "  ← target 表还没有 _height 记录（空表/从没写过），将从高度 1 开始逐块补",
-              flush=True)
-    else:
-        print(f"[update] target 当前共识高度 start_height = {start_height:,}"
-              f"  ← 该高度及以前已处理，从 {start_height + 1:,} 续补", flush=True)
-    print(f"[update] source 最新共识高度            = {latest:,}", flush=True)
+    print(f"[update] source 最新共识高度 = {latest:,}", flush=True)
+    if not holes:
+        print("[update] target 在该高度内没有空洞 → 跳过【补块】，直接进【实时】", flush=True)
+        print("=" * 56, flush=True)
+        return
+    head = "、".join(f"[{lo:,}, {hi:,}]" for lo, hi in holes[:3])
+    more = f" …… 等 {len(holes):,} 段" if len(holes) > 3 else ""
+    print(f"[update] target 待补空洞：{head}{more}，共 {todo:,} 块", flush=True)
+    print(f"[update] 补块起点 = {holes[0][0]:,}"
+          f"（= target `_height` 里从 0 起第一个没覆盖的高度；已覆盖的段整段跳过）", flush=True)
     pace = ("一块一块顺序补" if DEFAULT_BLOCK_CONCURRENCY <= 1
             else f"一块一块补，最多同时补 {DEFAULT_BLOCK_CONCURRENCY} 块")
-    print(f"[update] 待补 {todo:,} 块 → 先进【补块】阶段（{pace}，慢），"
-          f"补到追平后自动转【实时】", flush=True)
+    print(f"[update] 先进【补块】阶段（{pace}，慢），每 {RESCAN_S} 秒重扫一次 `_height`"
+          f"（别人 backfill 补掉的会自动跳过），补完转【实时】", flush=True)
     if todo > BUNDLE_SIZE:
-        print(f"[update] ⚠ 差 {todo:,} 块，这样一块一块补会非常久。"
-              f"建议先用 pipe.backfill 成批补（快得多）：", flush=True)
-        print(f"[update]     pipe.backfill(block_start={start_height + 1}, block_end={latest})",
+        print(f"[update] ⚠ 待补 {todo:,} 块，这样一块一块补会非常久。"
+              f"建议另开一个 pipe.backfill 成批补（快得多，两边可以同时跑）：", flush=True)
+        print(f"[update]     pipe.backfill(block_start={holes[0][0]}, block_end={latest})",
               flush=True)
-        print("[update]   补完再 pipe.update()：它会从补到的高度接着走", flush=True)
     print("=" * 56, flush=True)
 
 
-def _print_catch_up_progress(cursor, start_height, latest, t0):
-    """catch-up 进度：现在补到哪、离上游还差多少、速率 + ETA（由 _Ticker 节流调用）。"""
+def _print_catch_up_progress(cursor, done, total, t0):
+    """catch-up 进度：现在补到哪、这轮还剩多少、速率 + ETA（由 _Ticker 节流调用）。"""
     elapsed = time.monotonic() - t0
-    done = max(0, cursor - start_height)
-    total = max(0, latest - start_height)
-    line = (f"[update][补块] 已补到高度 {cursor:,} / {latest:,}"
-            f"（本次补了 {done:,} 块，还差 {latest - cursor:,}）")
+    line = (f"[update][补块] 已补到高度 {cursor:,}"
+            f"（本次补了 {done:,} 块，本轮待补 {total:,}）")
     if done > 0 and elapsed > 0 and total > 0:
         rate = done / elapsed
-        line += (f" | {done / total * 100:.1f}%"
+        line += (f" | {min(done / total, 1) * 100:.1f}%"
                  f" | elapsed {_fmt_duration(elapsed)}"
-                 f" | ETA {_fmt_duration((total - done) / rate)}"
+                 f" | ETA {_fmt_duration(max(0, total - done) / rate)}"
                  f" | ~{rate:.1f} block/s")
     print(line, flush=True)
 
@@ -673,45 +719,63 @@ class Pipeline:
             targetTable=self.target_table, condition=cond)
 
     def _catch_up(self, chain, trigger_sources, make_handler):
-        """block 回填补齐——【本地游标】模型（见 docs/pipeline-plan.md §2/§3）。
+        """block 回填补齐——【洞驱动】模型（见 docs/pipeline-plan.md §2/§3）。
 
-        `cursor` = 本地进度（正在回填到哪），只前进。提交是**同步**的：run_blocks 返回即代表
-        这批真做完了、失败会 raise——所以**不判"写没写进 _height"、不 sleep、不设 stuck-guard**。
-        每批只拿 target 共识做一件事：**若 target 被别人 backfill 顶到比 cursor 更高，就跳过那段**
-        （cursor 跳到 target）；target 更小（异步滞后 / 自己刚写的还没进 _height）一律忽略。
+        每一轮：读 target `_height` 全量区间 → 算出 `[0, source共识]` 里**还没覆盖**的洞 →
+        从最小的洞开始按 BATCH 逐段补，已覆盖的段整段跳过。补满 `RESCAN_S` 秒就回到轮首
+        **重扫一次**，所以别人（backfill / 另一条 update）在这期间补掉的部分下一轮就不在洞里
+        了 —— 这就是"backfill 和 update 能同时跑"的依据，两边不会互相重复。
 
-        进度自动打印：进来先摊开当前高度分布（start_height / source latest / 待补量），之后每
-        隔 PROGRESS_INTERVAL_S 秒打一行 cursor 位置 + ETA，追平时打一行收尾。
+        提交是**同步**的：run_blocks 返回即代表这批真做完了、失败会 raise。本轮自己补过的段
+        额外记在 `self_done` 里一起算进"已覆盖"：正常情况下它和重扫读回来的 `_height` 是一样
+        的（处理过的块都会登记），但万一某块登记不上，只认 `_height` 就会每轮都回头补同一个
+        洞、原地打转（旧的本地游标模型不会有这问题）——记一笔就保证了本轮只进不退。
+        没洞了 = 追平上游 → 转实时。
+
+        进度自动打印：进来先摊开当前高度分布（待补洞 / source latest / 待补量），之后每隔
+        PROGRESS_INTERVAL_S 秒打一行 cursor 位置 + ETA，追平时打一行收尾。
         """
-        cursor = _consensus_height(self.target_table)   # 从 target 现有共识起（初始计划起点）
-        start_height = cursor
         t0 = time.monotonic()
         tick = _Ticker()
         header = False
+        done = 0                                 # 本次 catch-up 一共真补了多少块
+        self_done = []                           # 本轮自己补过的段（防原地打转，见 docstring）
         while True:
-            latest = self._ready_height()   # 上游（含 depends）能到哪，实时在涨、每批重读
-            target_h = _consensus_height(self.target_table)         # target 现在到哪
-            if target_h > cursor:                # 别人 backfill 把 target 顶过我了 → 跳过那段
-                cursor = target_h
-            if not header:                       # 首轮才打（高度已含跳过修正，不额外多查一次共识）
-                start_height = cursor
-                _print_update_header(self.target_table, self._source_names(), cursor, latest,
+            latest = self._ready_height()   # 上游（含 depends）能到哪，实时在涨、每轮重读
+            holes = _missing_ranges(_covered_intervals(self.target_table) + self_done,
+                                    ORIGIN_HEIGHT, latest)
+            if not header:                       # 首轮才打（洞已含别人补掉的修正）
+                _print_update_header(self.target_table, self._source_names(), holes, latest,
                                      depends=self.depends)
                 header = True
-            if cursor >= latest:                 # 追平上游 → catch-up 结束
-                print(f"[update][补块] 已追平 source（高度 {cursor:,}）→ 转【实时】", flush=True)
+            if not holes:                        # 没洞了 = 追平上游 → catch-up 结束
+                print(f"[update][补块] 已追平 source（高度 {latest:,}）→ 转【实时】", flush=True)
                 return
-            hi = min(latest, cursor + BATCH)
-            triples = _fetch_block_triples(chain, cursor + 1, hi)
-            if not triples:
-                # chain.block 本应无洞：空 = scan 异常/上游缺块，别静默停
-                raise RuntimeError(
-                    f"catch-up: chain.block.{chain} 在 [{cursor + 1}, {hi}] 无块"
-                    f"（source latest={latest}），疑似 scan 异常或上游缺块")
-            run_blocks(triples, trigger_sources, make_handler)   # 同步；失败即 raise 停
-            cursor = hi                          # 本地游标推进（不看 target._height 刷没刷）
-            if tick.due():
-                _print_catch_up_progress(cursor, start_height, latest, t0)
+            todo = sum(hi - lo + 1 for lo, hi in holes)
+            deadline = time.monotonic() + RESCAN_S
+            for lo, hi in holes:
+                cursor = lo - 1                  # 洞是闭区间，从 lo 这一块开始补
+                while cursor < hi:
+                    top = min(hi, cursor + BATCH)
+                    triples = _fetch_block_triples(chain, cursor + 1, top)
+                    if not triples:
+                        # chain.block 本应无洞：空 = scan 异常/上游缺块，别静默停
+                        raise RuntimeError(
+                            f"catch-up: chain.block.{chain} 在 [{cursor + 1}, {top}] 无块"
+                            f"（source latest={latest}），疑似 scan 异常或上游缺块")
+                    run_blocks(triples, trigger_sources, make_handler)  # 同步；失败即 raise 停
+                    done += top - cursor
+                    if self_done and self_done[-1][1] >= cursor:   # 和上一段接上就合并
+                        self_done[-1] = (self_done[-1][0], top)
+                    else:
+                        self_done.append((cursor + 1, top))
+                    cursor = top
+                    if tick.due():
+                        _print_catch_up_progress(cursor, done, todo, t0)
+                    if time.monotonic() >= deadline:
+                        break                    # 到点了 → 回轮首重扫（别人可能补了一大段）
+                if time.monotonic() >= deadline:
+                    break
 
     def _blocks(self, sub):
         """从 Subscribe 出 Block：单 trigger 且无 depends 直接消费；否则走 Aligned 对齐。"""
