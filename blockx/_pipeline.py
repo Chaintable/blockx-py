@@ -267,6 +267,19 @@ class _Ticker:
         return False
 
 
+def _print_submit_caveat(target):
+    """开工前先讲清楚：后面进度里的数字都是**提交**进度，不是落库进度。
+
+    和 backfill 汇总（`BackfillResult.__str__`）说的是同一件事：task 成功只代表 worker 受理
+    了这段活儿，写库是后台异步做的。update 长跑，用户多半只盯着进度行看，所以这句必须在
+    header 里说一次，否则"已提交到高度 X"很容易被当成"数据已经到 X 了"。
+    """
+    print("[update] ⚠ 下面进度里的「已提交」= 任务派下去了、worker 受理了，"
+          "不等于数据已经落表：", flush=True)
+    print("[update]   写库是后台异步做的，提交完还要一段时间才陆续可查。", flush=True)
+    print(f"[update]   看真实进度：到前端 table 页面看 {target} 的 _write 表。", flush=True)
+
+
 def _print_update_header(target, source_names, holes, latest, depends=None):
     """update 开工前先把【当前高度分布】摊开讲清楚（尤其"要从 0 开始补"这个坑）。
 
@@ -284,6 +297,7 @@ def _print_update_header(target, source_names, holes, latest, depends=None):
     print(f"[update] source 最新共识高度 = {latest:,}", flush=True)
     if not holes:
         print("[update] target 在该高度内没有空洞 → 跳过【补块】，直接进【实时】", flush=True)
+        _print_submit_caveat(target)
         print("=" * 56, flush=True)
         return
     head = "、".join(f"[{lo:,}, {hi:,}]" for lo, hi in holes[:3])
@@ -300,14 +314,19 @@ def _print_update_header(target, source_names, holes, latest, depends=None):
               f"建议另开一个 pipe.backfill 成批补（快得多，两边可以同时跑）：", flush=True)
         print(f"[update]     pipe.backfill(block_start={holes[0][0]}, block_end={latest})",
               flush=True)
+    _print_submit_caveat(target)
     print("=" * 56, flush=True)
 
 
 def _print_catch_up_progress(cursor, done, total, t0):
-    """catch-up 进度：现在补到哪、这轮还剩多少、速率 + ETA（由 _Ticker 节流调用）。"""
+    """catch-up 进度：现在提交到哪、这轮还剩多少、速率 + ETA（由 _Ticker 节流调用）。
+
+    `cursor` 是**本地游标**（提交到哪了），不是 `_height` 里登记的高度——所以措辞是
+    "已提交到"不是"已补到"，落库进度见 `_print_submit_caveat` 指的 `_write` 表。
+    """
     elapsed = time.monotonic() - t0
-    line = (f"[update][补块] 已补到高度 {cursor:,}"
-            f"（本次补了 {done:,} 块，本轮待补 {total:,}）")
+    line = (f"[update][补块] 已提交到高度 {cursor:,}"
+            f"（本次提交 {done:,} 块，本轮待补 {total:,}）")
     if done > 0 and elapsed > 0 and total > 0:
         rate = done / elapsed
         line += (f" | {min(done / total, 1) * 100:.1f}%"
@@ -760,7 +779,8 @@ class Pipeline:
                                      depends=self.depends)
                 header = True
             if not holes:                        # 没洞了 = 追平上游 → catch-up 结束
-                print(f"[update][补块] 已追平 source（高度 {latest:,}）→ 转【实时】", flush=True)
+                print(f"[update][补块] 已追平 source（高度 {latest:,}，按 `_height` 实际登记"
+                      f"判定，不是本地游标）→ 转【实时】", flush=True)
                 return
             todo = sum(hi - lo + 1 for lo, hi in holes)
             deadline = time.monotonic() + RESCAN_S
@@ -831,7 +851,7 @@ class Pipeline:
                 run_one_block(triple, trigger_sources, make_handler, timeout=None)
                 n += 1
                 if tick.due():
-                    print(f"[update][实时] 已处理到高度 {triple['height']:,}"
+                    print(f"[update][实时] 已提交到高度 {triple['height']:,}"
                           f"（本次实时共 {n:,} 块）", flush=True)
                 if max_blocks is not None and n >= max_blocks:
                     return True
@@ -864,6 +884,7 @@ class Pipeline:
             print(f"[update] target = {self.target_table}（L1 普通表，无区块高度进度）", flush=True)
             print(f"[update] source = {', '.join(self._source_names())}", flush=True)
             print("[update] 无高度可续 → 跳过【补块】，直接进【实时】", flush=True)
+            _print_submit_caveat(self.target_table)
             print("=" * 56, flush=True)
             self._subscribe_and_process(make_handler, l1_lookback_s)  # L1：长驻订阅
             return
