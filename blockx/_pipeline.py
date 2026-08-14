@@ -341,6 +341,7 @@ class BackfillResult:
     tail_written_rows: int = 0             # 首尾 block 段落库行数
     block_start: Optional[int] = None      # 本次回填的高度区间（打汇总用）
     block_end: Optional[int] = None
+    target_table: Optional[str] = None     # 写到哪张表（汇总里指路"去哪看真实进度"用）
     retry_rounds: int = 0                  # 收尾自动重试跑了几轮（0 = 没失败过，没重试）
     retry_recovered_blocks: int = 0        # 重试救回来多少块
     wall_seconds: float = 0.0              # 整段耗时（含成批段、逐块段和收尾重试）
@@ -389,6 +390,11 @@ class BackfillResult:
 
         成批段和逐块段合在一张表里说，失败一律换算成【高度区间】并附重跑命令——报 bundle
         号用户没法直接用（backfill 的入参是高度）。
+
+        措辞上一律说"已提交"不说"成功"：task 返回成功只代表 worker 受理了这段活儿、写库
+        任务已经派下去，落库是后台异步做的，这一刻数据不一定都进表了。所以最后固定附一句
+        去哪看真实进度（前端 table 页面的 `_write` 表），免得用户拿这份汇总当"数据已经齐了"
+        的凭证。不指路 `._height` / `._bundle`——那是内部登记表，不作为推荐用法。
         """
         span = (f"[{self.block_start:,}, {self.block_end:,}] 共 "
                 f"{self.block_end - self.block_start + 1:,} 块"
@@ -397,10 +403,11 @@ class BackfillResult:
         n_failed_blocks = sum(hi - lo + 1 for lo, hi, _c, _m in failed)
 
         lines = ["=" * 56]
-        lines.append(f"[backfill] 汇总 {'✓ 全部成功' if self.ok else '✗ 有失败'}"
+        lines.append(f"[backfill] 汇总 {'✓ 全部提交成功' if self.ok else '✗ 有提交失败'}"
                      + (f" | 区间 {span}" if span else ""))
-        lines.append(f"  耗时 {_fmt_duration(self.wall_seconds)} | 落库 {self.written_rows:,} 行")
-        lines.append(f"  成功 {self.done_blocks:,} 块  |  失败 {n_failed_blocks:,} 块")
+        lines.append(f"  耗时 {_fmt_duration(self.wall_seconds)} | "
+                     f"worker 报告写入 {self.written_rows:,} 行")
+        lines.append(f"  已提交 {self.done_blocks:,} 块  |  提交失败 {n_failed_blocks:,} 块")
         if self.retry_rounds:
             lines.append(f"  期间自动重试了 {self.retry_rounds} 轮，"
                          f"救回 {self.retry_recovered_blocks:,} 块"
@@ -423,6 +430,10 @@ class BackfillResult:
                 lines.append(f"    pipe.backfill(block_start={lo}, block_end={hi})")
             if len(failed) > MAX_FAIL_LINES:
                 lines.append(f"    …（其余见 result.failed_ranges）")
+        lines.append("  ⚠ 这里的「已提交」= 任务派下去了、worker 受理了，不等于数据已经落表：")
+        lines.append("    写库是后台异步做的，提交完还要一段时间才陆续可查。")
+        tbl = self.target_table or "目标表"
+        lines.append(f"    看真实进度：到前端 table 页面看 {tbl} 的 _write 表。")
         lines.append("=" * 56)
         return "\n".join(lines)
 
@@ -696,7 +707,7 @@ class Pipeline:
         result = BackfillResult(
             bundle_summary=bundle_summary, tail_done=tail_done,
             tail_failures=tail_failures, tail_written_rows=tail_written,
-            block_start=block_start, block_end=block_end,
+            block_start=block_start, block_end=block_end, target_table=self.target_table,
             retry_rounds=retry_rounds, retry_recovered_blocks=retry_recovered,
             wall_seconds=time.monotonic() - t_all)
         print(result, flush=True)   # 自动打印汇总；返回值留给需要程序化判断的调用方
