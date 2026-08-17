@@ -8,8 +8,9 @@ P0 范围：trigger 表 = block table，目标表 = block table。
      2 次；并发多高由后端还给不给得出 slot 决定，客户端不设上限；
   3. 全部完成后返回 BackfillSummary，汇报失败情况。
 
-Phase 1：bundleBucket 恒指 trigger 表的 S3 副本，不走 spark 预处理；operator 若传则
-原样透传到 config（后端 duckdb-go 处理小规模），阈值/spark 决策见 Phase 2/3。
+config 只报 tableId + bundle 号，数据文件由后端自己找（见 blockx/_call_config.py），
+所以回填这一层已经**没有任何 IO**：提交前不再连 Glue 解析、也不再跑 spark 预过滤；
+operator 若传则原样透传到 config，由后端 duckdb-go 过滤。
 """
 
 import asyncio
@@ -20,7 +21,7 @@ from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 from typing import List, Optional
 
-from blockx._async_engine import map_submit, run_blocking
+from blockx._async_engine import map_submit
 from blockx._bundle import bundle_height_range
 from blockx._task import BLOCK_ONLY_HANDLERS, TaskBuilder, handler_proto_type
 
@@ -73,26 +74,6 @@ class _DefaultProgress:
                 f" | ~{rate:.1f} bundle/s"
             )
         print(line, flush=True)
-
-
-def _config_has_operator(config) -> bool:
-    """模板里任一 trigger source 带了 operator（过滤条件）。"""
-    sources = getattr(config, "triggerSources", None) or []
-    return any(isinstance(s, dict) and s.get("operator") for s in sources)
-
-
-def _resolve_spark_runner(spark_runner):
-    """Phase 2 spark 提交器：显式传入优先，否则懒导入 blockx.spark_submit（item B）。"""
-    if spark_runner is not None:
-        return spark_runner
-    try:
-        from blockx._internal.spark_submit import run_spark_filter
-    except ModuleNotFoundError as e:
-        raise RuntimeError(
-            "use_spark=True 且 config 带 operator，需要 spark 预过滤，但 Phase 2 集群提交"
-            "（blockx/_internal/spark_submit.py）尚未接入；可显式传 spark_runner=… 注入。"
-        ) from e
-    return run_spark_filter
 
 
 @dataclass
@@ -167,51 +148,6 @@ class BackfillSummary:
         return "\n".join(lines)
 
 
-def _build_prefetch_resolver(config, start_bundle_id, end_bundle_id):
-    """整段一次预解析每个 trigger 源表的 {bundle: file} map，返回带兜底的 resolver。
-
-    map 命中 → 直接返回（内存查表，零 IO）。未命中分两种，靠预解析回来的 complete 区分：
-      整段已权威扫过 → 就是空 bundle，直接给 NO_BUNDLE_FILE，同样零 IO。稀疏表、或回填
-        区间超出该表已有高度时，未命中才是常态；每个都回头问一次服务端，等于把整段预解析
-        又退化成 N 次全表 PlanFiles（有效表名没定下来时还是 base + ._archive 两次）。
-      布局存疑 / 预解析失败 → 回退 resolve_bundle_file 逐 bundle 权威解析，语义与不预解析
-        完全一致（该报错的照样报错）。
-    """
-    from blockx._bundle import NO_BUNDLE_FILE
-    from blockx._internal.io import resolve_bundle_file, resolve_bundle_file_map
-
-    sources = getattr(config, "triggerSources", None) or []
-    maps = {}
-    for s in sources:
-        table = s.get("table") if isinstance(s, dict) else None
-        tname = getattr(table, "name", table) if table is not None else ""
-        if not tname or tname in maps:
-            continue
-        try:
-            maps[tname] = resolve_bundle_file_map(tname, start_bundle_id, end_bundle_id)
-        except Exception as e:  # noqa: BLE001 —— 预解析失败不致命：整表回退逐 bundle
-            # 但**必须说出来**：退化后每个 bundle 各来一次全表 PlanFiles，代价是几百倍，
-            # 且只表现为「慢 + proxy CPU 打满」，不报错——以前这里静默吞，问题查不出来。
-            maps[tname] = None
-            print(
-                f"[backfill] ⚠ {tname} 整段预解析失败，退化成逐 bundle 解析"
-                f"（慢几百倍，且会打满 proxy CPU）：{type(e).__name__}: {e}",
-                flush=True,
-            )
-
-    def resolver(table_name, number):
-        entry = maps.get(table_name)
-        if entry is not None:
-            mp, complete = entry
-            if number in mp:
-                return mp[number]
-            if complete:
-                return NO_BUNDLE_FILE   # 整段权威扫过，没有就是空 bundle —— 不再问服务端
-        return resolve_bundle_file(table_name, number)
-
-    return resolver
-
-
 def _written_rows(result) -> int:
     """从 task 结果的 handler_result（写入 handler 的 payload）取实际落库行数，取不到按 0。"""
     hr = getattr(result, "handler_result", None)
@@ -223,24 +159,18 @@ def _written_rows(result) -> int:
     return 0
 
 
-async def _run_one(bundle_id, config, handler, resolver, retry, timeout, gate):
-    """解析 + 提交单个 bundle，失败重试至多 retry 次。返回 (bundle_id, ok, code, msg, written)。
+async def _run_one(bundle_id, config, handler, retry, timeout, gate):
+    """提交单个 bundle，失败重试至多 retry 次。返回 (bundle_id, ok, code, msg, written)。
 
-    config.for_bundle(n) 经 resolver 把 trigger 表解析成该 bundle 的具体 parquet 文件路径
-    （iceberg）；每次尝试重建 Task（拿新 task_id）submit，避免重试复用同一 id。解析是同步
-    阻塞的（没命中预解析时要现连 Glue），丢进线程池，别卡住事件循环。
-
-    解析结果**跨尝试复用**：重试要的只是新 task_id，而同一个 bundle 解析出来的文件路径不会
-    变。每次尝试重解析 = 每次尝试再来一趟全表 PlanFiles（retry 默认 2 → 最多 3 趟），纯属
-    白烧服务端 CPU。解析本身失败时 call_config 仍是 None，照旧会重试。
+    config.for_bundle(n) 只是往模板里填个 bundle 号（纯内存，不做 IO），所以整个协程从头到
+    尾只有一次网络往返 = 提交 task。每次尝试重建 Task（拿新 task_id）submit，避免重试复用
+    同一 id。
     """
     last_code = "UNKNOWN"
     last_message = ""
-    call_config = None
+    call_config = config.for_bundle(bundle_id)
     for _ in range(retry + 1):
         try:
-            if call_config is None:
-                call_config = await run_blocking(config.for_bundle, bundle_id, resolver)
             result_handler = handler.for_bundle(bundle_id)
             task = TaskBuilder.build(call_config=call_config, handler=result_handler)
             # 集群由 Task.submit_async 按 config/handler 类型自动判定（BlockBundleCallConfig
@@ -256,7 +186,7 @@ async def _run_one(bundle_id, config, handler, resolver, retry, timeout, gate):
             )
         except asyncio.CancelledError:   # 整段中止时别当成"这个 bundle 失败了"去重试
             raise
-        except Exception as e:  # noqa: BLE001 —— 解析/提交任意异常都计入失败码，继续重试
+        except Exception as e:  # noqa: BLE001 —— 提交的任意异常都计入失败码，继续重试
             last_code = f"EXC:{type(e).__name__}"
             last_message = str(e)
     return (bundle_id, False, last_code, last_message, 0)
@@ -295,17 +225,14 @@ def run_bundle_ids(
     concurrency: Optional[int] = None,
     retry: int = DEFAULT_RETRY,
     timeout: Optional[float] = None,
-    resolver=None,
-    prefetch_resolve: bool = True,
     progress=None,
     abort_if_first_fails: bool = False,
     retry_later: bool = False,
 ) -> BackfillSummary:
     """对**给定的一组** bundle id 各提交一个 task —— 不要求连续。
 
-    `backfill_block_bundles` 是它的"连续区间"版（多做区间校验和 spark 预过滤后调进来）；
-    整段跑完后重试那几个零散的失败 bundle 也走这里。参数含义同 `backfill_block_bundles`，
-    另有：
+    `backfill_block_bundles` 是它的"连续区间"版（多做一道区间校验后调进来）；整段跑完后
+    重试那几个零散的失败 bundle 也走这里。参数含义同 `backfill_block_bundles`，另有：
 
         retry_later: 只影响提示措辞——True 表示调用方跑完还会统一重试，失败那行会写明
                      "稍后统一重试"，免得用户看到 ✗ 以为已经定案。
@@ -314,22 +241,6 @@ def run_bundle_ids(
     _check_handler(handler)
     concurrency = _check_concurrency(concurrency)
     on_progress = _DefaultProgress() if progress is None else progress
-
-    # 预解析：把 [min,max] 的 bundle→文件 映射整段拿回来，替代逐 bundle 各来一次重解析。
-    # proxy 侧 Glue.ResolveDataFiles 对大 trigger 表每次都 LoadTable+PlanFiles（~1.5s 且并发
-    # 扩展性差 —— 这是 concurrency 拉不上去的真正瓶颈）；一段区间一次调用同样 ~1.5s，于是 N 个
-    # bundle 的解析从 N×1.5s 降到几×1.5s（区间按 _RESOLVE_CHUNK_BUNDLES 分批，见 io.py：
-    # 响应大小随 bundle 数线性涨，一批要太宽会顶爆链路上的 gRPC 消息上限）。
-    #
-    # 但只在**确实更省**时才预解析：两条路单次成本一样（都是一趟全表 PlanFiles），比的是次数
-    # ——预解析 ceil(跨度/批大小) 次 vs 逐 bundle len(bundle_ids) 次。整段连续回填时前者小几个
-    # 数量级；而收尾统一重试拿着零散的几个失败 bundle 再进来时，跨度还是整段，预解析反而更贵
-    # （3 个失败 bundle 散在 30 万跨度里 = 30 次调用只为查 3 个，且每轮重试都来一遍）。
-    if resolver is None and prefetch_resolve and bundle_ids:
-        from blockx._internal.io import resolve_chunk_count
-        lo_b, hi_b = min(bundle_ids), max(bundle_ids)
-        if resolve_chunk_count(lo_b, hi_b) < len(bundle_ids):
-            resolver = _build_prefetch_resolver(config, lo_b, hi_b)
 
     summary = BackfillSummary(total=len(bundle_ids))
     t0 = time.monotonic()
@@ -341,7 +252,7 @@ def run_bundle_ids(
         # 抖动误判成配置错误 —— 哪怕调用方传了 retry=0（失败留到最后统一重试），它也照旧
         # 当场重试。map_submit 先把第一件活儿单独跑完，这里的 n == first 就是那一件。
         r = max(retry, DEFAULT_RETRY) if (abort_if_first_fails and n == first) else retry
-        return await _run_one(n, config, handler, resolver, r, timeout, gate)
+        return await _run_one(n, config, handler, r, timeout, gate)
 
     # 并发跑：一个 bundle 一个协程，不占线程；能同时跑多少由后端还给不给得出 slot 决定
     runs = map_submit(bundle_ids, _one, concurrency=concurrency, label="backfill")
@@ -398,10 +309,6 @@ def backfill_block_bundles(
     concurrency: Optional[int] = None,  # DEPRECATED：见 docstring
     retry: int = DEFAULT_RETRY,
     timeout: Optional[float] = None,
-    resolver=None,
-    use_spark: bool = False,
-    spark_runner=None,
-    prefetch_resolve: bool = True,
     progress=None,
     abort_if_first_fails: bool = True,
     retry_later: bool = False,
@@ -428,26 +335,9 @@ def backfill_block_bundles(
         timeout: 单 task 在 worker 上的执行上限（秒）→ TaskInput.task_timeout_ms，由 worker
                   enforce（到点 kill、返回 TIMED_OUT）；None 用 worker 默认。注意：这不是客户端等待时长。
                   上限受 worker maxTaskTimeoutMs 限制（当前部署 8h），超限被 worker 拒（InvalidArgument）。
-        resolver: resolver(table_name, number) -> bundleBucket(完整文件路径)；
-                  None 时用 blockx._internal.io.resolve_bundle_file（连 Glue iceberg 解析）。
-        use_spark: 是否启用 spark 预过滤（默认 False）。为 True **且** config 带 operator
-                  时，先用 spark 预过滤（Phase 2）；否则一律走 Phase 1（iceberg 解析 +
-                  operator 透传给后端 duckdb-go），与 bundle 数无关。
-        prefetch_resolve: 是否整段预解析 bundle→文件 映射（默认 True）。仅在未显式传
-                  resolver 时生效，且只在**次数确实更少**时才真去预解析（ceil(跨度/批大小)
-                  比 bundle 个数少；零散重试那几个 bundle 就不划算了）。开时 N 个 bundle
-                  的 iceberg 解析从 N 次 proxy 调用降到 ceil(N/批大小) 次（批大小见
-                  io._RESOLVE_CHUNK_BUNDLES；对大 trigger 表这是并发拉不上去的主因）；整段
-                  权威扫过后的未命中直接当空 bundle，只有布局存疑 / 预解析失败才回退逐
-                  bundle 权威解析。
-                  传 False 复原逐 bundle 解析（做对照 / 排查用）。
-        spark_runner: Phase 2 spark 提交器，签名 (config, start, end, *, timeout) ->
-                  (config_for_submit, resolver)：config_for_submit 是 operator 已剥离的模板，
-                  resolver 把被过滤的表映射到 spark 输出文件 / "NO_BUNDLE_FILE"。None 时懒导入
-                  blockx.spark_submit.run_spark_filter。
         progress: 进度回调。大区间（成百上千 bundle）回填耗时长，默认会打印进度避免“干等”：
                   - None（默认）：打印进度到 stdout —— 每完成约 1% 打一行，带 elapsed / 速率 /
-                    ETA / 预计完成时刻（_DefaultProgress）；spark 阶段状态另由 spark_submit 打。
+                    ETA / 预计完成时刻（_DefaultProgress）。
                   - callable：每个 bundle 完成时调用 progress(done, total, bundle_id, ok)，
                     自行决定如何显示（此时不打默认 bundle 进度行）。
                   - 想静默：传 progress=lambda *a: None。
@@ -459,43 +349,10 @@ def backfill_block_bundles(
         raise ValueError(
             f"end_bundle_id({end_bundle_id}) < start_bundle_id({start_bundle_id})"
         )
-    # handler 在 spark 预过滤之前就查——别为一个注定跑不成的回填先提交一个 EMR job
     _check_handler(handler)
     concurrency = _check_concurrency(concurrency)
-    bundle_count = end_bundle_id - start_bundle_id + 1
-    # Phase 2 决策：显式 use_spark=True + 有 operator → spark 预过滤，结果换进 config/resolver。
-    # 默认（use_spark=False）一律不走 spark。spark job 失败 → runner 抛 RuntimeError，整批
-    # abort（不进 per-bundle 重试）。
-    cleanup = None
-    if _config_has_operator(config) and use_spark:
-        if progress is None:
-            print(
-                f"[backfill] spark 预过滤 {bundle_count} 个 bundle"
-                f"（{start_bundle_id}-{end_bundle_id}），提交 EMR job 并等待完成…",
-                flush=True,
-            )
-        runner = _resolve_spark_runner(spark_runner)
-        # 不复用 per-task 的 timeout —— 它是给单 bundle task.submit 的（几十秒级），若拿去当
-        # spark job 等待上限会把 EMR 过滤 job（分钟级）误 cancel。spark 用自己的内置默认。
-        new_config, new_resolver = runner(
-            config, start_bundle_id, end_bundle_id
-        )
-        config = new_config
-        if new_resolver is not None:  # None = operator 里没有可下推的过滤，照旧
-            resolver = new_resolver
-            cleanup = getattr(new_resolver, "cleanup", None)
-
-    try:
-        return run_bundle_ids(
-            range(start_bundle_id, end_bundle_id + 1), config, handler,
-            concurrency=concurrency, retry=retry, timeout=timeout, resolver=resolver,
-            prefetch_resolve=prefetch_resolve, progress=progress,
-            abort_if_first_fails=abort_if_first_fails, retry_later=retry_later,
-        )
-    finally:
-        # spark staging 目录在全部 task 提交完后即可删（lifecycle 1 天兜底崩溃情形）
-        if cleanup is not None:
-            try:
-                cleanup()
-            except Exception:  # noqa: BLE001 —— 清理失败不影响回填结果，有 lifecycle 兜底
-                pass
+    return run_bundle_ids(
+        range(start_bundle_id, end_bundle_id + 1), config, handler,
+        concurrency=concurrency, retry=retry, timeout=timeout, progress=progress,
+        abort_if_first_fails=abort_if_first_fails, retry_later=retry_later,
+    )
