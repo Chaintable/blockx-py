@@ -135,9 +135,9 @@ class Router:
             raise ValueError("router_id is required")
         self._router_id: str = router_id
 
-    # 服务端查询入参：code_hash（Debug 路径）、contract_id / vector（Contract 路径）。
+    # 服务端查询入参：code_hash（Debug 路径）、contract_id / query（Contract 路径）。
     # find_functions 至少需要其一，缺失时后端无从检索。
-    _QUERY_INPUT_KEYS = ("code_hash", "contract_id", "vector")
+    _QUERY_INPUT_KEYS = ("code_hash", "contract_id", "query")
 
     # 相似度门限：只保留 score >= 0.8 的命中（score = 1 - distance，越大越相似，
     # self-match ≈ 1）。低于门限的噪声命中直接丢弃。
@@ -154,13 +154,13 @@ class Router:
             params: 查询参数字典。约定键：
                 - ``code_hash``：Debug router 的查询键（selector hash），缺失时
                   后端直接返回空列表；
-                - ``contract_id`` / ``vector``：Contract router 的查询键——前者是
+                - ``contract_id`` / ``query``：Contract router 的查询键——前者是
                   合约标识，后者是**已编码的特征向量**（JSON float 数组字符串，
-                  如 ``json.dumps(encode(...))``）；传 ``vector`` 时后端跳过
+                  如 ``json.dumps(encode(...))``）；传 ``query`` 时后端跳过
                   encode 链路，直接对 HNSW 索引检索；
                 - ``router_id``：以构造时为准，调用方传入的同名键会被覆盖。
 
-            至少需要 code_hash / contract_id / vector 之一。
+            至少需要 code_hash / contract_id / query 之一。
 
         Returns:
             匹配的函数名列表。
@@ -169,7 +169,7 @@ class Router:
         if params is None:
             params = {}
         if not any(k in params for k in self._QUERY_INPUT_KEYS):
-            raise ValueError("one of code_hash/contract_id/vector is required")
+            raise ValueError("one of code_hash/contract_id/query is required")
         # 强制覆盖：router_id 以构造 Router 时传入的为准，调用方无法改写
         params["router_id"] = self._router_id
         req = _pb2().FindFunctionsRequest()
