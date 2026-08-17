@@ -39,12 +39,23 @@ class RouterStub(object):
                 request_serializer=router__pb2.FindFunctionsRequest.SerializeToString,
                 response_deserializer=router__pb2.FindFunctionsResponse.FromString,
                 _registered_method=True)
+        self.FindFunctionsWithScores = channel.unary_unary(
+                '/router.v1.Router/FindFunctionsWithScores',
+                request_serializer=router__pb2.FindFunctionsRequest.SerializeToString,
+                response_deserializer=router__pb2.FindFunctionsWithScoresResponse.FromString,
+                _registered_method=True)
 
 
 class RouterServicer(object):
     """Missing associated documentation comment in .proto file."""
 
     def FindFunctions(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def FindFunctionsWithScores(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -57,6 +68,11 @@ def add_RouterServicer_to_server(servicer, server):
                     servicer.FindFunctions,
                     request_deserializer=router__pb2.FindFunctionsRequest.FromString,
                     response_serializer=router__pb2.FindFunctionsResponse.SerializeToString,
+            ),
+            'FindFunctionsWithScores': grpc.unary_unary_rpc_method_handler(
+                    servicer.FindFunctionsWithScores,
+                    request_deserializer=router__pb2.FindFunctionsRequest.FromString,
+                    response_serializer=router__pb2.FindFunctionsWithScoresResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -86,6 +102,33 @@ class Router(object):
             '/router.v1.Router/FindFunctions',
             router__pb2.FindFunctionsRequest.SerializeToString,
             router__pb2.FindFunctionsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def FindFunctionsWithScores(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/router.v1.Router/FindFunctionsWithScores',
+            router__pb2.FindFunctionsRequest.SerializeToString,
+            router__pb2.FindFunctionsWithScoresResponse.FromString,
             options,
             channel_credentials,
             insecure,

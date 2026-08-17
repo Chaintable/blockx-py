@@ -6,6 +6,7 @@ option go_package = "github.com/chaintable/router/go/gen;routerpb";
 
 service Router {
   rpc FindFunctions(FindFunctionsRequest) returns (FindFunctionsResponse);
+  rpc FindFunctionsWithScores(FindFunctionsRequest) returns (FindFunctionsWithScoresResponse);
 }
 
 message FindFunctionsRequest {
@@ -14,4 +15,13 @@ message FindFunctionsRequest {
 
 message FindFunctionsResponse {
   repeated string functions = 1;
+}
+
+message FunctionScore {
+  string function_id = 1;
+  float score = 2;
+}
+
+message FindFunctionsWithScoresResponse {
+  repeated FunctionScore scores = 1;
 }

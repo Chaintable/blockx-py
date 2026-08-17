@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0crouter.proto\x12\trouter.v1\"\x82\x01\n\x14\x46indFunctionsRequest\x12;\n\x06params\x18\x01 \x03(\x0b\x32+.router.v1.FindFunctionsRequest.ParamsEntry\x1a-\n\x0bParamsEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\t:\x02\x38\x01\"*\n\x15\x46indFunctionsResponse\x12\x11\n\tfunctions\x18\x01 \x03(\t2\\\n\x06Router\x12R\n\rFindFunctions\x12\x1f.router.v1.FindFunctionsRequest\x1a .router.v1.FindFunctionsResponseB.Z,github.com/chaintable/router/go/gen;routerpbb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0crouter.proto\x12\trouter.v1\"\x82\x01\n\x14\x46indFunctionsRequest\x12;\n\x06params\x18\x01 \x03(\x0b\x32+.router.v1.FindFunctionsRequest.ParamsEntry\x1a-\n\x0bParamsEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\t:\x02\x38\x01\"*\n\x15\x46indFunctionsResponse\x12\x11\n\tfunctions\x18\x01 \x03(\t\"3\n\rFunctionScore\x12\x13\n\x0b\x66unction_id\x18\x01 \x01(\t\x12\r\n\x05score\x18\x02 \x01(\x02\"K\n\x1f\x46indFunctionsWithScoresResponse\x12(\n\x06scores\x18\x01 \x03(\x0b\x32\x18.router.v1.FunctionScore2\xc4\x01\n\x06Router\x12R\n\rFindFunctions\x12\x1f.router.v1.FindFunctionsRequest\x1a .router.v1.FindFunctionsResponse\x12\x66\n\x17\x46indFunctionsWithScores\x12\x1f.router.v1.FindFunctionsRequest\x1a*.router.v1.FindFunctionsWithScoresResponseB.Z,github.com/chaintable/router/go/gen;routerpbb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -40,6 +40,10 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_FINDFUNCTIONSREQUEST_PARAMSENTRY']._serialized_end=158
   _globals['_FINDFUNCTIONSRESPONSE']._serialized_start=160
   _globals['_FINDFUNCTIONSRESPONSE']._serialized_end=202
-  _globals['_ROUTER']._serialized_start=204
-  _globals['_ROUTER']._serialized_end=296
+  _globals['_FUNCTIONSCORE']._serialized_start=204
+  _globals['_FUNCTIONSCORE']._serialized_end=255
+  _globals['_FINDFUNCTIONSWITHSCORESRESPONSE']._serialized_start=257
+  _globals['_FINDFUNCTIONSWITHSCORESRESPONSE']._serialized_end=332
+  _globals['_ROUTER']._serialized_start=335
+  _globals['_ROUTER']._serialized_end=531
 # @@protoc_insertion_point(module_scope)
