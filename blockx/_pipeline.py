@@ -8,7 +8,10 @@ blockdb-py 懒导入：Pipeline 运行期要读 `_height` / 起订阅 / 查 meta
 但不在 `import blockx` 时硬依赖（对齐 iceberg 的懒导入约定）。
 """
 
+import queue
+import threading
 import time
+import traceback
 from dataclasses import dataclass
 from typing import Optional
 
@@ -28,8 +31,11 @@ BATCH = 300                       # catch-up 每小批高度数（= scan 批 = �
 RESCAN_S = 60                     # 补块时隔多久重扫一次 target `_height`（看别人补到哪了）
 REALTIME_SEAM_LOOKBACK_S = 5 * 60    # 追平转订阅：小窗重叠起点（幂等兜底）
 L1_LOOKBACK_S = 20 * 60              # L1 target 无高度进度 → 默认回看
-FALLBACK_LAG = 5                     # 实时中落后超过它 → 回 catch-up 并行补
 PROGRESS_INTERVAL_S = 5              # update 进度打印间隔（秒）：太密刷屏、太疏看不到动静
+IDLE_CHECK_S = 3 * 60                # 实时段：这么久没块可处理就自查一次（在等谁 / 是不是漏块了）
+REALTIME_RESTART_WAIT_S = 10         # 实时段异常结束后，隔多久重新订阅（防原地打转）
+PUMP_JOIN_S = 10                     # 退出实时段时等收块线程收摊的上限
+_STREAM_END = object()               # 队列里的哨兵：收块线程结束了
 MAX_FAIL_LINES = 20                  # 汇总里最多逐条列几段失败（再多只给个数，免得刷屏）
 # backfill 的重试策略：**不在中途重试**，整段跑完后把失败的统一扫 RETRY_ROUNDS 轮。
 # 当场重试多半撞的是同一堵墙（slot 被占满 / 后端在扩容 / 上游抖动），隔一段时间再来成功率
@@ -819,30 +825,97 @@ class Pipeline:
             for _table_id, block in sub.listen():
                 yield block
 
-    def _subscribe_and_process(self, make_handler, lookback_s, *,
-                               max_blocks=None, break_if_lag=False):
+    def _idle_status(self, idle_s):
+        """实时段一直没块可处理时，打一行「在等谁」。**只打日志，不做任何动作。**
+
+        没块可处理是**正常状态**：上游没往前走、或者上游那些高度是 bundle 写的（bundle
+        写按设计不发订阅事件，只有新鲜块才发），实时段就该一直等着，等下一个真事件。
+        中间落下的高度**不由 update 补**——那是 backfill 的活（见 update 的 docstring）。
+
+        以前这种情况是一行都不打，看着和卡死一模一样；现在把「每个上游到哪了、target
+        到哪了」摊开，一眼能看出是谁没动。
+        """
+        try:
+            heights = _upstream_heights(self._upstream_names())
+        except Exception as e:   # noqa: BLE001 —— 打日志失败不该拖垮管道
+            print(f"[update][实时] 空闲自查没查成（{type(e).__name__}: {e}），继续等新块",
+                  flush=True)
+            return
+        parts = "、".join(f"{n}={h:,}" for n, h in heights.items())
+        mins = max(1, int(idle_s // 60))
+        print(f"[update][实时] 过去 {mins} 分钟没有新块可处理（正常，等下一个订阅事件）。"
+              f"上游共识高度：{parts}", flush=True)
+
+    def _subscribe_and_process(self, make_handler, lookback_s, *, max_blocks=None):
         """起订阅（start_at = now - lookback），每来一个 block 提交一个 block task。
 
-        break_if_lag: 落后 source 超过 FALLBACK_LAG → 返回 False（上层回 catch-up 并行补）。
-        max_blocks:   处理这么多块后返回 True（测试用；生产传 None 长驻）。
+        **进了实时就一直实时**：订阅流断了由 blockdb `Subscribe` 自己退避重连；没块来就
+        等着。**不会因为落后而退回补块**——落下的高度由用户自己 backfill 补（定稿：实时段
+        只认订阅事件，来一个处理一个，中间的洞不归它管）。
 
-        进度自动打印：进来先说明「实时订阅、从几分钟前起」，之后每隔 PROGRESS_INTERVAL_S 秒
-        打一行当前处理到的块高度（用流里的 block，不额外查共识）。
+        返回 True 只有一种情况：max_blocks 跑满（测试用）。返回 False = 订阅侧彻底结束了
+        （被 close / 收块线程抛异常），请上层重新订阅。
+
+        为什么要开一个线程收 block：主线程直接 `for block in 订阅流` 的话，没块来就永远
+        阻塞在那，一行状态都打不出来，和卡死没法区分。改成后台线程往队列里塞，主线程
+        `get(timeout=IDLE_CHECK_S)`，空转一轮就打一行「在等谁」（见 _idle_status）。
         """
         from blockdb import Subscribe  # 懒导入
 
         start_at = _now_epoch_minus(lookback_s)
         watched = self._upstream_names()   # 去重后的 trigger + depends（两栖表只订一次）
         print(f"[update][实时] 订阅 {', '.join(watched)}"
-              f"（从 {int(lookback_s // 60)} 分钟前起，重叠窗口幂等兜底），逐块处理中…",
+              f"（从 {int(lookback_s // 60)} 分钟前起，重叠窗口幂等兜底），逐块处理中…"
+              f"（{int(IDLE_CHECK_S // 60)} 分钟没块会打一行状态说明在等谁）",
               flush=True)
         sub = Subscribe(tables=watched, start_at=start_at)
+        if not hasattr(sub, "close"):
+            # 旧 blockdb-py 的 Subscribe：流一断就 return（不重连），也没法从别的线程叫停。
+            # 那样实时段会跟着上游一起退出，静默得很——宁可开跑前就报清楚。
+            raise RuntimeError(
+                "Pipeline.update 需要带自动重连的 blockdb-py（Subscribe 要有 close()）。"
+                "当前装的是旧版：订阅流一断就当成收工，整条实时管道会跟着退出且不再恢复。"
+                "请升级 blockdb-py 后重跑。")
         trigger_sources = self._trigger_sources()
-        blocks = self._blocks(sub)   # 生成器，退出时要 close 掉底层订阅 gRPC 流
+        # 不限长度：限长的话主线程要走人时，塞不进去的 pump 线程会卡死在 put 上关不掉。
+        # 实时一块一块来，堆不起来。
+        inbox = queue.Queue()
+        pump_error = []
+
+        def _pump():
+            """后台线程：把对齐后的 block 塞进队列。生成器只在这个线程里跑。"""
+            try:
+                for blk in self._blocks(sub):
+                    inbox.put(blk)
+            except BaseException as e:   # noqa: BLE001 —— 带回主线程报，别死在线程里
+                pump_error.append(e)
+            finally:
+                inbox.put(_STREAM_END)
+
+        pump = threading.Thread(target=_pump, name="blockx-subscribe", daemon=True)
+        pump.start()
         n = 0
         tick = _Ticker()
         try:
-            for block in blocks:
+            while True:
+                try:
+                    block = inbox.get(timeout=IDLE_CHECK_S)
+                except queue.Empty:
+                    self._idle_status(IDLE_CHECK_S)   # 只打一行状态，不做动作
+                    continue
+                if block is _STREAM_END:
+                    # Subscribe 自己会重连，走到这儿只剩两种：对齐/处理线程抛了异常，
+                    # 或订阅被关了。都别就地退出整条管道，交给上层重新订阅。
+                    if pump_error:
+                        err = pump_error[0]
+                        print(f"[update][实时] 订阅出错：{type(err).__name__}: {err}"
+                              f" → {REALTIME_RESTART_WAIT_S}s 后重新订阅", flush=True)
+                        # 线程里的栈不打就彻底丢了，排查全靠它
+                        traceback.print_exception(type(err), err, err.__traceback__)
+                    else:
+                        print("[update][实时] 订阅结束 → 重新订阅", flush=True)
+                    time.sleep(REALTIME_RESTART_WAIT_S)   # 别原地打转烧 CPU
+                    return False
                 triple = {
                     "id": getattr(block, "id", ""),
                     "height": getattr(block, "height", 0),
@@ -855,26 +928,27 @@ class Pipeline:
                           f"（本次实时共 {n:,} 块）", flush=True)
                 if max_blocks is not None and n >= max_blocks:
                     return True
-                if break_if_lag:
-                    lag = self._ready_height() - _consensus_height(self.target_table)
-                    if lag > FALLBACK_LAG:
-                        print(f"[update][实时] 落后 source {lag} 块（> {FALLBACK_LAG}）"
-                              f"→ 退回 catch-up 补齐", flush=True)
-                        return False
-            return True
         finally:
-            blocks.close()  # 传 GeneratorExit 关掉 sub.listen() 的订阅流，避免泄漏
+            # 关订阅要走 sub.close()（跨线程 cancel 掉 gRPC 流），不能 close 生成器：
+            # 生成器正在 pump 线程里跑，主线程去 close 会撞 "generator already executing"。
+            sub.close()
+            pump.join(timeout=PUMP_JOIN_S)
 
     def update(self, *, l1_lookback_s=L1_LOOKBACK_S):
-        """实时 + 自带 block 回填（见 docs/pipeline-plan.md §3）。长驻运行。
+        """实时 + 开跑前的一次 block 补齐（见 docs/pipeline-plan.md §3）。**长驻，不会自己退出。**
 
-        - L2 target：catch-up（共识补齐、只用 block）追到追平 → 转 Subscribe 实时；实时落后太多
-          （> FALLBACK_LAG）则回 catch-up 并行补。
-        - L1 target：无高度进度，直接 Subscribe（start_at = now - l1_lookback_s，默认 20min），
-          跳过 catch-up。
+        分两段，**单向**：
+        1. 【补块】只在开跑时跑一次，把 target 追到上游共识（用 block task 逐块补）；
+        2. 【实时】追平后转 Subscribe，**从此一直实时，不再回补块**。订阅流断了就重连；
+           没块来就等着；来一个事件、对齐通过就处理一个高度，**哪怕它比上一个高出一大截**
+           （中间那段是上游 bundle 写的、或上游停过——bundle 写按设计不发订阅事件）。
 
-        全程自动打印当前状态：处在【补块】还是【实时】、补/处理到哪个高度、离 source 还差多少；
-        差得太多时提示先用 backfill。用户不用自己 print。
+        **中间落下的高度不归 update 管**：上游怎么补的，下游就照样用 `pipe.backfill(...)`
+        补一次。实时段要是回头去补洞，就会一边逐块慢补一边错过新事件，越补越落后。
+
+        - L1 target：无高度进度，跳过补块直接进实时（start_at = now - l1_lookback_s，默认 20min）。
+
+        全程自动打印状态：在补块还是实时、处理到哪个高度、闲着时在等谁。用户不用自己 print。
         """
         is_l2 = _block_table_meta(self.target_table) is not None
         make_handler = self._block_handler_factory(is_l2)
@@ -886,15 +960,16 @@ class Pipeline:
             print("[update] 无高度可续 → 跳过【补块】，直接进【实时】", flush=True)
             _print_submit_caveat(self.target_table)
             print("=" * 56, flush=True)
-            self._subscribe_and_process(make_handler, l1_lookback_s)  # L1：长驻订阅
-            return
+            while True:   # L1：长驻订阅；订阅侧彻底结束了就重订阅（没高度，补不了洞）
+                if self._subscribe_and_process(make_handler, l1_lookback_s):
+                    return   # 只有 max_blocks（测试）会走到这
+                print("[update] 重新订阅…", flush=True)
 
         chain = self._chain()
         trigger_sources = self._trigger_sources()
-        while True:
-            self._catch_up(chain, trigger_sources, make_handler)   # 补到追平
-            caught = self._subscribe_and_process(
-                make_handler, REALTIME_SEAM_LOOKBACK_S, break_if_lag=True)
-            if caught:
-                return  # 订阅流自然结束（生产不会）→ 收尾
-            # caught is False：落后太多 → 回 catch-up 并行补，再进实时
+        self._catch_up(chain, trigger_sources, make_handler)   # 只在开跑时补这一次
+        while True:   # 之后永远实时：订阅侧彻底结束了就重新订阅，不回补块
+            if self._subscribe_and_process(make_handler, REALTIME_SEAM_LOOKBACK_S):
+                return   # 只有 max_blocks（测试）会走到这；生产里实时段不会"正常结束"
+            print("[update] 重新订阅…（落下的高度请用 pipe.backfill 补，实时段不回头）",
+                  flush=True)
