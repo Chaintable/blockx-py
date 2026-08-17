@@ -139,12 +139,16 @@ class Router:
     # find_functions 至少需要其一，缺失时后端无从检索。
     _QUERY_INPUT_KEYS = ("code_hash", "contract_id", "vector")
 
+    # 相似度门限：只保留 score >= 0.8 的命中（score = 1 - distance，越大越相似，
+    # self-match ≈ 1）。低于门限的噪声命中直接丢弃。
+    _MIN_SCORE = 0.8
+
     def find_functions(self, params: Optional[dict[str, str]] = None) -> list[str]:
         """查询匹配给定参数的函数名列表。
 
         底层调用 chaintable/router 的 ``FindFunctionsWithScores`` RPC，本方法
-        只保留每个命中的 ``function_id``、丢弃 ``score``，输出与旧版
-        ``FindFunctions`` 完全一致（list[str]，顺序即命中序，重复已去重）。
+        只保留 ``score >= self._MIN_SCORE``（0.8）的命中，返回其中的
+        ``function_id`` 列表（list[str]，顺序即命中序，重复已去重）。
 
         Args:
             params: 查询参数字典。约定键：
@@ -172,7 +176,7 @@ class Router:
         for k, v in params.items():
             req.params[k] = v
         resp = _stub().FindFunctionsWithScores(req)
-        return [s.function_id for s in resp.scores]
+        return [s.function_id for s in resp.scores if s.score >= self._MIN_SCORE]
 
     def encode(self, chain: str, contract_id: str) -> list[float]:
         """合约 id → 特征向量。
