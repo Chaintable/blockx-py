@@ -61,12 +61,3 @@ __all__ = [
     "BackfillResult",
     "LocalTestService",
 ]
-
-
-def __getattr__(name):
-    # 懒导出 resolve_bundle_file：避免在没装 pyiceberg 的环境下 import blockx 就失败。
-    # 经 IO 边界层（current_io），将来 IO 走 proxy 时此导出零改动。
-    if name == "resolve_bundle_file":
-        from blockx._internal.io import resolve_bundle_file
-        return resolve_bundle_file
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

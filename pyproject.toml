@@ -27,26 +27,10 @@ dependencies = [
 # blockdb-py。此处不硬 pin——两个 SDK 由 notebook-runtime/requirements.txt 按 git tag 一并
 # 安装（见发版流程），代码里对 blockdb 的 import 全部懒加载，import blockx 本身不依赖它。
 
-[project.optional-dependencies]
-# 仅本地直连 Glue/Iceberg 解析 bundle 文件时需要；proxy 模式不需要。
-iceberg = [
-    "pyiceberg[glue]>=0.7.0",
-    "s3fs>=2024.0.0",
-]
-# 兼容按功能名安装本地 bundle resolver 的命令。
-bundle = [
-    "pyiceberg[glue]>=0.7.0",
-    "s3fs>=2024.0.0",
-]
-# 仅本地提交 Phase 2 spark 预过滤任务时需要；proxy 模式不需要。
-spark = [
-    "boto3>=1.28",
-]
-local-bundle = [
-    "pyiceberg[glue]>=0.7.0",
-    "s3fs>=2024.0.0",
-    "boto3>=1.28",
-]
+# extras 全部取消：pyiceberg / s3fs / boto3 只有 SDK 侧解析 bundle 文件（iceberg）和提交
+# spark 预过滤时才需要，那两条路已经下线 —— bundle 的数据文件由 blockx 后端自己解析，SDK
+# 只发表名 + bundle 号。`pip install blockx-py[iceberg|bundle|spark|local-bundle]` 装不到
+# 东西了，去掉那个后缀即可。
 
 [tool.setuptools.packages.find]
 where = ["."]

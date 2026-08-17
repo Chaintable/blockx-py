@@ -5,7 +5,7 @@
   - update(...):                           实时 + 自带 block 回填（catch-up 补齐 → 追平转订阅）。
 
 blockdb-py 懒导入：Pipeline 运行期要读 `_height` / 起订阅 / 查 meta，依赖 blockdb-py，
-但不在 `import blockx` 时硬依赖（对齐 iceberg 的懒导入约定）。
+但不在 `import blockx` 时硬依赖。
 """
 
 import queue
@@ -577,8 +577,7 @@ class Pipeline:
             targetTable=self.target_table, condition=self.condition)
 
     # ---- 动词 ----
-    def backfill(self, block_start, block_end=None, *,
-                 use_spark=False, progress=None):
+    def backfill(self, block_start, block_end=None, *, progress=None):
         """历史批量回填 [block_start, block_end]（闭区间，区块高度）。
 
         - block_end 不填 → 读 source 严格共识（多 source 取 min，见 _source_latest_height）。
@@ -609,7 +608,7 @@ class Pipeline:
             raise ValueError(f"block_end({block_end}) < block_start({block_start})")
 
         # 开跑前先校验区间落在上游的【连续】数据里（共识高度，遇第一个 gap 即止）。
-        # 越界的高度上游其实还没就绪：bundle 解析不到文件会被当【空 bundle】空写，零头 block
+        # 越界的高度上游其实还没就绪：后端在那个 bundle 找不到数据文件，会当【空 bundle】空写，零头 block
         # 更是 scan 不到直接跳过——等于把下游那些高度**写成空的并标记成已处理**，将来上游数据
         # 到了也补不回来了。结果还报"成功、0 行"，用户填错（比如多打一位）毫无察觉。所以宁可
         # 跑之前就报错，一个 task 都不提交。
@@ -658,7 +657,7 @@ class Pipeline:
             bundle_summary = backfill_block_bundles(
                 fb, lb, bundle_config, bundle_handler,
                 retry=0, retry_later=True,
-                use_spark=use_spark, progress=progress,   # timeout 不暴露：worker 默认（服务端最大，当前 8h）
+                progress=progress,   # timeout 不暴露：worker 默认（服务端最大，当前 8h）
             )
 
         # 首尾零头：block task（worker 在线读），按 BATCH 分段；不 fail-fast，收集失败
@@ -704,7 +703,6 @@ class Pipeline:
             retry_rounds = rnd
             if bad_bundles:
                 # 只重跑失败的那几个 bundle（不连续，所以走 run_bundle_ids 而不是区间版）。
-                # 这里不再走 spark 预过滤：spark 只是加速手段，走后端 duckdb 过滤结果一样。
                 sub = run_bundle_ids(
                     bad_bundles, bundle_config, bundle_handler,
                     retry=0, progress=progress, retry_later=(rnd < RETRY_ROUNDS))

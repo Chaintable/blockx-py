@@ -36,7 +36,8 @@ SPAWN_WINDOW = max(1, int(os.environ.get("BLOCKX_SPAWN_WINDOW", "4096")))
 
 STALL_WARN_S = 300       # 多久没有新完成就报一次各阶段人数（卡住时不能一声不吭）
 
-# 跑同步阻塞代码的小线程池（见 run_blocking）。固定几个线程，跟并发多高无关。
+# 事件循环的默认线程池（asyncio 自己偶尔要用，如 getaddrinfo）。固定几个线程，跟并发多高
+# 无关 —— 回填这条路已经没有同步阻塞调用了（bundle 文件由后端解析，SDK 不连 Glue/S3）。
 BLOCKING_THREADS = max(1, int(os.environ.get("BLOCKX_BLOCKING_THREADS", "4")))
 
 
@@ -144,17 +145,6 @@ class _LoopThread:
     def spawn(self, coro):
         """在循环里跑一个协程，返回 concurrent.futures.Future（可 cancel）。"""
         return asyncio.run_coroutine_threadsafe(coro, self.loop)
-
-
-async def run_blocking(fn, *args):
-    """把一段同步阻塞代码丢进小线程池跑，别把事件循环卡住。
-
-    回填里唯一会阻塞的就是解析 bundle 文件：预解析命中时是查字典（快），没命中就要现连
-    Glue 解析（~1.5s）。后者要是直接在协程里跑，**整个循环**都停在那儿，所有在飞 task 一起
-    挨着 —— 所以一律走线程池（命中时多一次线程往返，~0.1ms，相对 task 本身可以忽略）。
-    """
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, fn, *args)
 
 
 async def _drive(items, run_one, gate, out, window):
