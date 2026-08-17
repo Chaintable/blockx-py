@@ -174,12 +174,12 @@ class Router:
         resp = _stub().FindFunctionsWithScores(req)
         return [s.function_id for s in resp.scores]
 
-    def encode(self, chain: str, contract_address: str) -> list[float]:
-        """合约地址 → 特征向量。
+    def encode(self, chain: str, contract_id: str) -> list[float]:
+        """合约 id → 特征向量。
 
         读路径：
           1. blockdb 表 ``contract.contract.{chain}`` 取 ``code_hash``（按 ``id``
-             = 合约地址查）；
+             = 合约 id 查）；
           2. blockdb 表 ``contract.code_features`` 取 ``opcode_counter`` /
              ``function_selectors`` / ``event_selectors``（按 ``id`` = code_hash）；
           3. 用 chaintable/router 同款 Encoder（MinHash k=128 + opcode 计数
@@ -187,7 +187,7 @@ class Router:
 
         Args:
             chain: 链名（如 ``"eth"``），用于拼 ``contract.contract.{chain}``。
-            contract_address: EVM 合约地址（0x-prefixed hex）。
+            contract_id: 合约标识（EVM 合约地址，0x-prefixed hex）。
 
         Returns:
             长度 = 128 + 256 = 384 的 float 列表，每个元素是 float32 截断后的
@@ -202,12 +202,12 @@ class Router:
         # 惰性 import blockdb：避免 import blockx 就硬依赖 blockdb-py
         from blockdb import Table as _BlockdbTable
 
-        # 1) contract.contract.{chain}: id = contract_address → code_hash
-        contract_row = _BlockdbTable(f"contract.contract.{chain}").get_row(contract_address)
+        # 1) contract.contract.{chain}: id = contract_id → code_hash
+        contract_row = _BlockdbTable(f"contract.contract.{chain}").get_row(contract_id)
         code_hash = _extract_code_hash(contract_row)
         if code_hash is None:
             raise LookupError(
-                f"contract.contract.{chain} has no row for id={contract_address}"
+                f"contract.contract.{chain} has no row for id={contract_id}"
             )
 
         # 2) contract.code_features: id = code_hash → opcode/selectors
