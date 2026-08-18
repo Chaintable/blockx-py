@@ -579,6 +579,7 @@ class Pipeline:
         self.depends = [_table_name(d) for d in (depends or [])]
         self.condition = condition
         self._chain_id = None      # _chain() 的缓存：一条 pipeline 的链不会中途换
+        self._warned_low_target_start = False   # target 起点配低了的提醒，只打一次
 
     # ---- 内部 ----
     def _trigger_sources(self) -> list:
@@ -824,13 +825,33 @@ class Pipeline:
             `_catch_up` 会当成"上游缺块"直接 raise 把整条管道打挂。
 
         今天多数表是 0（那这个函数就返回 0，行为和以前一样），但不是全部，也不保证以后是。
+
+        取完 max 顺便提醒一句 **target 起点配低了** 的情况（比如 target 配 0、上游是
+        25723889）：低的那一段永远补不上，target 的 `_height` 就从 origin 起头，而服务端
+        算共识时会拿它和 target 自己的 start_height 比（`store/height.go`），发现起点有洞
+        →**判定这张表没有共识**。下游拿它当 depends 就永远等不到水位。这是个纯配置问题，
+        SDK 只能提醒，改不了（改 start_height 要空表，且 proxy 目前不路由那个 RPC）。
         """
         names = [self.target_table] + self._upstream_names()
         try:
             names.append(f"chain.block.{self._chain()}")
         except RuntimeError:
             pass      # source 不是 block 表（L1 pipeline），本来也不逐块 scan
-        return max(_start_height(n) for n in names)
+        origin = max(_start_height(n) for n in names)
+
+        if origin and not self._warned_low_target_start:
+            target_start = _start_height(self.target_table)   # 上面刚查过，走缓存
+            # L1 target 没有 `_height`、也没有共识这回事，不提醒
+            if origin > target_start and _block_table_meta(self.target_table) is not None:
+                self._warned_low_target_start = True
+                print(f"[pipeline] ⚠ {self.target_table} 的起始高度是 {target_start:,}，"
+                      f"但这条 pipeline 最低只能处理到 {origin:,}（上游起点更高）。"
+                      f"[{target_start:,}, {origin - 1:,}] 这段永远不会有数据，"
+                      f"而服务端算共识时会认为这张表起点有洞、判定它没有共识——"
+                      f"下游拿它当 depends 会一直等不到水位。"
+                      f"正确做法是把 {self.target_table} 的 start_height 也设成 {origin:,}"
+                      f"（只能在表还空着的时候改）。", flush=True)
+        return origin
 
     def _block_handler_factory(self, is_l2):
         """返回 make_handler(block) —— L2 写块表（handler 带该块）；L1 写普通表（透传 condition）。"""
@@ -865,18 +886,20 @@ class Pipeline:
         origin = self._origin_height()           # 起始高度：洞只在它之上找（查一次，不会变）
         while True:
             latest = self._ready_height()   # 上游（含 depends）能到哪，实时在涨、每轮重读
-            if latest < origin:
-                # 上游连起始高度那块都还没处理 → 没有任何可补的高度，别去 scan（scan 空了会
-                # 被当成"上游缺块"raise）。直接转实时等新块。
-                print(f"[update][补块] 上游还没处理到起始高度 {origin:,}"
-                      f"（现在 {latest:,}）→ 没什么可补的，直接转【实时】", flush=True)
-                return
+            # latest < origin 时 `_missing_ranges` 自然返回空（区间是空的），不用特判
             holes = _missing_ranges(_covered_intervals(self.target_table) + self_done,
                                     origin, latest)
             if not header:                       # 首轮才打（洞已含别人补掉的修正）
                 _print_update_header(self.target_table, self._source_names(), holes, latest,
                                      depends=self.depends, origin=origin)
                 header = True
+            if latest < origin:
+                # 上游连起始高度那块都还没处理 → 没有任何可补的高度，别去 scan（scan 空了会
+                # 被当成"上游缺块"raise）。header 已经打过了，这里补一句真正的原因——不然
+                # 用户看到的是"没有空洞"，会以为已经追平。
+                print(f"[update][补块] （确切说是：上游还没处理到起始高度 {origin:,}，"
+                      f"现在才 {latest:,}，这之间没有任何存在的高度）", flush=True)
+                return
             if not holes:                        # 没洞了 = 追平上游 → catch-up 结束
                 print(f"[update][补块] 已追平 source（高度 {latest:,}，按 `_height` 实际登记"
                       f"判定，不是本地游标）→ 转【实时】", flush=True)
@@ -939,8 +962,13 @@ class Pipeline:
         print(f"[update][实时] 过去 {mins} 分钟没有新块可处理（正常，等下一个订阅事件）。"
               f"上游共识高度：{parts}", flush=True)
 
-    def _subscribe_and_process(self, make_handler, lookback_s, *, max_blocks=None):
+    def _subscribe_and_process(self, make_handler, lookback_s, *, max_blocks=None, origin=0):
         """起订阅（start_at = now - lookback），每来一个 block 提交一个 block task。
+
+        低于 `origin`（起始高度）的块直接丢掉：那些高度按定义不存在，提交上去每一个都会被
+        服务端拒（QueryRejected）。正常情况下实时段收到的都是最新块、远高于起点，碰不到这条；
+        但 target 的 start_height 要是设在了上游当前高度**之前**没走完的位置（比如新表刚配好
+        起点、上游还在往那儿追），实时段就会一直提交注定失败的 task，除了刷错误日志什么也没干。
 
         **进了实时就一直实时**：订阅流断了由 blockdb `Subscribe` 自己退避重连；没块来就
         等着。**不会因为落后而退回补块**——落下的高度由用户自己 backfill 补（定稿：实时段
@@ -988,6 +1016,7 @@ class Pipeline:
         pump = threading.Thread(target=_pump, name="blockx-subscribe", daemon=True)
         pump.start()
         n = 0
+        skipped = 0          # 低于起始高度、直接丢掉的块数
         tick = _Ticker()
         try:
             while True:
@@ -1014,6 +1043,13 @@ class Pipeline:
                     "height": getattr(block, "height", 0),
                     "timestamp": getattr(block, "timestamp", ""),
                 }
+                if origin and triple["height"] < origin:
+                    skipped += 1
+                    if tick.due():
+                        print(f"[update][实时] 跳过高度 {triple['height']:,}（低于起始高度 "
+                              f"{origin:,}，这些高度按定义不存在）；本次已跳过 {skipped:,} 块",
+                              flush=True)
+                    continue
                 run_one_block(triple, trigger_sources, make_handler, timeout=None)
                 n += 1
                 if tick.due():
@@ -1060,9 +1096,11 @@ class Pipeline:
 
         chain = self._chain()
         trigger_sources = self._trigger_sources()
+        origin = self._origin_height()   # 补块和实时段共用（`_start_height` 有缓存，不多打 RPC）
         self._catch_up(chain, trigger_sources, make_handler)   # 只在开跑时补这一次
         while True:   # 之后永远实时：订阅侧彻底结束了就重新订阅，不回补块
-            if self._subscribe_and_process(make_handler, REALTIME_SEAM_LOOKBACK_S):
+            if self._subscribe_and_process(make_handler, REALTIME_SEAM_LOOKBACK_S,
+                                           origin=origin):
                 return   # 只有 max_blocks（测试）会走到这；生产里实时段不会"正常结束"
             print("[update] 重新订阅…（落下的高度请用 pipe.backfill 补，实时段不回头）",
                   flush=True)
