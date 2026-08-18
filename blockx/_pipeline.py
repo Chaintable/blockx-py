@@ -111,7 +111,7 @@ def _start_height(table_name) -> int:
     服务端三条写入路径都按它拦（逐块写 / bundle 写 / batch 写，低于起点一律 QueryRejected；
     bundle 是"整段都在起点之下"才拒，跨着起点的 bundle 放行），共识高度也从它起算。所以
     这条 pipeline 的一切"从哪开始"都得问它，不能再默认从 0 起——多数表确实是 0，但不是全部
-    （实测 `alphacop.st2.eth` = 25723889）。
+    （2026-08-18 实测 `alphacop.st2.eth` = 25723889；这值本身也会变，见下）。
 
     L1 普通表 / 查不到 → 0（没有区块高度这回事）。
 
