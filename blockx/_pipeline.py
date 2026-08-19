@@ -41,10 +41,55 @@ MAX_FAIL_LINES = 20                  # 汇总里最多逐条列几段失败（�
 # 高得多；也不会拖慢主流程。总尝试次数和原来的"当场重试 2 次"一样是 3 次，只是挪了时机。
 RETRY_ROUNDS = 2                     # 收尾自动重试的轮数
 RETRY_WAIT_S = 30                    # 每轮重试前先歇多久（给瞬时故障恢复的时间）
+# 只读 RPC（读 `_height` / 查 meta / scan 三元组）的退避重试，见 `_retry_read`。
+READ_RETRY = 3                       # 首次之外最多再试几次
+READ_RETRY_BASE_S = 1                # 退避基数，逐次翻倍：1s → 2s → 4s（最坏多等 7s）
 
 
 def _table_name(t) -> str:
     return getattr(t, "name", t) if t is not None else ""
+
+
+def _retry_read(what, call):
+    """跑一个**只读**的后端调用，撞上抖动就退避重试，试完还不行才抛。
+
+    catch-up 是个长跑循环：每轮读一次 target 的 `_height`、每个上游各读一次共识高度、每小批
+    scan 一次区块三元组。这些调用只读、幂等，重试没有副作用；而后端抖一下原本会把异常一路抛穿
+    `update()`、进程 exit 1，perpetual 调度再把整条 pipeline 从头拉起来重走一遍 catch-up
+    ——代价比就地等几秒大得多。
+    （2026-08-19 查 prod 上 `contract.raw_contract.eth` 最近 30 次运行：6 次死在这类抖动上，
+     5 次是 `UNAVAILABLE: dial tcp 172.24.x:8080 i/o timeout`、1 次是 read service 序列化
+     响应失败的 `INTERNAL: grpc: error while marshaling: string field contains invalid UTF-8`
+     ——都是隔一会儿再读就好的。）
+
+    只重试**说不准是不是暂时的**那几个码。`NOT_FOUND` / `INVALID_ARGUMENT` /
+    `PERMISSION_DENIED` 这类再试一百次也一样的直接抛——尤其 `NOT_FOUND`：`_block_table_meta`
+    拿它区分 L1/L2，在这儿多等几秒纯属白等。`INTERNAL` 归到可重试这边：后端把一切内部错误都
+    塞在这个码里（含表不存在那种 MySQL 原文），真是死错时无非多等 7 秒报同样的错，换来的是能
+    扛过真正的抖动。
+    """
+    import grpc  # 懒导入：只为判错误码，和 blockdb-py 一样不进 `import blockx` 的硬依赖
+
+    retryable = {
+        grpc.StatusCode.UNAVAILABLE,
+        grpc.StatusCode.DEADLINE_EXCEEDED,
+        grpc.StatusCode.RESOURCE_EXHAUSTED,
+        grpc.StatusCode.ABORTED,
+        grpc.StatusCode.INTERNAL,
+        grpc.StatusCode.UNKNOWN,
+    }
+    delay = READ_RETRY_BASE_S
+    for left in range(READ_RETRY, -1, -1):
+        try:
+            return call()
+        except grpc.RpcError as e:  # noqa: PERF203
+            if left == 0 or e.code() not in retryable:
+                raise
+            detail = str(e.details() or "").replace("\n", " ")[:200]
+            print(f"[pipeline] {what} 失败（{e.code().name}: {detail}）"
+                  f"——{delay}s 后重试，还剩 {left} 次", flush=True)
+            time.sleep(delay)
+            delay *= 2
 
 
 def _bundle_of(height: int) -> int:
@@ -93,7 +138,8 @@ def _block_table_meta(table_name):
     from blockdb._grpc_client.blockdb import get_block_table  # 内部 meta 入口
 
     try:
-        meta = get_block_table(table_name)
+        meta = _retry_read(f"查 {table_name} 的 block table 元信息",
+                           lambda: get_block_table(table_name))
     except grpc.RpcError as e:  # noqa: PERF203
         if e.code() == grpc.StatusCode.NOT_FOUND:
             return None  # 不是 block 表 → L1 普通表
@@ -154,7 +200,8 @@ def _fetch_block_triples(chain, start, end):
         f"SELECT block_id, block_height, block_timestamp FROM `{table}` "
         f"WHERE block_height >= {int(start)} AND block_height <= {int(end)}"
     )
-    rows = Table(table).scan(sql)
+    rows = _retry_read(f"scan {table} 的 [{int(start):,}, {int(end):,}]",
+                       lambda: Table(table).scan(sql))
     triples = [
         {
             "id": r.get("block_id"),
@@ -179,8 +226,10 @@ def _consensus_height(table_name) -> int:
     """
     from blockdb import Table  # 懒导入：运行期依赖 blockdb-py
 
-    rows = Table(f"{table_name}._height").filter_rows(
-        filters="", order_by="block_height_start asc", limit=1)
+    rows = _retry_read(
+        f"读 {table_name}._height（共识高度）",
+        lambda: Table(f"{table_name}._height").filter_rows(
+            filters="", order_by="block_height_start asc", limit=1))
     if rows:
         return int(rows[0].get("block_height_end", 0))
     return _start_height(table_name) - 1
@@ -198,8 +247,10 @@ def _covered_intervals(table_name):
     """
     from blockdb import Table  # 懒导入：运行期依赖 blockdb-py
 
-    rows = Table(f"{table_name}._height").filter_rows(
-        filters="", order_by="block_height_start asc", limit=0)
+    rows = _retry_read(
+        f"读 {table_name}._height（全部已处理区间）",
+        lambda: Table(f"{table_name}._height").filter_rows(
+            filters="", order_by="block_height_start asc", limit=0))
     return sorted((int(r.get("block_height_start", 0)), int(r.get("block_height_end", 0)))
                   for r in rows)
 
@@ -242,7 +293,7 @@ def _assert_table_exists(table_name, role):
     from blockdb._grpc_client.blockdb import get_table
 
     try:
-        resp = get_table(table_name)
+        resp = _retry_read(f"查 {table_name} 存不存在", lambda: get_table(table_name))
     except grpc.RpcError as e:
         if e.code() == grpc.StatusCode.NOT_FOUND:
             raise ValueError(
