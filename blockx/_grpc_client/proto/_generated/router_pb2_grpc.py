@@ -44,6 +44,11 @@ class RouterStub(object):
                 request_serializer=router__pb2.FindFunctionsRequest.SerializeToString,
                 response_deserializer=router__pb2.FindFunctionsWithScoresResponse.FromString,
                 _registered_method=True)
+        self.GetRouter = channel.unary_unary(
+                '/router.v1.Router/GetRouter',
+                request_serializer=router__pb2.GetRouterRequest.SerializeToString,
+                response_deserializer=router__pb2.GetRouterResponse.FromString,
+                _registered_method=True)
 
 
 class RouterServicer(object):
@@ -61,6 +66,12 @@ class RouterServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def GetRouter(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_RouterServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -73,6 +84,11 @@ def add_RouterServicer_to_server(servicer, server):
                     servicer.FindFunctionsWithScores,
                     request_deserializer=router__pb2.FindFunctionsRequest.FromString,
                     response_serializer=router__pb2.FindFunctionsWithScoresResponse.SerializeToString,
+            ),
+            'GetRouter': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetRouter,
+                    request_deserializer=router__pb2.GetRouterRequest.FromString,
+                    response_serializer=router__pb2.GetRouterResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -129,6 +145,33 @@ class Router(object):
             '/router.v1.Router/FindFunctionsWithScores',
             router__pb2.FindFunctionsRequest.SerializeToString,
             router__pb2.FindFunctionsWithScoresResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetRouter(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/router.v1.Router/GetRouter',
+            router__pb2.GetRouterRequest.SerializeToString,
+            router__pb2.GetRouterResponse.FromString,
             options,
             channel_credentials,
             insecure,

@@ -52,6 +52,29 @@ def _require_executor_runtime() -> None:
 # 兼容层仅保留 JSON 字符串兜底：mock fixture / 老 SDK 可能没走 restore_value
 # 路径（DICT 列塞 JSON str），encode 路径需要容忍。
 
+class RouterNotFoundError(RuntimeError):
+    """构造 Router 时 router_id 在 router 表中不存在。
+
+    由 ``GetRouter`` RPC 的 ``NotFound`` 映射而来，面向用户报错。
+    """
+
+
+def _is_router_not_found(exc: Exception) -> bool:
+    """判断异常是否表示后端 router_id 不存在的 ``NotFound``。
+
+    兼容两种形态：
+    - grpc.RpcError：通道直连/代理时 gRPC 状态码结构化可读；
+    - RemoteCallError：executor 内能力后端错误回传时，gRPC 状态码拼进了
+      message（形如 ``rpc error: code = NotFound desc = ...``），没有结构化
+      code 字段，只能从消息里识别。
+    """
+    import grpc
+
+    if isinstance(exc, grpc.RpcError):
+        return exc.code() == grpc.StatusCode.NOT_FOUND
+    return "code = NotFound" in str(exc)
+
+
 def _row_first(row: Optional[dict], *keys: str) -> Any:
     """row 是 dict 时按顺序查 keys 第一个非 None 的值；row / 全键 None 时返回 None。"""
     if not row:
@@ -128,12 +151,35 @@ class Router:
 
     构造时**必须**传入 ``router_id``——它会被强制写入 ``find_functions`` 的
     params，覆盖调用方传入的同名键。
+
+    构造时会经 ``GetRouter`` RPC 校验 ``router_id`` 是否已在 router 表中注册：
+    不存在的 id 直接抛 ``RouterNotFoundError``，避免把无效 id 一路带到查询期
+    才以空结果集收场。仅在 BlockX executor 运行时内可用。
     """
 
     def __init__(self, router_id: str) -> None:
         if not router_id:
             raise ValueError("router_id is required")
         self._router_id: str = router_id
+        self._validate(router_id)
+
+    def _validate(self, router_id: str) -> None:
+        """构造期校验 router_id：走 ``GetRouter`` RPC 确认它已在 router 表中注册。
+
+        后端在 router_id 不存在时返回 ``NotFound``（见 chaintable/router
+        go/service.go: errRouterNotFound），这里映射成用户可读的
+        ``RouterNotFoundError``。非 NotFound 的 RPC 错误原样上抛；在 executor
+        运行时外调用时，``_stub()`` → ``router_channel()`` 会抛 "no reachable
+        endpoint" 的 ``RuntimeError``。
+        """
+        try:
+            _stub().GetRouter(_pb2().GetRouterRequest(router_id=router_id))
+        except Exception as exc:  # noqa: BLE001  # 需判定 gRPC 状态码
+            if _is_router_not_found(exc):
+                raise RouterNotFoundError(
+                    f"router_id {router_id!r} not found: check that it is valid and registered"
+                ) from exc
+            raise
 
     # 服务端查询入参：code_hash（Debug 路径）、contract_id / query（Contract 路径）。
     # find_functions 至少需要其一，缺失时后端无从检索。
