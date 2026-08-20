@@ -55,7 +55,7 @@
 ```python
 from blockx import (
     BlockTableCallConfig,
-    BlockWriteHandler,
+    BlockTableWriteHandler,
     TaskBuilder,
 )
 from blockdb import (
@@ -137,7 +137,7 @@ for block in align.listen():
             ),
         ],
     )
-    handler = BlockWriteHandler(targetTable='token.token_transfer.eth', block=block)
+    handler = BlockTableWriteHandler(targetTable='token.token_transfer.eth', block=block)
     task = TaskBuilder.build(call_config=call_config, handler=handler)
     result = task.submit()
     if not result.task_result.success:
@@ -184,7 +184,7 @@ token watch 到 18000001  → 查 gRPC 拿共识 = 18000001
 | `Subscribe(tables, start_at)` | `blockdb-py/blockdb/block_table/subscribe.py` | 多表 watch 已支持，yield `(table_id, Block)`；重连策略简单（见 Gap-4） |
 | `BlockTable` / `Table` | `blockdb-py/blockdb/block_table/__init__.py`、`blockdb-py/blockdb/table/table.py` | `BlockTable` 用于 L2 watch；`Table` 是 L1 row 接口（depends 读用） |
 | `BlockTableCallConfig.triggerSources` | `blockx-py/blockx/call_config.py:99` | **schema 已是 list**，多 trigger entry 直接传。`triggerSources` 每项支持 `table`/`func`/`functionId`/`code`/`params`/`operator` |
-| `BlockWriteHandler` | `blockx-py/blockx/handler.py` | `BlockWriteHandler(targetTable=..., block=...)`，proto type = `BlockWriteResultHandler` |
+| `BlockTableWriteHandler` | `blockx-py/blockx/handler.py` | `BlockTableWriteHandler(targetTable=..., block=...)`，proto type = `BlockTableWriteHandler` |
 | `TaskBuilder.build / submit` | `blockx-py/blockx/task.py` | 已通 §1.1 真链路 |
 | §1.1 单源 repro（参考模板） | `blockx-py/test/repro_tutorial_1_1_token_transfer.py` | 已 pass，结构可直接抄 |
 | `_query_consensus_height` 实现 | `blockdb-py/blockdb/block_table/aligned.py:115` | ✅ 已 dev2 实测并改好：读 `<table>._height` 区间表，合并连续区间算共识高度（见 Gap-2） |
@@ -328,7 +328,7 @@ coverage 会出现 gap，共识高度就卡在 gap 前——这正是 token.toke
 - `blockx-py/docs/blockx_e2e_passed_cases.md` —— e2e 通过 case 登记，§1.2 通过后追加
 - `blockdb-py/blockdb/_grpc_client/proto/l1.proto` —— L1 表 RPC（GetRow / FilterRows / Scan / Subscribe…）
 - `blockdb-py/blockdb/_grpc_client/proto/l2.proto` —— L2 RPC（BlockSubscribeService）
-- `blockx-py/blockx/handler.py` —— BlockWriteHandler
+- `blockx-py/blockx/handler.py` —— BlockTableWriteHandler
 - `blockx-py/blockx/task.py` —— TaskBuilder / Task / TaskResult
 - `blockx-py/blockx/function.py` —— Function（function-id / inline source 二选一）
 

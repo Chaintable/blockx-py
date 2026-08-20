@@ -20,9 +20,8 @@ from blockx._block_backfill import DEFAULT_BLOCK_CONCURRENCY, run_blocks, run_on
 from blockx._bundle import BUNDLE_SIZE, bundle_height_range
 from blockx._call_config import BlockBundleCallConfigTemplate
 from blockx._handler import (
-    BlockBundleWriteResultHandlerTemplate,
-    BlockWriteHandler,
-    TableUpsertsResultHandler,
+    BlockTableWriteHandler,
+    NormalTableWriteHandler,
 )
 
 # —— update 编排常量（见 docs/pipeline-plan.md §1/§3；proxy 实测后可调）——
@@ -600,7 +599,7 @@ class Pipeline:
         depends:      严格依赖的上游表：不触发函数、也不当入参，但函数会在 worker 里点查它，
                       所以它没就绪的高度一律不处理。实时段由 Aligned 的 strict_align 把关；
                       backfill / 补块段和 trigger 源一起纳入高度门槛（见 `_upstream_names`）。
-        condition:    可选，仅写 L1 普通表时有意义，透传给 TableUpsertsResultHandler。
+        condition:    可选，仅写 L1 普通表时有意义，透传给 NormalTableWriteHandler。
 
     **同一张表可以既在 triggers 又在 depends 里**（下称「两栖」），比如既要拿它的新行触发
     函数、又要在函数里点查它自己已经处理好的历史行：
@@ -666,11 +665,12 @@ class Pipeline:
 
     def _make_bundle_write_handler(self, is_l2):
         """bundle 段写入 handler（is_l2 由调用方查一次传入，避免重复查 meta）：
-        L2 → `BlockBundleWriteResultHandlerTemplate`（condition 对 L2 无意义，忽略）；
-        L1 → `TableUpsertsResultHandler`（透传 condition）。"""
+        L2 → `BlockTableWriteHandler` 模板态（不带 block_bundle，backfill 逐 bundle 调
+        for_bundle(n) 实例化；condition 对 L2 无意义，忽略）；
+        L1 → `NormalTableWriteHandler`（透传 condition）。"""
         if is_l2:
-            return BlockBundleWriteResultHandlerTemplate(targetTable=self.target_table)
-        return TableUpsertsResultHandler(
+            return BlockTableWriteHandler(targetTable=self.target_table)
+        return NormalTableWriteHandler(
             targetTable=self.target_table, condition=self.condition)
 
     # ---- 动词 ----
@@ -907,9 +907,10 @@ class Pipeline:
     def _block_handler_factory(self, is_l2):
         """返回 make_handler(block) —— L2 写块表（handler 带该块）；L1 写普通表（透传 condition）。"""
         if is_l2:
-            return lambda blk: BlockWriteHandler(targetTable=self.target_table, block=blk)
+            return lambda blk: BlockTableWriteHandler(
+                targetTable=self.target_table, block=blk)
         cond = self.condition
-        return lambda blk: TableUpsertsResultHandler(
+        return lambda blk: NormalTableWriteHandler(
             targetTable=self.target_table, condition=cond)
 
     def _catch_up(self, chain, trigger_sources, make_handler):

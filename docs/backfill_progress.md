@@ -15,8 +15,8 @@
 
 ## Phase A — SDK 改动 + 联调
 
-- [x] A.1 `blockx/call_config.py`: `CallListCallConfig`（wire 字段名 `function`）
-- [x] A.2 `blockx/handler.py`: `ReturnValueResultHandler`
+- [x] A.1 `blockx/call_config.py`: `InputsCallConfig`（wire 字段名 `function`）
+- [x] A.2 `blockx/handler.py`: `ReturnValueHandler`
 - [x] A.3 `blockx/task.py`: 解耦类型 + plugin_name 跟 handler 走
 - [x] A.4 `blockx/__init__.py`: re-export
 - [x] A.5 `test/repro_batch_backfill_returnvalue.py` ✅（50 行 / 5 并行通过）
@@ -79,7 +79,7 @@
 - 服务端 stream 是 `ScanResponse` 携 `ResultSet`（含 columns + rows），客户端按 row 逐个 yield
 - `Table.scan` / `Table.scan_iter` 也都加上了
 
-### 2026-05-07 Phase A：BlockWriteHandler 在 callList 路径下的 block 字段填法（Q-B0）
+### 2026-05-07 Phase A：BlockTableWriteHandler 在 callList 路径下的 block 字段填法（Q-B0）
 
 **模型决策（最终）**：**回填必须 by-block 切 task** —— 一个 source block 对应一个 task，handler.block 填该 source block。多 block 之间**并行**提交。这跟实时路径完全对称。
 
@@ -100,7 +100,7 @@
 
 4. **同 block 行特别多怎么办**（>4MB gRPC limit 时要拆）：未实测。同一 source block 的多个 chunk 共用同一个 handler.block，但**多次 task 写同一 block 是否覆盖 / 竞争**未知 → 留 Phase B 压测时验
 
-### 2026-05-07 Phase A：CallListCallConfig + ReturnValueResultHandler 通路
+### 2026-05-07 Phase A：InputsCallConfig + ReturnValueHandler 通路
 
 `test/repro_batch_backfill_returnvalue.py` ✅：
 - 50 行 trace、5 chunk × 10、ThreadPoolExecutor max_workers=5
@@ -146,8 +146,8 @@
 | # | 问题 | 状态 |
 | --- | --- | --- |
 | Q-A1 | SDK `_callable_to_source` 只取函数本体，模块级 const / helper / 闭包变量都不传给 worker。改进方案：(a) 用 `inspect.getclosurevars` capture + 序列化注入到 sourceCode 头；(b) 用 `dill` 整体 pickle 传值；(c) 让用户传一个完整 module / 文件路径，SDK 整包发。优先级高（trace_to_contract 一定踩） | 待评估 |
-| Q-A11 | 服务端当前**拒绝空 callList**（CallListCallConfig 走到 BUILDER_FAILED）。回填里 filter 后某 block 行数=0 时，期望 `callList=[] + handler.block 带 block 信息` 提交一个 task 让 blockx 标记"已处理"，避免漏块。需服务端 task builder 接受空 callList，并写一行带 block 信息的 marker 行 | ✅ 已解（2026-05-07）：服务端已支持空 callList。`repro_batch_backfill_blockwrite.py` 9 task（3 空 + 6 非空）全 success；空块 written=0 + ok=True |
-| Q-B0 | `BlockWriteHandler` 在 callList 下 `block` 字段填什么 | ✅ 已解：必须非空 + **必须 by-block 切 task**（handler.block 给 target 行盖戳，跨 block 拼一个 task 会丢源 block 信息） |
+| Q-A11 | 服务端当前**拒绝空 callList**（InputsCallConfig 走到 BUILDER_FAILED）。回填里 filter 后某 block 行数=0 时，期望 `callList=[] + handler.block 带 block 信息` 提交一个 task 让 blockx 标记"已处理"，避免漏块。需服务端 task builder 接受空 callList，并写一行带 block 信息的 marker 行 | ✅ 已解（2026-05-07）：服务端已支持空 callList。`repro_batch_backfill_blockwrite.py` 9 task（3 空 + 6 非空）全 success；空块 written=0 + ok=True |
+| Q-B0 | `BlockTableWriteHandler` 在 callList 下 `block` 字段填什么 | ✅ 已解：必须非空 + **必须 by-block 切 task**（handler.block 给 target 行盖戳，跨 block 拼一个 task 会丢源 block 信息） |
 | Q-B11 | 同一个 source block 行数超过 4MB gRPC limit 时拆多 task：多次 task 写同 block 是否覆盖 / 竞争？ | 待 Phase B 压测验 |
 | Q-B1 | `from sdk.blockchain import ChainState` 在 worker 环境可用否 | 等用户回 |
 | Q-B4 | `chaintable.trace.eth.data` 是否预算 code_hash | 等实测 |

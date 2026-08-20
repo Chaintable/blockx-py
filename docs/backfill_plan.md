@@ -8,13 +8,13 @@
 
 ## Context
 
-实时管道：`Subscribe` → `Task(BlockTableCallConfig + BlockWriteHandler)` → blockx 执行 function → 写回 target 表。
+实时管道：`Subscribe` → `Task(BlockTableCallConfig + BlockTableWriteHandler)` → blockx 执行 function → 写回 target 表。
 
 回填需求：从 height=0 / 某段区间把表里历史行批量喂给 function 处理。两种结果消费方式：
-- **回传**到客户端（`ReturnValueResultHandler`）—— 用于探查 / debug
-- **写表**（`BlockWriteHandler`，和实时同款）—— 真回填（trace_to_contract）
+- **回传**到客户端（`ReturnValueHandler`）—— 用于探查 / debug
+- **写表**（`BlockTableWriteHandler`，和实时同款）—— 真回填（trace_to_contract）
 
-服务端 `CallListCallConfig` + `ReturnValueResultHandler` 已实现。客户端 SDK 把 callConfig + 新 handler 封出来；并行**不抽 SDK 类**，由压测脚本自己 ThreadPool 控制。
+服务端 `InputsCallConfig` + `ReturnValueHandler` 已实现。客户端 SDK 把 callConfig + 新 handler 封出来；并行**不抽 SDK 类**，由压测脚本自己 ThreadPool 控制。
 
 新分支：`feat/init-batch-backfill`（基于 main），blockx-py 内。
 
@@ -24,10 +24,10 @@
 
 | 决策点 | 结论 |
 | --- | --- |
-| 服务端 type 支持 | `CallListCallConfig` / `ReturnValueResultHandler` 已实现，**直接联调真链路** |
-| CallListCallConfig wire schema | 服务端样例：`{"function": "", "code": {"sourceCode": "def _(...): ..."}, "callList": [[arg1, ...], ...]}`。入口函数名 `_`，复用现有 `_callable_to_source` 的 alias 逻辑 |
+| 服务端 type 支持 | `InputsCallConfig` / `ReturnValueHandler` 已实现，**直接联调真链路** |
+| InputsCallConfig wire schema | 服务端样例：`{"function": "", "code": {"sourceCode": "def _(...): ..."}, "callList": [[arg1, ...], ...]}`。入口函数名 `_`，复用现有 `_callable_to_source` 的 alias 逻辑 |
 | 输入数据来源 | blockdb `TableScanService.Scan`（端口 8013，proto 已 ready，client wrapper 缺，见 § Phase 0）。**重点验 `filters` 字段**——按 height 段拉的核心能力 |
-| Handler 选型 | A.6 用 `ReturnValueResultHandler` 验回传；A.7 用 `BlockWriteHandler` 验写表（同实时）。Phase B 真回填用 `BlockWriteHandler` |
+| Handler 选型 | A.6 用 `ReturnValueHandler` 验回传；A.7 用 `BlockTableWriteHandler` 验写表（同实时）。Phase B 真回填用 `BlockTableWriteHandler` |
 | 并行模型 | **不抽 SDK 类**。压测脚本里直接 `ThreadPoolExecutor + task.submit()`。最多在 `test/` 放一个 ~15 行 helper，不进 `blockx/` |
 | 单 task 体量 / 并发数 | 由压测脚本传，不进 SDK 默认值。第一次跑 chunk=200 / workers=10 当锚点，后面拿数据迭代 |
 | 失败处理 | SDK 不做。压测脚本自己收 `as_completed` 异常 / `task_result.success=False`。本轮**不做**自动重试（避免压测前掩盖真问题） |
@@ -68,20 +68,20 @@
 ```
 blockx-py/
 ├── blockx/
-│   ├── call_config.py        # 改：新增 CallListCallConfig
-│   ├── handler.py            # 改：新增 ReturnValueResultHandler
+│   ├── call_config.py        # 改：新增 InputsCallConfig
+│   ├── handler.py            # 改：新增 ReturnValueHandler
 │   ├── task.py               # 改：放宽 Task 类型注解，plugin_name 跟 handler 走
 │   ├── __init__.py           # 改：re-export
 └── test/
-    ├── repro_batch_backfill_returnvalue.py  # 新：CallList + ReturnValueResultHandler
-    └── repro_batch_backfill_blockwrite.py   # 新：CallList + BlockWriteHandler
+    ├── repro_batch_backfill_returnvalue.py  # 新：CallList + ReturnValueHandler
+    └── repro_batch_backfill_blockwrite.py   # 新：CallList + BlockTableWriteHandler
 ```
 
-### A.2 `CallListCallConfig`（按服务端真实 wire schema）
+### A.2 `InputsCallConfig`（按服务端真实 wire schema）
 
 ```python
-class CallListCallConfig:
-    """type = "CallListCallConfig"。
+class InputsCallConfig:
+    """type = "InputsCallConfig"。
 
     wire schema（服务端确认）:
         {"function": "", "code": {"sourceCode": "def _(...):\n    ..."},
@@ -101,31 +101,31 @@ class CallListCallConfig:
         return json.dumps(self.to_dict(), ensure_ascii=False).encode("utf-8")
 
     def to_proto_type(self) -> str:
-        return "CallListCallConfig"
+        return "InputsCallConfig"
 ```
 
-> 服务端字段名是 `function`（不是 BlockTableCallConfig trigger 里的 `functionId`）。两边解耦——`_resolve_func` 输出格式不动，CallListCallConfig 自己改名。
+> 服务端字段名是 `function`（不是 BlockTableCallConfig trigger 里的 `functionId`）。两边解耦——`_resolve_func` 输出格式不动，InputsCallConfig 自己改名。
 
-### A.3 `ReturnValueResultHandler`
+### A.3 `ReturnValueHandler`
 
 ```python
-class ReturnValueResultHandler:
+class ReturnValueHandler:
     def to_dict(self) -> dict: return {}
     def to_proto_config(self) -> bytes: return b"{}"
-    def to_proto_type(self) -> str: return "ReturnValueResultHandler"
+    def to_proto_type(self) -> str: return "ReturnValueHandler"
 ```
 
 ### A.4 `Task` 解耦
 
-`task.py:109-115` 现在硬绑 `BlockTableCallConfig + BlockWriteHandler`：
+`task.py:109-115` 现在硬绑 `BlockTableCallConfig + BlockTableWriteHandler`：
 - 类型注解放鸭子类型（任意带 `to_proto_type/to_proto_config`）
-- `_HANDLER_PLUGIN_NAME = "BlockWriteResultHandler"` 常量改成 `handler.to_proto_type()`，匹配不到回退第一条非空 plugin（已有兜底逻辑保留）
+- `_HANDLER_PLUGIN_NAME = "BlockTableWriteHandler"` 常量改成 `handler.to_proto_type()`，匹配不到回退第一条非空 plugin（已有兜底逻辑保留）
 
 ### A.5 `__init__.py` re-export
 
 ```python
-from blockx._call_config import BlockTableCallConfig, CallListCallConfig
-from blockx._handler import BlockWriteHandler, ReturnValueResultHandler
+from blockx._call_config import BlockTableCallConfig, InputsCallConfig
+from blockx._handler import BlockTableWriteHandler, ReturnValueHandler
 from blockx._task import TaskBuilder, Task, TaskResult
 ```
 
@@ -139,7 +139,7 @@ trivial function `passthrough(chain_id, row) -> dict` 验回传链路。
 
 ### A.7 测试 2：`repro_batch_backfill_blockwrite.py`
 
-function 输出形如 token_transfer dict，handler `BlockWriteHandler(targetTable="token.token_transfer.eth", block=???)`。
+function 输出形如 token_transfer dict，handler `BlockTableWriteHandler(targetTable="token.token_transfer.eth", block=???)`。
 
 **block 字段实测三种填法**（结果记 progress decision log）：
 - (a) `block=None`
@@ -150,7 +150,7 @@ function 输出形如 token_transfer dict，handler `BlockWriteHandler(targetTab
 
 ### Phase A 验收
 
-1. `from blockx import CallListCallConfig, ReturnValueResultHandler, BlockWriteHandler, TaskBuilder` 正常
+1. `from blockx import InputsCallConfig, ReturnValueHandler, BlockTableWriteHandler, TaskBuilder` 正常
 2. `repro_batch_backfill_returnvalue.py` 退 0
 3. `repro_batch_backfill_blockwrite.py` 退 0
 4. workers=1 vs 5 wall-clock 明显下降
@@ -167,11 +167,11 @@ function 输出形如 token_transfer dict，handler `BlockWriteHandler(targetTab
 - 输入只用 `chaintable.trace.eth` 表 + 读节点 RPC（`ChainState`）
 - 暂时直接 import 现有 sdk 里的 ChainState（`from sdk.blockchain import ChainState`），等 leafage 上线再切
 - 不再嵌套 `from sdk.function import call`（即 extract_code_features 这块要么 inline、要么用别的 helper —— 等用户给）
-- 不再 `OnchainTable.upsert_row`（function 只 return；写入交给 `BlockWriteHandler`）
+- 不再 `OnchainTable.upsert_row`（function 只 return；写入交给 `BlockTableWriteHandler`）
 - 不再反查 `OnlineTable(contract.contract.eth).filter(...)` 自己查自己
 
 剩下要确认的（等用户给新版 function 时一起回）：
-- Q-B0 `BlockWriteHandler` 在 callList 下 `block` 字段填什么 —— **A.7 实测可得，不必等 B**
+- Q-B0 `BlockTableWriteHandler` 在 callList 下 `block` 字段填什么 —— **A.7 实测可得，不必等 B**
 - Q-B1 `from sdk.blockchain import ChainState` 在 worker 环境里是否可用（dev2 sdk module path）
 - Q-B4 `chaintable.trace.eth.data` 列是不是预算了 code_hash（实测 1 行即可）
 
@@ -207,7 +207,7 @@ function 输出形如 token_transfer dict，handler `BlockWriteHandler(targetTab
 ## 提交节奏
 
 - **PR1** blockdb-py：scan 客户端 wrapper（独立 review）
-- **PR2** blockx-py `feat/init-batch-backfill`：CallListCallConfig + ReturnValueResultHandler + Task 解耦 + 两个 repro 测试
+- **PR2** blockx-py `feat/init-batch-backfill`：InputsCallConfig + ReturnValueHandler + Task 解耦 + 两个 repro 测试
 - Phase B 等问题回复后单独 PR
 
 ---

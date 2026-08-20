@@ -15,16 +15,14 @@ except PackageNotFoundError:  # 源码树里没装时（未 build）
 from blockx._call_config import (
     SOURCE_ROW,
     BlockTableCallConfig,
-    CallListCallConfig,
+    InputsCallConfig,
     BlockBundleCallConfig,
     BlockBundleCallConfigTemplate,
 )
 from blockx._handler import (
-    BlockWriteHandler,
-    ReturnValueResultHandler,
-    BlockBundleWriteResultHandler,
-    BlockBundleWriteResultHandlerTemplate,
-    TableUpsertsResultHandler,
+    BlockTableWriteHandler,
+    ReturnValueHandler,
+    NormalTableWriteHandler,
 )
 from blockx._task import TaskBuilder, Task, TaskResult
 from blockx.function import Function
@@ -41,14 +39,12 @@ __all__ = [
     "__version__",
     "SOURCE_ROW",
     "BlockTableCallConfig",
-    "CallListCallConfig",
+    "InputsCallConfig",
     "BlockBundleCallConfig",
     "BlockBundleCallConfigTemplate",
-    "BlockWriteHandler",
-    "ReturnValueResultHandler",
-    "BlockBundleWriteResultHandler",
-    "BlockBundleWriteResultHandlerTemplate",
-    "TableUpsertsResultHandler",
+    "BlockTableWriteHandler",
+    "ReturnValueHandler",
+    "NormalTableWriteHandler",
     "TaskBuilder",
     "Task",
     "TaskResult",

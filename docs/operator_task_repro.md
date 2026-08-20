@@ -105,7 +105,7 @@ operator = (
     }
   },
   "resultHandler": {
-    "type": "BlockWriteResultHandler",
+    "type": "BlockTableWriteHandler",
     "config": {
       "targetTable": "token.token_transfer.eth",
       "block": {
@@ -171,7 +171,7 @@ operator = (
     }
   },
   "resultHandler": {
-    "type": "BlockWriteResultHandler",
+    "type": "BlockTableWriteHandler",
     "config": {
       "targetTable": "token.token_transfer.eth",
       "block": {
