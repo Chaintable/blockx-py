@@ -25,7 +25,6 @@ from blockx._grpc_client import blockx as _client
 
 from blockx._call_config import (
     BlockTableCallConfig,
-    InputsCallConfig,
     BlockBundleCallConfig,
 )
 
@@ -131,24 +130,33 @@ def _route_cluster(call_config, handler=None) -> str:
     部署）；proxy 按 gRPC method path 分流（见 blockx/_grpc_client/blockx/task.py 的
     CLUSTER_*）。
 
-    **判据是 config**，handler 只有一个例外：bundle 集群的 worker 没注册 ReturnValue，
-    落过去必挂 —— 而且不是提交时被拒，是所有 call 都算完了才在 writer 阶段报 "plugin not
-    registered"，白烧一遍算力。所以「要把结果取回客户端」的 task 一律走 block，哪怕 config
-    是 InputsCallConfig。
+    **判据是 config**，handler 只在 config 判不了的时候才说话：
 
-      - handler 在 BLOCK_ONLY_HANDLERS 里            -> block（唯一例外，结果回传客户端）
-      - BlockTableCallConfig                         -> block（实时 / 单块）
-      - InputsCallConfig / BlockBundleCallConfig     -> bundle（回填 / 离线批处理）
-      - 其它 / 未知 config                           -> bundle（默认按 backfill 处理）
+      - handler 在 BLOCK_ONLY_HANDLERS 里    -> block
+        bundle 集群的 worker 没注册 ReturnValue，落过去必挂 —— 而且不是提交时被拒，是所有
+        call 都算完了才在 writer 阶段报 "plugin not registered"，白烧一遍算力。所以「要把
+        结果取回客户端」的 task 一律走 block，哪怕 config 是 InputsCallConfig。
+      - BlockTableCallConfig                 -> block（实时 / 单块）
+      - BlockBundleCallConfig                -> bundle（bundle 分区数据只有 bundle 集群能读）
+      - InputsCallConfig / 未知 config       -> **两个集群都行**，config 决定不了：两边的
+        worker profile 都注册了这个 builder。此时看 BlockTableWriteHandler 已经绑定的形状
+        决胜——带 block 说明要逐块写（只有 block 集群那套实现干这个），带 block_bundle 或
+        还是模板态则按回填走 bundle。其余 handler（NormalTableWrite 两边都注册且 config
+        相同、或没有 handler）默认 bundle。
 
-    handler 的 config 形状不参与路由，只在提交前做一致性校验（见 _check_handler_cluster）。
+    handler 只做决胜，不覆盖 config 已经定死的选择；形状和最终集群对不上由
+    _check_handler_cluster 在提交前拦。
     """
     if handler_proto_type(handler) in BLOCK_ONLY_HANDLERS:
         return "block"
     if isinstance(call_config, BlockTableCallConfig):
         return "block"
-    if isinstance(call_config, (InputsCallConfig, BlockBundleCallConfig)):
+    if isinstance(call_config, BlockBundleCallConfig):
         return "bundle"
+    # config 两个集群都行 —— 交给 handler 形状决胜
+    if (handler_proto_type(handler) == _BLOCK_TABLE_WRITE_HANDLER
+            and getattr(handler, "block", None) is not None):
+        return "block"
     return "bundle"
 
 
@@ -160,6 +168,10 @@ def _check_handler_cluster(handler, cluster) -> None:
     集群那套要求带 blockBundle。给错了服务端确实会拒，但拒的时机是 **writer 阶段** ——
     一个 bundle 几十万个 call 全算完，才在写入前报 missing block / missing blockBundle。
     所以这里在发 RPC 之前先拦一道。
+
+    自动路由不会产出形状矛盾的组合（_route_cluster 在 config 判不了时就按形状决胜），
+    所以这道检查实际拦的是两种情况：显式传 cluster= 覆盖了自动判定，以及拿还没填的
+    模板直接提交。
 
     只查这一个 handler：ReturnValue 由 BLOCK_ONLY_HANDLERS 保证落 block，
     NormalTableWrite 两个集群都注册且 config 相同，没有形状之分。
