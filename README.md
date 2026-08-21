@@ -4,8 +4,14 @@ ChainTable blockX Python SDK —— 任务层。
 
 ## 包
 
-- `blockx/` —— 用户 API：`BlockTableCallConfig` / `BlockWriteHandler` /
-  `TableUpsertsResultHandler` / `TaskBuilder` / `Task` / `TaskResult` / `Function`
+- `blockx/` —— 用户 API：
+  - 上层封装（推荐）：`Pipeline` / `Trigger` / `SOURCE_ROW` / `BackfillResult`
+  - CallConfig：`BlockTableCallConfig`（实时）/ `InputsCallConfig`（批处理、dry-run）/
+    `BlockBundleCallConfig(Template)`（回填）
+  - ResultHandler：`BlockTableWriteHandler`（写 L2，`block=` 实时 / `block_bundle=` 回填）/
+    `NormalTableWriteHandler`（写 L1）/ `ReturnValueHandler`（不落库）
+  - 其它：`TaskBuilder` / `Task` / `TaskResult` / `Function` / `function.call`（子调用）/
+    `backfill_block_bundles` / `BackfillSummary` / `bundle_height_range`
 - `blockx/_grpc_client/` —— 内部 gRPC 客户端（Coordinator + Worker），用户一般不直接 import
 
 ## 安装
@@ -22,32 +28,54 @@ pip install git+https://github.com/Chaintable/blockdb-py.git@main
 
 ## 配置
 
-SDK **默认连生产环境**，零配置即可用。需要连 dev/test 时，设一个环境变量即可：
+所有 RPC 都经 **UDS 走 notebook 执行引擎的 proxy**：`sdk --UDS--> proxy --TCP--> blockx`。
+唯一必须的配置就是 socket 路径：
 
 ```bash
-export BLOCKX_ENV=dev         # 只切 blockx-py
-# 或
-export CHAINTABLE_ENV=dev     # 共享变量：blockx-py / blockdb-py 一起切（本包专属 BLOCKX_ENV 优先）
+export PROXY_SOCKET_PATH=/tmp/chaintable-proxy.sock
 ```
 
-- 取值不分大小写：`prod` / `production` → 生产（默认）；`dev` / `test` / `testing` / `staging` → dev/test。
-- 不设置即生产；给到无法识别的值会直接报错，不会静默连错环境。
-- coordinator / worker / sync-invoker 生产 endpoint 已内置为默认值。
+- 在 notebook / function 运行时里由平台自动注入；本地调试自己起 proxy 再指过去。
+- **没设会直接 `RuntimeError`**（不会静默降级）。
+- **直连 ELB / 内网 endpoint 已经不支持了**：老的 `BLOCKX_ENV` / `CHAINTABLE_ENV` /
+  `BLOCKX_COORDINATOR_ADDR` / `BLOCKX_WORKER_ADDR` / `BLOCKX_SYNC_INVOKER_ADDR` 都不再被读取；
+  函数签名里的 `worker_addr` 之类只剩调试用途。
 
-endpoint 解析优先级（高 → 低）：
+其它可选环境变量：
 
-1. 显式参数（如 `worker_addr`）
-2. 单服务覆盖 `BLOCKX_COORDINATOR_ADDR` / `BLOCKX_WORKER_ADDR` / `BLOCKX_SYNC_INVOKER_ADDR`（临时调试用）
-3. `BLOCKX_ENV` / `CHAINTABLE_ENV` 选定环境的默认 ELB
-
-也支持运行时切 mock 模式（`from blockx._grpc_client import mode; mode.set_mock(True)`）。
+| 变量 | 作用 |
+|------|------|
+| `BLOCKDB_CLIENT_MODE=mock` | 离线 mock（也可运行时 `from blockx._grpc_client import mode; mode.set_mock(True)`） |
+| `BLOCKDB_DEBUG=1` | 调试模式：不落库，只把「会写什么」打进调试日志（与 blockdb-py 共用） |
+| `INSTANCE_ID` | notebook 实例 id，SDK 每次 RPC 透传给 blockx（`x-instance-id`），排查日志时按它捞 |
+| `BLOCKX_GRPC_MAX_RETRY` | 只读 RPC 的重试次数上限（默认 3） |
 
 ## 快速上手
 
-§1.1 单源表 → 单目标表（实时订阅 + 任务下发，参考 `notes/update_tutorial.md`）：
+§1.0 一条「源表 → 函数 → 目标表」的管道（**推荐**，`Pipeline` 把下面 §1.1 那套全包了）：
 
 ```python
-from blockx import BlockTableCallConfig, BlockWriteHandler, TaskBuilder
+from blockx import Pipeline, Trigger, SOURCE_ROW
+
+pipe = Pipeline(
+    triggers=[Trigger(table="chain.trace.op", func=trace_to_token_transfer,
+                      params=[SOURCE_ROW, "op"])],
+    target_table="token.token_transfer.op",
+    # depends=[...],                  # 可选：函数里要点查、需高度对齐的严格依赖表
+    # condition=("ts", "if_larger"),  # 可选：写 L1 普通表时的幂等条件
+)
+
+pipe.backfill(block_start=25_000_001, block_end=25_100_000)   # 历史回填（整段 bundle + 首尾逐块）
+# pipe.update()                                               # 实时，长驻不退出
+```
+
+目标是 L2 块表还是 L1 普通表自动判定，bundle 换算 / 集群路由 / 抢 slot / 多表对齐都不用管。
+细节见 [`docs/api_reference.md`](docs/api_reference.md#pipeline--trigger--source_row--上层封装推荐)。
+
+§1.1 手搭：单源表 → 单目标表（实时订阅 + 任务下发）：
+
+```python
+from blockx import BlockTableCallConfig, BlockTableWriteHandler, TaskBuilder
 from blockdb import BlockTable
 from blockdb import Subscribe   # L2 Subscribe
 
@@ -71,7 +99,7 @@ def trace_to_token_transfer(record, chain_id):
     )
 
 
-trace_table = BlockTable('chaintable.trace.eth')
+trace_table = BlockTable('chain.trace.eth')
 sub = Subscribe(tables=[trace_table])
 
 for table_id, block in sub.listen():
@@ -83,7 +111,7 @@ for table_id, block in sub.listen():
             params=[f"${{{trace_table.name}}}", "eth"],
         )],
     )
-    handler = BlockWriteHandler(targetTable='token.token_transfer.eth', block=block)
+    handler = BlockTableWriteHandler(targetTable='token.token_transfer.eth', block=block)
     task = TaskBuilder.build(call_config=call_config, handler=handler)
 
     result = task.submit()
@@ -95,17 +123,17 @@ for table_id, block in sub.listen():
 `Worker.WatchTasks`（兜底 `GetTaskResult` 轮询）。`task_id` 由 SDK 内部 uuid 生成，
 用户不需要也不能传。
 
-§1.2 写入【普通表（L1）】：`TableUpsertsResultHandler`
+§1.2 写入【普通表（L1）】：`NormalTableWriteHandler`
 
-`BlockWriteHandler` 只能写 block table（L2）。当 trigger 是 block table、但目标是一张
-**普通表**时，换用 `TableUpsertsResultHandler`——把函数返回的 dict 异步批量 upsert 进 L1 表。
+`BlockTableWriteHandler` 只能写 block table（L2）。当 trigger 是 block table、但目标是一张
+**普通表**时，换用 `NormalTableWriteHandler`——把函数返回的 dict 异步批量 upsert 进 L1 表。
 它不需要 `block`（L1 写入没有区块上下文），只填 `targetTable`：
 
 ```python
-from blockx import BlockTableCallConfig, TableUpsertsResultHandler, TaskBuilder
+from blockx import BlockTableCallConfig, NormalTableWriteHandler, TaskBuilder
 
 # 普通 upsert：按主键 id 覆盖
-handler = TableUpsertsResultHandler(targetTable='token.token_transfer.eth')
+handler = NormalTableWriteHandler(targetTable='token.token_transfer.eth')
 ```
 
 **可选的条件更新（`condition`）**——只有新值在某列上比库里现存值更小 / 更大才覆盖，
@@ -113,7 +141,7 @@ handler = TableUpsertsResultHandler(targetTable='token.token_transfer.eth')
 
 ```python
 # 只保留更早的 first_seen_at：晚到的更大时间戳不会覆盖
-handler = TableUpsertsResultHandler(
+handler = NormalTableWriteHandler(
     targetTable='token.token_transfer.eth',
     condition=('first_seen_at', 'UpdateIfSmaller'),   # 或 'UpdateIfLarger'
 )
@@ -122,15 +150,24 @@ handler = TableUpsertsResultHandler(
 - `condition` **可选**：不传则 wire 里完全没有这个字段，就是普通 upsert。
 - policy 取 `UpdateIfSmaller` / `UpdateIfLarger`；也兼容 `if_smaller` / `if_larger` / `smaller` / `larger` 等写法。
 - `condition` 列不能为空、不能是主键 `id`，非法值在构造 handler 时立即报错。
-- 整条任务的搭法和 §1.1 完全一样，只是把 handler 从 `BlockWriteHandler` 换成 `TableUpsertsResultHandler`。
+- 整条任务的搭法和 §1.1 完全一样，只是把 handler 从 `BlockTableWriteHandler` 换成 `NormalTableWriteHandler`。
 
 ## 已知约束 / 注意事项
 
 - **Function 暂只支持 inline 模式**：`func=callable` 会用 `inspect.getsource`
-  抓函数体并自动 `_ = <name>` 别名给 worker（worker 入口约定为 `_`）。函数体内**不能引用模块全局名**，常量/辅助变量请直接内联。Function service 未上线前 `Function(mode='remote')` 不可用。
+  抓函数体并自动 `_ = <name>` 别名给 worker（worker 入口约定为 `_`）。函数体内**不能引用模块全局名**，常量/辅助变量请直接内联，用到的模块要在函数体内重新 `import`。Function service 未上线前 `Function(mode='remote')` 不可用。
+- **函数只管算，不管写**：返回 `dict` / `list[dict]`（`None` = 丢弃该行），由 ResultHandler 统一落库，别在函数里自己写表。
 - **数据列类型还原**：worker 当前把 `FLOAT` 等数值列以 `str` 传给函数，做比较 / 算术前需自行 `float()`。
+- **两套集群**：`BlockTableCallConfig` 走 block 集群，`InputsCallConfig` / `BlockBundleCallConfig` 走
+  bundle 集群。两边都注册了 `BlockTableWriteHandler` / `NormalTableWriteHandler`，但
+  **`BlockTableWriteHandler` 同名两套实现**——block 集群那套逐块写、只认 `block=`，bundle 集群
+  那套按 bundle 批量写、只认 `block_bundle=`，形状发错集群服务端要等所有 call 算完才在写入阶段
+  拒（SDK 已在提交前拦一道，见 `_check_handler_cluster`）。`ReturnValueHandler` 只有 block 集群有，
+  会被自动路由过去；`backfill_block_bundles` 传它则当场 `ValueError`。
+- **"成功" ≠ 已落表**：`task_result.success` 只代表 worker 受理并跑完了，写库是后台异步的。
+  真实落库进度看目标表的 `_write` 表。
 - **`task_id` 内部生成**：每次 `TaskBuilder.build` 都拿到全新的 uuid。需要 trace 时从 `task.task_id` 读。
-- **mock 模式**：`task_mock` 直接返回 success；`subscribe_mock` 提供假 stream。Phase 2–6 的开发可全程离线。
+- **mock 模式**：`task_mock` 直接返回 success；`subscribe_mock` 提供假 stream，开发可全程离线。
 
 ## 相关 proto
 

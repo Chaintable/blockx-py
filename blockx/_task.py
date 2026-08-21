@@ -25,15 +25,13 @@ from blockx._grpc_client import blockx as _client
 
 from blockx._call_config import (
     BlockTableCallConfig,
-    CallListCallConfig,
     BlockBundleCallConfig,
 )
-from blockx._handler import BlockWriteHandler
 
 
 # 服务端 plugin_name 通常 == handler.to_proto_type()。匹配不到回退第一条非空 plugin。
 # 兜底常量给老调用方留：当 task 没 handler 时用这个匹配。
-_HANDLER_PLUGIN_NAME = "BlockWriteResultHandler"
+_HANDLER_PLUGIN_NAME = "BlockTableWriteHandler"
 
 
 @dataclass
@@ -110,9 +108,13 @@ def _parse_response(resp, handler_plugin_name: str) -> TaskResult:
     )
 
 
-# bundle 集群的 worker 只注册了 BlockBundleWrite / TableUpserts 两个 plugin（见 blockx
+# bundle 集群的 worker 只注册了 BlockTableWrite / NormalTableWrite 两个 plugin（见 blockx
 # cmd/bundle_worker/main.go 的 profile 白名单），ReturnValue 只有 block 集群有。
-BLOCK_ONLY_HANDLERS = frozenset({"ReturnValueResultHandler"})
+BLOCK_ONLY_HANDLERS = frozenset({"ReturnValueHandler"})
+
+# 同名两套实现的写块表 handler：block 集群的实现要求 config 带 block，bundle 集群的
+# 要求带 blockBundle（见 blockx internal/plugin/event/{blockdbwrite,bundlewrite}）。
+_BLOCK_TABLE_WRITE_HANDLER = "BlockTableWriteHandler"
 
 
 def handler_proto_type(handler) -> str:
@@ -122,29 +124,75 @@ def handler_proto_type(handler) -> str:
 
 
 def _route_cluster(call_config, handler=None) -> str:
-    """按 task 的 handler / config 类型判断落哪个后端集群（block / bundle）。
+    """按 task 的 config 类型判断落哪个后端集群（block / bundle）。
 
     blockx 有两套 coordinator：block（原集群，实时 / 单块）与 bundle（backfill 集群，独立
     部署）；proxy 按 gRPC method path 分流（见 blockx/_grpc_client/blockx/task.py 的
     CLUSTER_*）。
 
-    **handler 先判**：bundle 集群的 worker 只注册了写表那两个 plugin，
-    ReturnValueResultHandler 落过去必挂 —— 而且不是提交时被拒，是所有 call 都算完了才在
-    writer 阶段报 "plugin not registered"，白烧一遍算力。所以「要把结果取回客户端」的 task
-    一律走 block，哪怕 config 是 CallList。
+    **判据是 config**，handler 只在 config 判不了的时候才说话：
 
-      - handler 在 BLOCK_ONLY_HANDLERS 里          -> block（结果回传客户端）
-      - BlockTableCallConfig                       -> block（实时 / 单块）
-      - CallListCallConfig / BlockBundleCallConfig  -> bundle（回填 / 离线批处理）
-      - 其它 / 未知 config                         -> bundle（默认按 backfill 处理）
+      - handler 在 BLOCK_ONLY_HANDLERS 里    -> block
+        bundle 集群的 worker 没注册 ReturnValue，落过去必挂 —— 而且不是提交时被拒，是所有
+        call 都算完了才在 writer 阶段报 "plugin not registered"，白烧一遍算力。所以「要把
+        结果取回客户端」的 task 一律走 block，哪怕 config 是 InputsCallConfig。
+      - BlockTableCallConfig                 -> block（实时 / 单块）
+      - BlockBundleCallConfig                -> bundle（bundle 分区数据只有 bundle 集群能读）
+      - InputsCallConfig / 未知 config       -> **两个集群都行**，config 决定不了：两边的
+        worker profile 都注册了这个 builder。此时看 BlockTableWriteHandler 已经绑定的形状
+        决胜——带 block 说明要逐块写（只有 block 集群那套实现干这个），带 block_bundle 或
+        还是模板态则按回填走 bundle。其余 handler（NormalTableWrite 两边都注册且 config
+        相同、或没有 handler）默认 bundle。
+
+    handler 只做决胜，不覆盖 config 已经定死的选择；形状和最终集群对不上由
+    _check_handler_cluster 在提交前拦。
     """
     if handler_proto_type(handler) in BLOCK_ONLY_HANDLERS:
         return "block"
     if isinstance(call_config, BlockTableCallConfig):
         return "block"
-    if isinstance(call_config, (CallListCallConfig, BlockBundleCallConfig)):
+    if isinstance(call_config, BlockBundleCallConfig):
         return "bundle"
+    # config 两个集群都行 —— 交给 handler 形状决胜
+    if (handler_proto_type(handler) == _BLOCK_TABLE_WRITE_HANDLER
+            and getattr(handler, "block", None) is not None):
+        return "block"
     return "bundle"
+
+
+def _check_handler_cluster(handler, cluster) -> None:
+    """BlockTableWriteHandler 的 config 形状必须和目标集群对得上，对不上当场报错。
+
+    自 blockx「插件协议更名」起，block 写和 bundle 写共用 BlockTableWriteHandler 这一个
+    协议名，服务端按 worker 部署形态装配实现：block 集群那套要求 config 带 block，bundle
+    集群那套要求带 blockBundle。给错了服务端确实会拒，但拒的时机是 **writer 阶段** ——
+    一个 bundle 几十万个 call 全算完，才在写入前报 missing block / missing blockBundle。
+    所以这里在发 RPC 之前先拦一道。
+
+    自动路由不会产出形状矛盾的组合（_route_cluster 在 config 判不了时就按形状决胜），
+    所以这道检查实际拦的是两种情况：显式传 cluster= 覆盖了自动判定，以及拿还没填的
+    模板直接提交。
+
+    只查这一个 handler：ReturnValue 由 BLOCK_ONLY_HANDLERS 保证落 block，
+    NormalTableWrite 两个集群都注册且 config 相同，没有形状之分。
+    """
+    if handler is None or handler_proto_type(handler) != _BLOCK_TABLE_WRITE_HANDLER:
+        return
+    has_bundle = getattr(handler, "block_bundle", None) is not None
+    has_block = getattr(handler, "block", None) is not None
+    if cluster == "bundle" and not has_bundle:
+        raise ValueError(
+            "这个 task 要落 bundle 集群，但 BlockTableWriteHandler 没带 block_bundle"
+            + ("（它绑的是单块 block）" if has_block else "（还是个没填的模板）")
+            + "。bundle 集群的写入实现按 bundle 批量写，必须传 block_bundle=<int>，"
+            "或者把模板交给 backfill / Pipeline 逐 bundle 实例化。"
+        )
+    if cluster == "block" and not has_block:
+        raise ValueError(
+            "这个 task 要落 block 集群，但 BlockTableWriteHandler 没带 block"
+            + ("（它绑的是 block_bundle）" if has_bundle else "（还是个没填的模板）")
+            + "。block 集群的写入实现逐块写，必须传 block=<Block>。"
+        )
 
 
 class Task:
@@ -152,10 +200,11 @@ class Task:
         """call_config / handler 鸭子类型：要求 to_proto_type() / to_proto_config()。
 
         典型组合：
-          - 实时：BlockTableCallConfig + BlockWriteHandler
-          - 单发取结果：CallListCallConfig + ReturnValueResultHandler（走 block 集群，
+          - 实时：BlockTableCallConfig + BlockTableWriteHandler(block=blk)
+          - 单发取结果：InputsCallConfig + ReturnValueHandler（走 block 集群，
             见 _route_cluster）
-          - 回填：BlockBundleCallConfig + BlockBundleWriteResultHandler / TableUpsertsResultHandler
+          - 回填：BlockBundleCallConfig + BlockTableWriteHandler(block_bundle=n)
+            / NormalTableWriteHandler
         """
         # task_id 由 SDK 内部生成；不暴露给用户. 每次 build 都是新 uuid.
         self.call_config = call_config
@@ -203,9 +252,10 @@ class Task:
         cluster：抢 slot 走哪套 coordinator。默认 None → 按 config/handler 类型自动判定
         （见 _route_cluster）；显式传 "block" / "bundle" 可覆盖自动判定。
         """
-        dto = self._to_dto()
         target_cluster = (cluster if cluster is not None
                           else _route_cluster(self.call_config, self.handler))
+        _check_handler_cluster(self.handler, target_cluster)
+        dto = self._to_dto()
         resp = _client.submit_and_wait(
             dto,
             poll_interval=poll_interval,
@@ -226,9 +276,10 @@ class Task:
         gate: 只给「抢 slot」限流/记数的闸门（SlotGate），None = 不限。抢到 slot 之后的
               等待不占闸门，所以在飞数量自然等于后端此刻给得出的 slot 数。
         """
-        dto = self._to_dto()
         target_cluster = (cluster if cluster is not None
                           else _route_cluster(self.call_config, self.handler))
+        _check_handler_cluster(self.handler, target_cluster)
+        dto = self._to_dto()
         resp = await _client.submit_and_wait_async(
             dto, timeout=timeout, cluster=target_cluster, gate=gate,
         )

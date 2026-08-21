@@ -187,8 +187,8 @@ class BlockTableCallConfig:
         return "BlockTableCallConfig"
 
 
-class CallListCallConfig:
-    """对应 task functionCallConfig.type = "CallListCallConfig"。
+class InputsCallConfig:
+    """对应 task functionCallConfig.type = "InputsCallConfig"。
 
     回填 / 离线批处理用：直接传 func + 一组 callList，每行是一组 positional args。
 
@@ -218,7 +218,7 @@ class CallListCallConfig:
         return _json_dumps(self.to_dict())
 
     def to_proto_type(self) -> str:
-        return "CallListCallConfig"
+        return "InputsCallConfig"
 
 
 def _bundle_trigger_to_dict(t: dict) -> dict:
@@ -234,7 +234,7 @@ def _bundle_trigger_to_dict(t: dict) -> dict:
     - tableId 只是**源表身份**：后端拿 (tableId, blockBundle.number) 自己去解析该 bundle 的
       数据文件。SDK 这边不碰 S3 —— 以前是 SDK 用 iceberg 解析出完整 parquet 路径塞进
       bundleBucket，那条路（连同 SDK 侧 iceberg / 预解析 / spark 预过滤）已整体下线。
-    - func 解析复用 _resolve_func；wire key 用 function/param 单数（同 CallListCallConfig
+    - func 解析复用 _resolve_func；wire key 用 function/param 单数（同 InputsCallConfig
       对 functionId→function 的重命名）。
     """
     table = t.get("table")

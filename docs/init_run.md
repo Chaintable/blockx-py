@@ -7,7 +7,7 @@
 > 2. `task.submit()` 返回字段对齐到实际 SDK：`result.task_result.success` / `result.handler_result["results"]` / `result.error`
 > 3. callList 来源补一段 blockdb scan 示例（不再硬编码）
 > 4. 入口函数命名约定：源码里入口名 `_`，SDK `_callable_to_source` 会自动 alias
-> 5. 补 `BlockWriteHandler` 示例（实际回填用这个，`ReturnValueResultHandler` 主要用于探查）
+> 5. 补 `BlockTableWriteHandler` 示例（实际回填用这个，`ReturnValueHandler` 主要用于探查）
 > 6. `failureCode` 语义说明（待 Q-B9 服务端确认 "0" 是不是错误码）
 
 ---
@@ -21,9 +21,9 @@ from concurrent.futures import ThreadPoolExecutor
 from blockdb import Table
 from blockdb._grpc_client import blockdb as _client
 from blockx import (
-    CallListCallConfig,
-    ReturnValueResultHandler,    # 结果回传
-    BlockWriteHandler,           # 直接写表（真回填用）
+    InputsCallConfig,
+    ReturnValueHandler,    # 结果回传
+    BlockTableWriteHandler,           # 直接写表（真回填用）
     TaskBuilder,
 )
 
@@ -54,14 +54,14 @@ chunk_size = 200
 max_workers = 10
 chunks = [call_list[i:i+chunk_size] for i in range(0, len(call_list), chunk_size)]
 
-# 选一种 handler：探查用 ReturnValueResultHandler；真回填用 BlockWriteHandler
-handler = ReturnValueResultHandler()
-# 或：handler = BlockWriteHandler(targetTable="token.token_transfer.eth", block=...)
+# 选一种 handler：探查用 ReturnValueHandler；真回填用 BlockTableWriteHandler
+handler = ReturnValueHandler()
+# 或：handler = BlockTableWriteHandler(targetTable="token.token_transfer.eth", block=...)
 #     block 字段在 callList 路径下怎么填见 backfill_plan.md A.7（实测三种）
 
 tasks = [
     TaskBuilder.build(
-        call_config=CallListCallConfig(func=trace_to_token_transfer, callList=ch),
+        call_config=InputsCallConfig(func=trace_to_token_transfer, callList=ch),
         handler=handler,
     )
     for ch in chunks
@@ -81,8 +81,8 @@ all_results = []
 failures = []
 for i, r in enumerate(results):
     if r.task_result.success:
-        # ReturnValueResultHandler: r.handler_result == {"results": [...]}
-        # BlockWriteHandler:        r.handler_result 通常 {"written_rows": N}
+        # ReturnValueHandler: r.handler_result == {"results": [...]}
+        # BlockTableWriteHandler:        r.handler_result 通常 {"written_rows": N}
         payload = r.handler_result
         if isinstance(payload, dict) and "results" in payload:
             all_results.extend(payload["results"])
@@ -100,13 +100,13 @@ print(f"ok: {len(all_results)} rows, {len(tasks)} subtasks, dt={dt:.2f}s, "
 
 ---
 
-## 二、CallListCallConfig wire schema
+## 二、InputsCallConfig wire schema
 
 ```json
 {
   "task_id": "demo-calllist-001",
   "functionCallConfig": {
-    "type": "CallListCallConfig",
+    "type": "InputsCallConfig",
     "config": {
       "function": "",
       "code": {
@@ -119,7 +119,7 @@ print(f"ok: {len(all_results)} rows, {len(tasks)} subtasks, dt={dt:.2f}s, "
     }
   },
   "resultHandler": {
-    "type": "ReturnValueResultHandler",
+    "type": "ReturnValueHandler",
     "config": {}
   }
 }
@@ -134,7 +134,7 @@ print(f"ok: {len(all_results)} rows, {len(tasks)} subtasks, dt={dt:.2f}s, "
 
 ## 三、ResultHandler 二选一
 
-### 3.1 `ReturnValueResultHandler`（结果回传，用于探查 / debug）
+### 3.1 `ReturnValueHandler`（结果回传，用于探查 / debug）
 
 服务端把 function 全部返回值收集到 `PluginResult.result`：
 
@@ -142,7 +142,7 @@ print(f"ok: {len(all_results)} rows, {len(tasks)} subtasks, dt={dt:.2f}s, "
 {
   "failureCode": "0",
   "handlerResult": {
-    "handlerName": "ReturnValueResultHandler",
+    "handlerName": "ReturnValueHandler",
     "success": true,
     "results": [
       {"tx_hash": "0x5c5...", "from": "0x742...", "to": "0x32B...",
@@ -158,12 +158,12 @@ print(f"ok: {len(all_results)} rows, {len(tasks)} subtasks, dt={dt:.2f}s, "
 
 > ⚠️ 单 PluginResult.result 是 bytes，gRPC 默认 4MB。chunk_size × 单行结果体积要预估，超 4MB 调 channel options（`grpc.max_receive_message_length`）。
 
-### 3.2 `BlockWriteHandler`（直接写表，真回填用）
+### 3.2 `BlockTableWriteHandler`（直接写表，真回填用）
 
 和实时同款：
 
 ```python
-handler = BlockWriteHandler(
+handler = BlockTableWriteHandler(
     targetTable="contract.contract.eth",
     block=...,   # ⚠️ 回填没有自然 block，怎么填见 backfill_plan.md Q-B0
 )
@@ -183,8 +183,8 @@ handler = BlockWriteHandler(
 | 维度 | 实时 | 回填 |
 | --- | --- | --- |
 | 输入 | `Subscribe(tables=[...])` 推 block 事件 | `blockdb.scan(filters="block_height ...")` 拉 |
-| CallConfig | `BlockTableCallConfig(block=, triggerSources=[...])` | `CallListCallConfig(func=, callList=)` |
-| Handler | `BlockWriteHandler(targetTable=, block=)` | `BlockWriteHandler` 或 `ReturnValueResultHandler` |
+| CallConfig | `BlockTableCallConfig(block=, triggerSources=[...])` | `InputsCallConfig(func=, callList=)` |
+| Handler | `BlockTableWriteHandler(targetTable=, block=)` | `BlockTableWriteHandler` 或 `ReturnValueHandler` |
 | 单 task 触发 | 一个 block | 一段 callList |
 | 并发 | 单流，按 block 顺序 | 客户端 ThreadPool fan-out N 个 task |
 | 失败 | task 失败一个 block 的回放 | 单 chunk 失败，其他 chunk 不受影响 |
@@ -195,5 +195,5 @@ handler = BlockWriteHandler(
 
 见 `backfill_progress.md` § Open Questions。最影响本草案最终形态的两条：
 
-- **Q-B0** `BlockWriteHandler.block` 在 callList 下怎么填（Phase A.7 实测）
+- **Q-B0** `BlockTableWriteHandler.block` 在 callList 下怎么填（Phase A.7 实测）
 - **Q-B9** `failureCode == "0"` 是不是错误码（一行修，但要先确认）

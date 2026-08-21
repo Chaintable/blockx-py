@@ -3,7 +3,7 @@
 P0 范围：trigger 表 = block table，目标表 = block table。
 
 策略（见 docs/block_bundle/block_bundle文档.md SDK 设计）：
-  1. 逐 bundle 用 template.for_bundle(n) 实例化 BlockBundleCallConfig + Handler；
+  1. 逐 bundle 用 template.for_bundle(n) 实例化 BlockBundleCallConfig + 写表 handler；
   2. 一个 bundle 一个协程并发提交（见 blockx/_async_engine.py），每个 bundle 失败重试默认
      2 次；并发多高由后端还给不给得出 slot 决定，客户端不设上限；
   3. 全部完成后返回 BackfillSummary，汇报失败情况。
@@ -193,17 +193,26 @@ async def _run_one(bundle_id, config, handler, retry, timeout, gate):
 
 
 def _check_handler(handler):
-    """回填固定跑在 bundle 集群，handler 必须是那边注册了的；不是就当场报错。
+    """回填固定跑在 bundle 集群，handler 必须是那边跑得起来的；不是就当场报错。
 
-    否则要等 task 把一个 bundle 的 call 全算完，才在 writer 阶段收到 plugin not found，
-    几百上千个 bundle 一起白烧。回填也不该用 ReturnValue —— 结果只回到客户端不落库。
+    否则要等 task 把一个 bundle 的 call 全算完，才在 writer 阶段收到 plugin not found
+    / missing blockBundle，几百上千个 bundle 一起白烧。两种拦法：
+      - ReturnValue：bundle 集群压根没注册这个 plugin；回填也不该用它（结果只回客户端不落库）。
+      - 已经绑定单块的 BlockTableWriteHandler：它发出去的 config 带 block 不带 blockBundle，
+        bundle 集群那套写入实现收不到 blockBundle 会拒。
     """
     handler_type = handler_proto_type(handler)
     if handler_type in BLOCK_ONLY_HANDLERS:
         raise ValueError(
             f"回填走 bundle 集群，不支持 {handler_type}（该集群的 worker 没注册这个 plugin）。"
-            "回填请传写表 handler（BlockBundleWriteResultHandler / TableUpsertsResultHandler）；"
+            "回填请传写表 handler（BlockTableWriteHandler / NormalTableWriteHandler）；"
             "只想把结果取回客户端就别用回填，直接 TaskBuilder.build(...).submit() 单发 task。"
+        )
+    if getattr(handler, "block", None) is not None:
+        raise ValueError(
+            "回填传进来的 BlockTableWriteHandler 已经绑定了单块 block，bundle 集群按 bundle "
+            "批量写、只认 blockBundle。请传不带 block 的模板："
+            "BlockTableWriteHandler(targetTable=...)，回填会逐 bundle 调 for_bundle(n)。"
         )
 
 
@@ -318,7 +327,8 @@ def backfill_block_bundles(
     Args:
         start_bundle_id / end_bundle_id: bundle 区间，闭区间。
         config:  BlockBundleCallConfigTemplate（无 number），逐 bundle for_bundle(n)。
-        handler: BlockBundleWriteResultHandlerTemplate（无 number），逐 bundle for_bundle(n)。
+        handler: 写块表传 BlockTableWriteHandler 模板（不带 block_bundle），逐 bundle
+                  for_bundle(n)；写普通表传 NormalTableWriteHandler（for_bundle 返回自身）。
         concurrency: 【DEPRECATED，将来去掉】in-flight task 上限。**默认 None = 不设上限**：
                   一个 bundle 一个协程（不占线程），抢不到 slot（占满 / RESOURCE_EXHAUSTED）
                   就**无限退避**、不失败 —— 于是真实并发自动等于"后端此刻给得出的 slot 数"，

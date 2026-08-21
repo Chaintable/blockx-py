@@ -13,7 +13,7 @@ SDK：`blockdb-py @ main` (`e969fd7`) + `blockx-py @ main` (`e4f2a48`)
 | 2B dedup | `filter_rows` 选块 | deduplicate(block_id) | ❌ | ✅ h=25015225 → 1（=distinct block_id 数）|
 | 3 channel-factory import | `filter_rows` 选块 | ❌ | ✅ `Table.get_row` 反查 | ✅ h=25015225 → 10（code_hash 字段是真链上 from/to 拼接）|
 
-> **每个 case 都用 `blockdb._grpc_client.blockdb.filter_rows(target, "block_height = N")` 直查 target 表，确认 blockx 的 `BlockWriteResultHandler` 报告的 `written_rows` 与 blockdb 实际可读到的行数完全一致**。
+> **每个 case 都用 `blockdb._grpc_client.blockdb.filter_rows(target, "block_height = N")` 直查 target 表，确认 blockx 的 `BlockTableWriteHandler` 报告的 `written_rows` 与 blockdb 实际可读到的行数完全一致**。
 
 ---
 
@@ -34,7 +34,7 @@ SDK：`blockdb-py @ main` (`e969fd7`) + `blockx-py @ main` (`e4f2a48`)
 import time
 from blockdb import BlockTable
 from blockdb.block_table import Subscribe
-from blockx import BlockTableCallConfig, BlockWriteHandler, TaskBuilder
+from blockx import BlockTableCallConfig, BlockTableWriteHandler, TaskBuilder
 
 # 1) 用户定义 function：每行 trace → 一行 token_transfer
 def trace_to_token_transfer(record, chain_id):
@@ -62,7 +62,7 @@ for table_id, block in sub.listen():
         dict(table=src, func=trace_to_token_transfer,
              params=["${chaintable.trace.eth}", "eth"]),
     ])
-    h = BlockWriteHandler(targetTable="token.token_transfer.eth", block=block)
+    h = BlockTableWriteHandler(targetTable="token.token_transfer.eth", block=block)
     result = TaskBuilder.build(call_config=cc, handler=h).submit(timeout=120)
     assert result.task_result.success
     break  # demo: 收到一个 block 即停
@@ -76,7 +76,7 @@ for table_id, block in sub.listen():
 [verify-source] block h=25015223 has 10 trace rows
 [main] submit task task_id=cdfcd449d5f546acacac76eeed71dc71
 [main] result ok=True failure_code='' dt=0.28s
-  plugin[0] name='BlockWriteResultHandler' success=True payload=b'{"written_rows":10}'
+  plugin[0] name='BlockTableWriteHandler' success=True payload=b'{"written_rows":10}'
 
 [verify-target] target rows for this block = 10 (expected 10)
   id=240ab9a3... from=0x000000000004... to=0xc02aaa39b223... tx=0x06b912dc2bda...
@@ -88,7 +88,7 @@ for table_id, block in sub.listen():
 链路全段通：
 - subscribe yield 真实链上 block `h=25015223`（10 行 trace）
 - task submit `dt=0.28s`，`success=True`
-- `BlockWriteResultHandler` 报告 `written_rows=10`
+- `BlockTableWriteHandler` 报告 `written_rows=10`
 - **blockdb 直查**：`filter_rows("token.token_transfer.eth", "block_height = 25015223")` 返回 **10 行**，地址/tx 与 source block 一一对应（同一 tx_id `0x06b912dc2bda...` 切了多行 trace 出去）
 
 **对应脚本**：`test/repro_subscribe_to_blockx.py`
@@ -109,7 +109,7 @@ source 选块方式：用 `filter_rows` 拿一个已存在的 block（`block_hei
 
 ```python
 from blockdb import BlockTable, Column, Operator
-from blockx import BlockTableCallConfig, BlockWriteHandler, TaskBuilder
+from blockx import BlockTableCallConfig, BlockTableWriteHandler, TaskBuilder
 
 src = BlockTable("chaintable.trace.eth")
 operator = Operator().filter(Column('value') > 0)        # → substrait AST
@@ -120,7 +120,7 @@ cc = BlockTableCallConfig(block=block, triggerSources=[
          params=["${chaintable.trace.eth}", "eth"],
          operator=operator.to_dict()),           # 关键：把 operator 字典塞进 trigger
 ])
-h = BlockWriteHandler(targetTable="token.token_transfer.eth", block=block)
+h = BlockTableWriteHandler(targetTable="token.token_transfer.eth", block=block)
 result = TaskBuilder.build(call_config=cc, handler=h).submit(timeout=60)
 assert result.task_result.success
 ```
@@ -176,7 +176,7 @@ assert result.task_result.success
   ✅ blockdb 直查 target h=25015225 = 2 行，与 written_rows 一致
 ```
 
-**blockdb 验证**：`filter_rows("token.token_transfer.eth", "block_height = 25015225")` 返回 **2 行**，与 `BlockWriteResultHandler.written_rows=2` 一致；同 block source 是 10 行，`value>0` 子集恰好 2 行 → operator 被解释、生效。
+**blockdb 验证**：`filter_rows("token.token_transfer.eth", "block_height = 25015225")` 返回 **2 行**，与 `BlockTableWriteHandler.written_rows=2` 一致；同 block source 是 10 行，`value>0` 子集恰好 2 行 → operator 被解释、生效。
 
 ### 2B — deduplicate
 
@@ -196,7 +196,7 @@ cc = BlockTableCallConfig(block=block, triggerSources=[
 ])
 result = TaskBuilder.build(
     call_config=cc,
-    handler=BlockWriteHandler(targetTable="token.token_transfer.eth", block=block),
+    handler=BlockTableWriteHandler(targetTable="token.token_transfer.eth", block=block),
 ).submit(timeout=60)
 ```
 
@@ -246,7 +246,7 @@ result = TaskBuilder.build(
 
 ```python
 from blockdb import BlockTable
-from blockx import BlockTableCallConfig, BlockWriteHandler, TaskBuilder
+from blockx import BlockTableCallConfig, BlockTableWriteHandler, TaskBuilder
 
 def trace_to_contract(record, code_hash):
     from blockdb import Table                                      # ← worker 端会被注入的 channel factory 拦截
@@ -266,7 +266,7 @@ cc = BlockTableCallConfig(block=block, triggerSources=[
     dict(table=src, func=trace_to_contract,
          params=["${chaintable.trace.eth}", "code_hash_placeholder"]),
 ])
-h = BlockWriteHandler(targetTable="contract.contract.eth", block=block)
+h = BlockTableWriteHandler(targetTable="contract.contract.eth", block=block)
 result = TaskBuilder.build(call_config=cc, handler=h).submit(timeout=120)
 assert result.task_result.success
 ```
@@ -275,7 +275,7 @@ assert result.task_result.success
 
 ```
 [submit] ok=True failure_code='' dt=0.10s
-  plugin[0] name='BlockWriteResultHandler' success=True payload={"written_rows":10}
+  plugin[0] name='BlockTableWriteHandler' success=True payload={"written_rows":10}
 
 [blockdb verify] target rows at h=25015225 = 10 (expected 10)
   id=23ca02f2... creator=0xea7f2d6e29772a61... code_hash=0xea7f2d6e..._0xdadb0d80... logic_contract_id=0xdadb0d80...
@@ -305,7 +305,7 @@ assert result.task_result.success
 | **task 三步流程**（RequestSlot → Submit → GetResult） | ✅（4 个 case 都走通） |
 | **operator AST 解释**（substrait 子集） | ✅ filter / deduplicate；按 `base_schema.names` 数组动态映射列名 |
 | **function 体内 `from blockdb import Table`** | ✅ worker 端 channel factory 拦截成功 |
-| **写入 target 表** | ✅ `BlockWriteResultHandler` 返回 `{"written_rows": N}`，blockdb 直查 N 行 |
+| **写入 target 表** | ✅ `BlockTableWriteHandler` 返回 `{"written_rows": N}`，blockdb 直查 N 行 |
 
 剩下没在这次跑的：
 - operator + function 内 import blockdb 的组合（CASE 2 + CASE 3 叠加）—— 当前 SDK 已支持，没单测过
