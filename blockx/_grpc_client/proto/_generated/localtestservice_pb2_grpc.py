@@ -26,9 +26,11 @@ if _version_not_supported:
 
 
 class LocalTestServiceStub(object):
-    """LocalTestService 是能力后端通用链路的最小验证件（重能力 / proto 样式）。
-    服务定义即 wire 契约：executor 内经 UDS 二进制信封进程内分派（adapter.go），
-    未来作为独立 gRPC 服务时直接挂载同一实现（service.go）。
+    """LocalTestService is the minimal end-to-end check of the generic capability-backend path
+    (a heavyweight capability / proto-style one). The service definition is the wire contract:
+    inside the executor it is dispatched in-process over a UDS binary envelope (adapter.go),
+    and once it becomes a standalone gRPC service the same implementation is mounted directly
+    (service.go).
     """
 
     def __init__(self, channel):
@@ -50,9 +52,11 @@ class LocalTestServiceStub(object):
 
 
 class LocalTestServiceServicer(object):
-    """LocalTestService 是能力后端通用链路的最小验证件（重能力 / proto 样式）。
-    服务定义即 wire 契约：executor 内经 UDS 二进制信封进程内分派（adapter.go），
-    未来作为独立 gRPC 服务时直接挂载同一实现（service.go）。
+    """LocalTestService is the minimal end-to-end check of the generic capability-backend path
+    (a heavyweight capability / proto-style one). The service definition is the wire contract:
+    inside the executor it is dispatched in-process over a UDS binary envelope (adapter.go),
+    and once it becomes a standalone gRPC service the same implementation is mounted directly
+    (service.go).
     """
 
     def HelloWorld(self, request, context):
@@ -62,7 +66,8 @@ class LocalTestServiceServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def BlockDBGetRow(self, request, context):
-        """BlockDBGetRow 是组合示范：能力后端借用 blockdb 后端完成一次单行读。
+        """BlockDBGetRow shows composition: the capability backend borrows the blockdb backend to do a
+        single-row read.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -90,9 +95,11 @@ def add_LocalTestServiceServicer_to_server(servicer, server):
 
  # This class is part of an EXPERIMENTAL API.
 class LocalTestService(object):
-    """LocalTestService 是能力后端通用链路的最小验证件（重能力 / proto 样式）。
-    服务定义即 wire 契约：executor 内经 UDS 二进制信封进程内分派（adapter.go），
-    未来作为独立 gRPC 服务时直接挂载同一实现（service.go）。
+    """LocalTestService is the minimal end-to-end check of the generic capability-backend path
+    (a heavyweight capability / proto-style one). The service definition is the wire contract:
+    inside the executor it is dispatched in-process over a UDS binary envelope (adapter.go),
+    and once it becomes a standalone gRPC service the same implementation is mounted directly
+    (service.go).
     """
 
     @staticmethod

@@ -1,13 +1,14 @@
-"""Mock 实现：直接返回假 TaskResult.
+"""Mock implementation: returns fake TaskResults directly.
 
-测试可通过 set_next_result 注入结果；默认 success=True 且无 plugin results。
+Tests can inject results with set_next_result; the default is success=True with no plugin
+results.
 """
 
 from dataclasses import dataclass, field
 from typing import List
 
-_next_results: list = []   # 队列，前进式消费
-_submitted: list = []       # 记录提交过的 TaskInput 供断言
+_next_results: list = []   # queue, consumed front to back
+_submitted: list = []       # records submitted TaskInputs for assertions
 
 
 @dataclass
@@ -49,7 +50,7 @@ def reset():
 
 
 def set_next_result(resp: MockGetTaskResultResponse):
-    """push 一个假响应供下一次 submit_and_wait 使用。"""
+    """Push a fake response for the next submit_and_wait to return."""
     _next_results.append(resp)
 
 

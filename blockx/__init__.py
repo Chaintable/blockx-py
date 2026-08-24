@@ -1,15 +1,17 @@
-"""blockx — 任务层（v1 骨架，Phase 0）.
+"""blockx — task layer (v1 skeleton, Phase 0).
 
-公共 API 从包根导入（`from blockx import ...`）。实现模块以下划线开头
-（`_call_config` / `_handler` / `_task` / `_backfill` / `_bundle`），不对外暴露。
-`function` 模块保持暴露：worker 函数体内用 `function.call(...)` 同步子调用。
+Public API is imported from the package root (`from blockx import ...`). Implementation
+modules are underscore-prefixed (`_call_config` / `_handler` / `_task` / `_backfill` /
+`_bundle`) and are not part of the public surface.
+The `function` module stays public: worker function bodies use `function.call(...)` for
+synchronous sub-calls.
 """
 
 from importlib.metadata import version as _pkg_version, PackageNotFoundError
 
 try:
     __version__ = _pkg_version("blockx-py")
-except PackageNotFoundError:  # 源码树里没装时（未 build）
+except PackageNotFoundError:  # running from a source tree with no install (not built)
     __version__ = "0+unknown"
 
 from blockx._call_config import (
@@ -30,9 +32,10 @@ from blockx._backfill import backfill_block_bundles, BackfillSummary
 from blockx._bundle import bundle_height_range
 from blockx._pipeline import Pipeline, Trigger, BackfillResult
 from blockx.localtest import LocalTestService
-# Router 是测试期能力，刻意不进 __all__：BLOCKX_EXPORTS 镜像 blockx.__all__，
-# 一旦进了就要同步 blockx 仓库的审计表五处（见 docs/capability-backend-guide.md
-# §4），否则那边的表断言会红。`from blockx import Router` 不受影响。
+# Router is a testing-phase capability, deliberately kept out of __all__: BLOCKX_EXPORTS
+# mirrors blockx.__all__, so adding it here means updating the five audit tables in the
+# blockx repo (see docs/capability-backend-guide.md §4), or the assertions there go red.
+# `from blockx import Router` is unaffected either way.
 from blockx.router import Router
 
 __all__ = [

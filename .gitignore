@@ -95,7 +95,8 @@ ipython_config.py
 # Pipfile.lock
 
 # UV
-#   uv.lock 是平台相关的可复现锁文件；本仓库作为 SDK 库，按需忽略（不提交）。
+#   uv.lock is a platform-specific reproducible lock file; this repo is an SDK library, so it is
+#   ignored (not committed).
 uv.lock
 
 # poetry
@@ -215,5 +216,5 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# tests (本地开发，不入仓库)
+# tests (local development, not committed)
 test/

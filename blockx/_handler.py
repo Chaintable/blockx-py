@@ -1,13 +1,16 @@
-"""result handler —— 对应 task 的 resultHandler.type / resultHandler.config。
+"""result handler -- maps to a task's resultHandler.type / resultHandler.config.
 
-三个协议名（与 blockx 服务端注册表一一对应）：
-    BlockTableWriteHandler   写块表（L2）。block 集群逐块写 / bundle 集群按 bundle 批量写，
-                             同名两套实现，config 带 block 还是 blockBundle 必须跟集群走。
-    NormalTableWriteHandler  写普通表（L1），两个集群都有。
-    ReturnValueHandler       结果回传客户端不写表，只有 block 集群有。
+Three protocol names (one per entry in the blockx server-side registry):
+    BlockTableWriteHandler   writes a block table (L2). The block cluster writes block by
+                             block, the bundle cluster writes a whole bundle at a time; two
+                             implementations share the name, and whether the config carries
+                             `block` or `blockBundle` must follow the cluster.
+    NormalTableWriteHandler  writes a normal table (L1); present in both clusters.
+    ReturnValueHandler       returns results to the client instead of writing a table; only
+                             the block cluster has it.
 
-debug 解析：显式 True/False 优先；未传（None）时读 env `BLOCKDB_DEBUG`，
-与 blockdb-py 共用同一开关，env=1 一键覆盖整条 SDK 链路。
+debug resolution: an explicit True/False wins; when omitted (None) the env var `BLOCKDB_DEBUG`
+is read -- the same switch blockdb-py uses, so env=1 turns on the whole SDK chain at once.
 """
 
 import os
@@ -19,9 +22,9 @@ def _env_debug() -> bool:
     return os.environ.get("BLOCKDB_DEBUG", "").lower() in ("1", "true", "yes", "on")
 
 
-# condition.policy 别名 → wire 枚举值（PascalCase，对齐后端）。
-# 接受裸的 UpdateIfSmaller / UpdateIfLarger，也接受与 blockdb-py
-# upsert_rows(condition=("col","if_smaller")) 一致的 if_smaller / smaller 写法。
+# condition.policy aliases -> wire enum values (PascalCase, matching the backend).
+# Bare UpdateIfSmaller / UpdateIfLarger are accepted, as are the if_smaller / smaller spellings
+# used by blockdb-py's upsert_rows(condition=("col","if_smaller")).
 _POLICY_ALIASES = {
     "updateifsmaller": "UpdateIfSmaller",
     "ifsmaller": "UpdateIfSmaller",
@@ -36,17 +39,17 @@ def _normalize_policy(policy) -> str:
     key = "".join(ch for ch in str(policy).lower() if ch.isalnum())
     if key not in _POLICY_ALIASES:
         raise ValueError(
-            "condition.policy 只能是 UpdateIfSmaller / UpdateIfLarger"
-            f"（或别名 if_smaller / if_larger），收到 {policy!r}"
+            "condition.policy must be UpdateIfSmaller / UpdateIfLarger"
+            f" (or the aliases if_smaller / if_larger), got {policy!r}"
         )
     return _POLICY_ALIASES[key]
 
 
 def _normalize_condition(condition):
-    """condition → {"column", "policy"} | None。
+    """condition -> {"column", "policy"} | None.
 
-    接受三种写法：
-      - None                      → None（wire 里完全没有 condition 字段）
+    Three spellings are accepted:
+      - None                      -> None (no condition field on the wire at all)
       - (column, policy)           tuple / list
       - {"column":.., "policy":..} dict
     """
@@ -59,42 +62,45 @@ def _normalize_condition(condition):
         column, policy = condition
     else:
         raise ValueError(
-            "condition 需为 (column, policy) 或 {'column':.., 'policy':..}，"
-            f"收到 {condition!r}"
+            "condition must be (column, policy) or {'column':.., 'policy':..}, "
+            f"got {condition!r}"
         )
     if not column:
-        raise ValueError("condition.column 不能为空")
+        raise ValueError("condition.column must not be empty")
     if column == "id":
-        raise ValueError("condition.column 不能是主键 'id'")
+        raise ValueError("condition.column must not be the primary key 'id'")
     return {"column": column, "policy": _normalize_policy(policy)}
 
 
 class BlockTableWriteHandler:
-    """对应 task resultHandler.type = "BlockTableWriteHandler"。
+    """Maps to a task's resultHandler.type = "BlockTableWriteHandler".
 
-    写【块表（L2）】。同一个协议名在两个集群是两套写入实现，**服务端按 worker 部署形态
-    装配**（blockx internal/worker/app/app.go newPluginRegistry），config 形状必须跟着走：
+    Writes a [block table (L2)]. The same protocol name has two write implementations
+    across the clusters, **assembled server-side by worker deployment shape**
+    (blockx internal/worker/app/app.go newPluginRegistry), and the config shape must follow:
 
-      - `block=<Block>`      → block 集群逐块写
+      - `block=<Block>`      -> per-block write on the block cluster
         wire: {"targetTable": str, "block": {"id", "height", "timestamp"}}
-      - `block_bundle=<int>` → bundle 集群按 bundle 批量写（BatchWrite job）
+      - `block_bundle=<int>` -> bundle-batched write on the bundle cluster (BatchWrite job)
         wire: {"targetTable": str, "blockBundle": {"number": n}}
 
-    两个都传 → 构造时报错。两个都不传 = **模板态**，给 backfill / pipeline 用
-    `for_bundle(n)` / `for_block(blk)` 逐块或逐 bundle 实例化；模板直接提交会在
-    to_dict() 报错，而不是发出一份服务端拒收的 config。
+    Passing both raises at construction. Passing neither is the **template state**, which
+    backfill / pipeline instantiate per block or per bundle via `for_bundle(n)` / `for_block(blk)`;
+    submitting a template raises in to_dict() rather than emitting a config the server would
+    reject.
 
-    ⚠ 形状发错集群不是提交时被拒，是所有 call 都算完了才在 writer 阶段报
-    "missing block" / "config missing blockBundle"，白烧一遍算力 —— 所以
-    `Task.submit` 会在发 RPC 之前先校验形状和目标集群是否对得上（见 _task.py）。
+    Warning: sending the wrong shape to a cluster is not rejected at submit time -- every call
+    runs first and only the writer stage reports "missing block" / "config missing blockBundle",
+    burning the compute for nothing. That is why `Task.submit` validates the shape against the
+    target cluster before sending the RPC (see _task.py).
     """
 
     def __init__(self, targetTable=None, block=None, block_bundle=None, debug=None):
         if block is not None and block_bundle is not None:
             raise ValueError(
-                "BlockTableWriteHandler 的 block 与 block_bundle 互斥："
-                "block=<Block> 走 block 集群逐块写，block_bundle=<int> 走 bundle 集群"
-                "批量写，只能给一个。"
+                "BlockTableWriteHandler's block and block_bundle are mutually exclusive: "
+                "block=<Block> means per-block writes on the block cluster, block_bundle=<int> "
+                "means batched writes on the bundle cluster. Pass exactly one."
             )
         self.targetTable = getattr(targetTable, "name", targetTable) if targetTable else ""
         self.block = block
@@ -104,9 +110,10 @@ class BlockTableWriteHandler:
     def to_dict(self) -> dict:
         if self.block is None and self.block_bundle is None:
             raise ValueError(
-                "BlockTableWriteHandler 还是模板态（block / block_bundle 都没填），不能直接"
-                "提交：实时写块表传 block=<Block>，回填传 block_bundle=<int>，"
-                "或者交给 backfill / Pipeline 用 for_bundle(n) / for_block(blk) 实例化。"
+                "This BlockTableWriteHandler is still a template (neither block nor block_bundle "
+                "is set) and cannot be submitted: pass block=<Block> for realtime block-table "
+                "writes, block_bundle=<int> for backfill, or let backfill / Pipeline instantiate "
+                "it via for_bundle(n) / for_block(blk)."
             )
         d = {"targetTable": self.targetTable}
         if self.block_bundle is not None:
@@ -121,21 +128,23 @@ class BlockTableWriteHandler:
         return _json_dumps(self.to_dict())
 
     def for_bundle(self, number: int) -> "BlockTableWriteHandler":
-        """按 bundle 号实例化（backfill 逐 bundle 调）。"""
+        """Instantiate for a bundle number (called per bundle by backfill)."""
         if self.block is not None:
             raise ValueError(
-                "这个 BlockTableWriteHandler 已经绑定了单块 block，不能再 for_bundle()："
-                "回填请传模板 BlockTableWriteHandler(targetTable=...)（不带 block）。"
+                "This BlockTableWriteHandler is already bound to a single block, so for_bundle() "
+                "is not available: for backfill pass a template BlockTableWriteHandler(targetTable=...) "
+                "with no block."
             )
         return BlockTableWriteHandler(
             targetTable=self.targetTable, block_bundle=number, debug=self.debug,
         )
 
     def for_block(self, block) -> "BlockTableWriteHandler":
-        """按单块实例化（实时 / 补块逐块调）。"""
+        """Instantiate for a single block (called per block by the realtime / catch-up paths)."""
         if self.block_bundle is not None:
             raise ValueError(
-                "这个 BlockTableWriteHandler 已经绑定了 block_bundle，不能再 for_block()。"
+                "This BlockTableWriteHandler is already bound to a block_bundle, so for_block() "
+                "is not available."
             )
         return BlockTableWriteHandler(
             targetTable=self.targetTable, block=block, debug=self.debug,
@@ -146,13 +155,13 @@ class BlockTableWriteHandler:
 
 
 class ReturnValueHandler:
-    """对应 task resultHandler.type = "ReturnValueHandler"。
+    """Maps to a task's resultHandler.type = "ReturnValueHandler".
 
-    回填 / 离线批处理用：把 function 全部 return 值收集到 PluginResult.result，
-    回传给客户端（不写表）。config 为空。
+    For backfill / offline batch runs: collects everything the function returns into
+    PluginResult.result and hands it back to the client (no table write). The config is empty.
 
-    ⚠ 只有 block 集群注册了它（bundle worker 的 profile 没有），所以带它的 task
-    一律路由到 block 集群，见 _task.py BLOCK_ONLY_HANDLERS。
+    Warning: only the block cluster registers it (it is absent from the bundle worker profile),
+    so any task carrying it is routed to the block cluster; see BLOCK_ONLY_HANDLERS in _task.py.
     """
 
     def to_dict(self) -> dict:
@@ -166,39 +175,42 @@ class ReturnValueHandler:
 
 
 class NormalTableWriteHandler:
-    """对应 task resultHandler.type = "NormalTableWriteHandler"。
+    """Maps to a task's resultHandler.type = "NormalTableWriteHandler".
 
-    异步批量把 function 返回的 dict upsert 进一张【普通表（L1）】——补齐
-    trigger 是 block table、目标是普通表的链路（BlockTableWriteHandler 只能写
-    block table / L2，写不了 L1）。
+    Asynchronously upserts the dicts a function returns into a [normal table (L1)] in batches --
+    it completes the path where the trigger is a block table but the target is a normal table
+    (BlockTableWriteHandler can only write block tables / L2, never L1).
 
-    两个集群都注册了它，config 也一样（不带块/bundle 身份），差别只在服务端实现：
-    block 集群走 TableWriteService.UpsertRows，bundle 集群走 BatchWrite。
+    Both clusters register it with the same config (no block/bundle identity); only the server
+    implementation differs: the block cluster uses TableWriteService.UpsertRows, the bundle
+    cluster uses BatchWrite.
 
-    wire schema：
+    wire schema:
         {"targetTable": str,
          "condition"?: {"column": str, "policy": "UpdateIfSmaller"|"UpdateIfLarger"}}
 
-    condition 可选：
-      - 不传 → wire 里完全没有 condition 字段，普通 upsert（按 id 覆盖）。
-      - 传了 → 条件更新：只有新值在该列上比库里现存值更小 / 更大才覆盖，
-        天然适配乱序 / 重放写入的幂等（与 blockdb-py
-        upsert_rows(condition=("col","if_smaller")) 同一套语义）。
+    condition is optional:
+      - omitted -> no condition field on the wire at all, a plain upsert (overwrite by id).
+      - given   -> conditional update: overwrite only when the new value is smaller / larger
+        than the stored one in that column, which makes out-of-order and replayed writes
+        idempotent (same semantics as blockdb-py's
+        upsert_rows(condition=("col","if_smaller"))).
 
-    condition 写法（任选其一，policy 大小写 / if_ 前缀都兼容）：
+    condition spellings (any of these; policy case and the if_ prefix are both tolerated):
         condition=("ts", "UpdateIfSmaller")
         condition=("ts", "if_smaller")
         condition={"column": "ts", "policy": "UpdateIfLarger"}
 
-    L2 → L1 回填：本 handler 与 bundle 无关（配置不带 number），可直接把同一个
-    实例传给 backfill_block_bundles —— 源仍按 bundle 切分读 L2，每个 bundle 的
-    function 结果 upsert 进同一张 L1 表（多 bundle 并发写靠 id 覆盖 + condition
-    幂等）。backfill 逐 bundle 调 for_bundle(n)，这里直接返回自身。
+    L2 -> L1 backfill: this handler has nothing to do with bundles (its config carries no
+    number), so the same instance can be handed straight to backfill_block_bundles -- the
+    source is still read from L2 bundle by bundle, and every bundle's function results are
+    upserted into the same L1 table (concurrent bundle writes stay idempotent through id
+    overwrite + condition). backfill calls for_bundle(n) per bundle, which here returns self.
     """
 
     def __init__(self, targetTable=None, condition=None, debug=None):
         self.targetTable = getattr(targetTable, "name", targetTable) if targetTable else ""
-        # 构造时即规整 + 校验，错误尽早暴露在用户的建表代码里
+        # Normalise and validate at construction so mistakes surface in the user's setup code
         self.condition = _normalize_condition(condition)
         self.debug = _env_debug() if debug is None else bool(debug)
 
@@ -214,8 +226,8 @@ class NormalTableWriteHandler:
         return _json_dumps(self.to_dict())
 
     def for_bundle(self, number: int) -> "NormalTableWriteHandler":
-        """与 bundle 无关，逐 bundle 复用同一份配置；返回自身以满足 backfill 的
-        handler.for_bundle(n) 协议（对照 BlockTableWriteHandler）。"""
+        """Bundles are irrelevant here, so the same config is reused for every bundle; returns
+        self to satisfy backfill's handler.for_bundle(n) protocol (cf. BlockTableWriteHandler)."""
         return self
 
     def to_proto_type(self) -> str:

@@ -1,16 +1,16 @@
-"""BlockTableCallConfig — 对应 task functionCallConfig.config.
+"""BlockTableCallConfig — maps to a task's functionCallConfig.config.
 
-triggerSources schema（v1.0，对齐 docs/blockx-grpc-tutorial.md 的 task JSON 例子）：
+triggerSources schema (v1.0, matching the task JSON examples in docs/blockx-grpc-tutorial.md):
     [{
-        table:  BlockTable | str,        # 表名（序列化为 .name）
-        func:   Function | str | None,   # 业务函数；Function 内联代码 / 字符串当 functionId / None 留空
-        functionId: str,                 # 也可直接传 functionId 跳过 func
-        code:   str | None,              # 直接传 source_code 也行
-        params: list,                    # 业务函数位置参数；源表行的位置放 SOURCE_ROW（见下）
-        operator: str | dict,            # filter() 输出的 condition AST（v1 暂不测试，可空）
+        table:  BlockTable | str,        # table name (serialised as .name)
+        func:   Function | str | None,   # business function; Function = inline code, str = functionId, None = empty
+        functionId: str,                 # or pass functionId directly and skip func
+        code:   str | None,              # passing source_code directly also works
+        params: list,                    # positional args; put SOURCE_ROW where the source row goes
+        operator: str | dict,            # condition AST emitted by filter() (untested in v1, may be empty)
     }, ...]
 
-序列化产物（to_dict）：
+Serialised form (to_dict):
     {
         "block": {"id", "height", "timestamp"},
         "triggerSources": [
@@ -23,7 +23,7 @@ triggerSources schema（v1.0，对齐 docs/blockx-grpc-tutorial.md 的 task JSON
         ]
     }
 
-to_proto_type() 返回 "BlockTableCallConfig"（task JSON 的 functionCallConfig.type）。
+to_proto_type() returns "BlockTableCallConfig" (the functionCallConfig.type of the task JSON).
 """
 
 import datetime as _dt
@@ -35,7 +35,8 @@ from blockx.function import Function
 
 
 class _SourceRow(str):
-    """`SOURCE_ROW` 的类型：本身是字符串，序列化时被换成 `${源表名}`（见 _expand_source_row）。"""
+    """Type of `SOURCE_ROW`: a string that serialises to `${source table name}` (see
+    _expand_source_row)."""
 
     __slots__ = ()
 
@@ -43,21 +44,24 @@ class _SourceRow(str):
         return "SOURCE_ROW"
 
 
-# 源表行占位符：放在 params 里表示"这个位置传源表的那一行"。
-# wire 上的写法是 `${源表名}`，但一条 trigger 只有一张源表，表名是冗余的——用户还得写
-# `f"${{{table}}}"`（三层花括号是 f-string 的锅），写错表名也不会报错。所以给个常量：
+# Source-row placeholder: put it in params to say "pass the source table's row here".
+# On the wire it is spelled `${source table name}`, but a trigger has exactly one source table,
+# so the name is redundant -- users would have to write `f"${{{table}}}"` (three braces, courtesy
+# of f-strings) and a typo in the table name would not even raise. Hence the constant:
 #     params=[chain_id, SOURCE_ROW]
-# 位置由用户决定（现有函数有的把行放第一个、有的放第二个），SDK 只做替换不调顺序。
-# 手写 `"${chain.trace.eth}"` 的老写法继续有效，wire 产物完全一致。
+# The position is up to the user (existing functions put the row first or second); the SDK only
+# substitutes, it never reorders.
+# The old hand-written `"${chain.trace.eth}"` spelling still works and produces identical wire output.
 SOURCE_ROW = _SourceRow("${__source_row__}")
 
 
 def _expand_source_row(value, table_name):
-    """把 params 里的 SOURCE_ROW 换成 `${源表名}`（递归进 list/tuple/dict，一般用不到）。"""
+    """Replace SOURCE_ROW in params with `${source table name}` (recurses into list/tuple/dict,
+    which is rarely needed)."""
     if isinstance(value, _SourceRow):
         if not table_name:
-            raise ValueError("SOURCE_ROW 要靠 trigger 的 table 展开成 ${源表名}，"
-                             "但这条 trigger 没有 table")
+            raise ValueError("SOURCE_ROW is expanded into ${source table name} using the "
+                             "trigger's table, but this trigger has no table")
         return "${%s}" % table_name
     if isinstance(value, list):
         return [_expand_source_row(v, table_name) for v in value]
@@ -69,10 +73,11 @@ def _expand_source_row(value, table_name):
 
 
 def _json_default(o):
-    """业务参数偶尔带 datetime / bytes，序列化时帮用户兜底转可 JSON 类型。
+    """Business arguments occasionally carry datetime / bytes; convert those to JSON-safe types
+    on the user's behalf.
 
-    datetime 统一转 RFC3339 字符串（与 blockdb 时间戳口径一致）；naive 当 UTC，
-    '+00:00' 归一成 'Z'。
+    datetimes become RFC3339 strings (the same convention as blockdb timestamps); naive values
+    are treated as UTC and '+00:00' is normalised to 'Z'.
     """
     if isinstance(o, _dt.datetime):
         if o.tzinfo is None:
@@ -101,11 +106,11 @@ def _block_to_dict(block) -> dict:
 
 
 def _callable_to_source(func) -> str:
-    """把 python callable 源码取出来 + 加一行 `_ = <name>` 别名.
+    """Take a Python callable's source and append an `_ = <name>` alias line.
 
-    服务端约定以名为 `_` 的函数为入口（见 docs/blockx-grpc-tutorial.md
-    sample task），所以原函数叫什么名都补一个别名指过去；遇到本来就叫
-    `_` 的就跳过。
+    The server treats the function named `_` as the entry point (see the sample task in
+    docs/blockx-grpc-tutorial.md), so whatever the original function is called, an alias is
+    added pointing at it; a function already named `_` is left alone.
     """
     src = inspect.getsource(func)
     src = textwrap.dedent(src)
@@ -116,7 +121,7 @@ def _callable_to_source(func) -> str:
 
 
 def _resolve_func(t: dict) -> dict:
-    """从 trigger entry 抽取 functionId / code，多种来源：func / functionId / code."""
+    """Extract functionId / code from a trigger entry; sources are func / functionId / code."""
     func = t.get("func")
     if isinstance(func, Function):
         return func.to_trigger_dict()
@@ -139,12 +144,12 @@ def _resolve_func(t: dict) -> dict:
 
 
 def _normalize_operator(op):
-    """统一 operator 字段，避免 filter() 的 JSON 字符串被再 json.dumps 一次而双重编码。
+    """Normalise the operator field so a JSON string from filter() is not json.dumps'd twice.
 
-    接受三种写法，结果一致（都嵌成 wire 里的嵌套对象）：
-      - filter() 输出的 JSON 字符串       → json.loads 解析回 dict
-      - 已 json.loads 过 / 手写的 dict     → 原样（保持既有可用写法不变）
-      - 带 to_dict() 的对象（如 Operator） → 调 to_dict()
+    Three spellings are accepted and produce the same result (a nested object on the wire):
+      - the JSON string emitted by filter()   -> parsed back into a dict with json.loads
+      - an already parsed / hand-written dict  -> passed through (existing usage keeps working)
+      - an object with to_dict() (e.g. Operator) -> to_dict() is called
     """
     if not op:
         return None
@@ -160,7 +165,7 @@ def _trigger_to_dict(t: dict) -> dict:
     table_name = getattr(table, "name", table) if table is not None else ""
     entry = {"table": table_name}
     entry.update(_resolve_func(t))
-    if "code" not in entry:  # 服务端解析需要 code 字段；空 source 也补一个
+    if "code" not in entry:  # the server's parser needs a code field; add an empty source too
         entry["code"] = {"sourceCode": ""}
     entry["params"] = _expand_source_row(list(t.get("params") or []), table_name)
     op = _normalize_operator(t.get("operator"))
@@ -188,13 +193,14 @@ class BlockTableCallConfig:
 
 
 class InputsCallConfig:
-    """对应 task functionCallConfig.type = "InputsCallConfig"。
+    """Maps to a task's functionCallConfig.type = "InputsCallConfig".
 
-    回填 / 离线批处理用：直接传 func + 一组 callList，每行是一组 positional args。
+    For backfill / offline batch runs: pass func plus a callList where each row is one set of
+    positional args.
 
-    wire schema（服务端确认，见 docs/init_run.md）：
-        {"function": "",                                    # functionId 留空走 sourceCode
-         "code": {"sourceCode": "def _(...):\n    ..."},    # 入口函数名 _
+    wire schema (confirmed by the server team, see docs/init_run.md):
+        {"function": "",                                    # empty functionId means use sourceCode
+         "code": {"sourceCode": "def _(...):\n    ..."},    # the entry function is named _
          "callList": [[arg1, arg2, ...], ...]}
     """
 
@@ -203,8 +209,8 @@ class InputsCallConfig:
         self.callList = list(callList or [])
 
     def to_dict(self) -> dict:
-        # _resolve_func 给出 {"functionId": ..., "code": {"sourceCode": ...}}
-        # 这里 wire 字段是 "function"，做一次重命名
+        # _resolve_func returns {"functionId": ..., "code": {"sourceCode": ...}}
+        # while the wire field here is "function", so rename it once
         entry = _resolve_func({"func": self.func})
         function_id = entry.get("functionId", "")
         code = entry.get("code") or {"sourceCode": ""}
@@ -222,20 +228,21 @@ class InputsCallConfig:
 
 
 def _bundle_trigger_to_dict(t: dict) -> dict:
-    """bundle 触发源 → wire dict。
+    """Bundle trigger source -> wire dict.
 
-    输入 entry：
+    Input entry:
         {table, func/functionId/code, params, operator?}
-    输出 wire（对齐 blockx 的 BundleScanBuilderDecl）：
+    Output wire form (matching blockx's BundleScanBuilderDecl):
         {"tableId": "chain.trace.eth",
          "function": <functionId>, "code"?: {"sourceCode": ...},
          "param": [...], "operator"?: {...}}
 
-    - tableId 只是**源表身份**：后端拿 (tableId, blockBundle.number) 自己去解析该 bundle 的
-      数据文件。SDK 这边不碰 S3 —— 以前是 SDK 用 iceberg 解析出完整 parquet 路径塞进
-      bundleBucket，那条路（连同 SDK 侧 iceberg / 预解析 / spark 预过滤）已整体下线。
-    - func 解析复用 _resolve_func；wire key 用 function/param 单数（同 InputsCallConfig
-      对 functionId→function 的重命名）。
+    - tableId is only the **source table identity**: the backend takes (tableId,
+      blockBundle.number) and resolves that bundle's data files itself. The SDK never touches
+      S3 -- it used to resolve full parquet paths via iceberg and stuff them into bundleBucket,
+      and that whole path (SDK-side iceberg / pre-resolution / spark pre-filtering) is retired.
+    - func resolution reuses _resolve_func; the wire keys are the singular function/param (the
+      same functionId->function rename InputsCallConfig does).
     """
     table = t.get("table")
     table_name = getattr(table, "name", table) if table is not None else ""
@@ -256,12 +263,13 @@ def _bundle_trigger_to_dict(t: dict) -> dict:
 
 
 class BlockBundleCallConfig:
-    """对应 task functionCallConfig.type = "BlockBundleCallConfig"。
+    """Maps to a task's functionCallConfig.type = "BlockBundleCallConfig".
 
-    bundle 粒度批量计算：每条 triggerSource 只报**源表名**（tableId），blockx 后端按
-    (tableId, blockBundle.number) 自己找该 bundle 的数据文件并跑 function。
+    Bundle-granularity batch compute: every triggerSource reports only the **source table name**
+    (tableId), and the blockx backend locates that bundle's data files by (tableId,
+    blockBundle.number) and runs the function.
 
-    wire schema：
+    wire schema:
         {"blockBundle": {"number": n},
          "triggerSources": [{"tableId", "function"/"code", "param", "operator"?}, ...]}
     """
@@ -284,20 +292,20 @@ class BlockBundleCallConfig:
 
 
 class BlockBundleCallConfigTemplate:
-    """无 number 的 BlockBundleCallConfig 模板。
+    """A BlockBundleCallConfig template without a number.
 
-    用户填 triggerSources（source 表 / function / param / operator?），
-    backfill_block_bundles 对每个 bundle 调 for_bundle(n) 实例化出带 number 的 config。
+    The user fills in triggerSources (source table / function / param / operator?), and
+    backfill_block_bundles calls for_bundle(n) per bundle to instantiate a config with a number.
     """
 
     def __init__(self, triggerSources=None):
         self.triggerSources = list(triggerSources or [])
 
     def for_bundle(self, number: int) -> BlockBundleCallConfig:
-        """实例化带 number 的 config —— 纯本地填个号，不做任何 IO。
+        """Instantiate a config carrying a number -- purely local, no IO at all.
 
-        （以前这里还要 resolver 去解析每张 trigger 表在该 bundle 的 parquet 路径；现在
-        后端自己按 tableId + number 解析，这一步没了。）
+        (This used to ask a resolver for each trigger table's parquet paths in that bundle;
+        now the backend resolves them from tableId + number, so that step is gone.)
         """
         return BlockBundleCallConfig(
             number=number, triggerSources=list(self.triggerSources))
