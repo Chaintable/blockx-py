@@ -166,10 +166,11 @@ class Router:
                   hash); the backend returns an empty list when it's missing;
                 - ``contract_id`` / ``query``: query keys for a Contract router
                   — the former is the contract identifier, the latter is an
-                  **already-encoded feature vector** (a JSON float-array string,
-                  e.g. ``json.dumps(encode(...))``); when ``query`` is passed the
-                  backend skips the encode path and searches the HNSW index
-                  directly;
+                  **already-encoded feature vector** (a JSON float-array string —
+                  pass ``encode(chain, contract_id)`` directly, which returns
+                  ``json.dumps`` of the vector by default); when ``query`` is
+                  passed the backend skips the encode path and searches the HNSW
+                  index directly;
                 - ``router_id``: taken from construction time; any same-named key
                   from the caller is overridden.
 
@@ -218,7 +219,9 @@ class Router:
         resp = _stub().FindFunctionsWithScores(req)
         return [(s.function_id, s.score) for s in resp.scores]
 
-    def encode(self, chain: str, contract_id: str) -> list[float]:
+    def encode(
+        self, chain: str, contract_id: str, as_json: bool = True
+    ) -> str | list[float]:
         """Contract id → feature vector.
 
         Read path (the same one used by the chaintable/router blockdb fallback):
@@ -238,12 +241,17 @@ class Router:
                 ``contract.contract.{chain}._archive``.
             contract_id: contract identifier (an EVM contract address,
                 0x-prefixed hex).
+            as_json: when True (default), return the vector wrapped in
+                ``json.dumps`` as a JSON float-array string, ready to pass as
+                the ``query`` key of ``find_functions``; when False, return the
+                raw ``list[float]``.
 
         Returns:
-            A float list of length 128 + 256 = 384; each element is
-            float32-truncated (bit-exact equal to chaintable/router/encoder on
-            the Go side and directly feedable into an HNSW index for nearest
-            neighbor search).
+            When ``as_json`` is True, a JSON string of the float vector. When
+            False, a float list. Either way the vector has length
+            128 + 256 = 384; each element is float32-truncated (bit-exact equal
+            to chaintable/router/encoder on the Go side and directly feedable
+            into an HNSW index for nearest neighbor search).
 
         Raises:
             LookupError: missing blockdb row (contract not registered or no
@@ -284,4 +292,7 @@ class Router:
             function_selectors=_extract_list_column(feature_row, "function_selectors"),
             event_selectors=_extract_list_column(feature_row, "event_selectors"),
         )
-        return _get_encoder().encode(cand)
+        vec = _get_encoder().encode(cand)
+        if as_json:
+            return json.dumps(vec)
+        return vec
