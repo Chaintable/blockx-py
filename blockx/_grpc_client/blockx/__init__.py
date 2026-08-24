@@ -1,4 +1,4 @@
-"""blockx client dispatcher. real / mock 路由同 blockdb。"""
+"""blockx client dispatcher. real / mock routing works the same way as in blockdb."""
 
 import importlib as _importlib
 
@@ -20,7 +20,8 @@ def _task():
 
 
 def _task_async():
-    """real 模式下的 grpc.aio 实现（mock 模式没有异步分支，见 submit_and_wait_async）。"""
+    """The grpc.aio implementation used in real mode (mock has no async branch, see
+    submit_and_wait_async)."""
     global _real_task_async
     if _real_task_async is None:
         _real_task_async = _importlib.import_module(
@@ -63,10 +64,12 @@ def submit_and_wait(task_input, poll_interval=None, timeout=None, ttl_ms=None,
 
 async def submit_and_wait_async(task_input, poll_interval=None, timeout=None,
                                 ttl_ms=None, use_watch=None, cluster=None, gate=None):
-    """submit_and_wait 的异步版（回填提交路径用；见 blockx/_grpc_client/blockx/task_async.py）。
+    """Async flavour of submit_and_wait (used by the backfill submit path; see
+    blockx/_grpc_client/blockx/task_async.py).
 
-    mock 模式没有单独的异步实现 —— mock 是纯内存、瞬时返回，直接调同步版即可（不会阻塞
-    事件循环），这样离线测试不用维护两份假实现。
+    Mock mode has no separate async implementation -- the mock is pure in-memory and returns
+    immediately, so calling the sync version is fine (it never blocks the event loop) and
+    offline tests do not have to maintain two fake implementations.
     """
     if _mode.is_mock():
         kwargs = {}

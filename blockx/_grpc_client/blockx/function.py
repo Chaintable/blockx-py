@@ -1,1 +1,1 @@
-"""Function RPC 占位（Phase 8 —— Function service proto 未定稿）。"""
+"""Function RPC placeholder (Phase 8 -- the Function service proto is not finalised yet)."""

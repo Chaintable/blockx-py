@@ -1,12 +1,12 @@
-"""mock vs real 模式切换。Phase 1 完整实现。
+"""mock vs real mode switch. Fully implemented in Phase 1.
 
-读取顺序：运行时 set_mock(bool) > 环境变量 BLOCKDB_CLIENT_MODE=mock > 默认 real。
+Resolution order: runtime set_mock(bool) > env var BLOCKDB_CLIENT_MODE=mock > real (default).
 """
 
 import os
 
 _ENV = "BLOCKDB_CLIENT_MODE"
-_runtime_mock = None  # None=未设置；走环境变量
+_runtime_mock = None  # None = unset; fall back to the env var
 
 
 def set_mock(enabled: bool) -> None:

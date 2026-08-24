@@ -1,20 +1,21 @@
-"""Block bundle 工具：bundle ↔ 高度区间换算。
+"""Block bundle helpers: bundle id <-> block height range.
 
-bundle 语义（见 docs/block_bundle/block_bundle文档.md）：
-  bundle = 0  → 区块高度 0（单独成 bundle）
-  bundle = N  → 区块高度 (N-1)*1000+1 .. N*1000
+Bundle semantics (see docs/block_bundle/):
+  bundle = 0  -> block height 0 (a bundle of its own)
+  bundle = N  -> block heights (N-1)*1000+1 .. N*1000
 
-task config 里只报源表名 + bundle 号，该 bundle 的数据文件由 blockx 后端自己去解析；
-SDK 不读 S3，故这里只剩纯算术。
+A task config only carries the source table name plus the bundle id; the blockx backend
+resolves that bundle's data files itself. The SDK never reads S3, so only arithmetic is
+left here.
 """
 
 BUNDLE_SIZE = 1000
 
 
 def bundle_height_range(n: int):
-    """bundle id → (lo_height, hi_height) 闭区间。"""
+    """bundle id -> (lo_height, hi_height), inclusive on both ends."""
     if n < 0:
-        raise ValueError(f"bundle id 不能为负: {n}")
+        raise ValueError(f"bundle id must not be negative: {n}")
     if n == 0:
         return (0, 0)
     return ((n - 1) * BUNDLE_SIZE + 1, n * BUNDLE_SIZE)

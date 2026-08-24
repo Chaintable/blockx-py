@@ -1,16 +1,19 @@
-"""backfill_block_bundles — 按 bundle 区间批量提交 blockX task。
+"""backfill_block_bundles — submit blockX tasks in bulk over a range of bundles.
 
-P0 范围：trigger 表 = block table，目标表 = block table。
+P0 scope: the trigger table is a block table and the target table is a block table.
 
-策略（见 docs/block_bundle/block_bundle文档.md SDK 设计）：
-  1. 逐 bundle 用 template.for_bundle(n) 实例化 BlockBundleCallConfig + 写表 handler；
-  2. 一个 bundle 一个协程并发提交（见 blockx/_async_engine.py），每个 bundle 失败重试默认
-     2 次；并发多高由后端还给不给得出 slot 决定，客户端不设上限；
-  3. 全部完成后返回 BackfillSummary，汇报失败情况。
+Strategy (see the SDK design notes under docs/block_bundle/):
+  1. instantiate a BlockBundleCallConfig plus a write handler per bundle via
+     template.for_bundle(n);
+  2. submit one coroutine per bundle concurrently (see blockx/_async_engine.py), retrying a
+     failed bundle twice by default; how much concurrency there is depends on whether the
+     backend still hands out slots, and the client sets no ceiling;
+  3. return a BackfillSummary reporting the failures once everything is done.
 
-config 只报 tableId + bundle 号，数据文件由后端自己找（见 blockx/_call_config.py），
-所以回填这一层已经**没有任何 IO**：提交前不再连 Glue 解析、也不再跑 spark 预过滤；
-operator 若传则原样透传到 config，由后端 duckdb-go 过滤。
+The config only reports tableId + bundle number and the backend locates the data files itself
+(see blockx/_call_config.py), so this layer performs **no IO at all**: no Glue resolution before
+submitting and no spark pre-filtering; an operator, if given, is forwarded verbatim in the
+config and applied by the backend's duckdb-go.
 """
 
 import asyncio
@@ -29,7 +32,7 @@ DEFAULT_RETRY = 2
 
 
 def _fmt_duration(seconds: float) -> str:
-    """秒 → 紧凑时长 1d2h3m4s。"""
+    """Seconds -> a compact duration like 1d2h3m4s."""
     seconds = int(seconds)
     d, rem = divmod(seconds, 86400)
     h, rem = divmod(rem, 3600)
@@ -46,11 +49,14 @@ def _fmt_duration(seconds: float) -> str:
 
 
 class _DefaultProgress:
-    """默认进度回调：约每 1%（至少每个 bundle）打一行，带 elapsed / 速率 / ETA / 预计完成时刻。
+    """Default progress callback: prints a line roughly every 1% (at least once per bundle) with
+    elapsed / rate / ETA / estimated finish time.
 
-    每次 backfill_block_bundles 调用新建一个实例（构造时记开始时刻）；回调收到的 total 即本次
-    回填的 bundle 总数，按「从开始到现在的平均速率」推算剩余耗时与完成时刻。用换行而非 \\r
-    （notebook 对 \\r 覆盖支持不一，逐行更稳），最多 ~100 行。
+    A fresh instance is created per backfill_block_bundles call (recording the start time); the
+    total the callback receives is this run's bundle count, and the remaining time and finish
+    time are extrapolated from the average rate so far. It prints newlines rather than \\r
+    (notebooks vary in how they handle \\r overwriting, line by line is safer), so at most ~100
+    lines.
     """
 
     def __init__(self):
@@ -78,7 +84,7 @@ class _DefaultProgress:
 
 @dataclass
 class BackfillFailure:
-    """单个 bundle 的失败明细。"""
+    """Failure details for a single bundle."""
 
     bundle_id: int
     code: str
@@ -91,7 +97,7 @@ class BackfillFailure:
 
 @dataclass
 class BackfillSummary:
-    """backfill_block_bundles 的汇总结果。"""
+    """Aggregate result of backfill_block_bundles."""
 
     total: int = 0
     succeeded: int = 0
@@ -100,18 +106,20 @@ class BackfillSummary:
     failure_codes: Counter = field(default_factory=Counter)
     failure_details: List[BackfillFailure] = field(default_factory=list)
     wall_seconds: float = 0.0
-    written_rows: int = 0        # 实际落库总行数（各 bundle handler_result.written_rows 汇总）
+    written_rows: int = 0        # total rows actually persisted (sum of each bundle's handler_result.written_rows)
 
     @property
     def ok(self) -> bool:
         return self.failed == 0
 
     def merge_retry(self, retry_summary) -> int:
-        """把"重试本 summary 失败集合"的结果并回来，返回这一轮救回几个 bundle。
+        """Merge back the result of "retry this summary's failure set" and return how many bundles
+        this round recovered.
 
-        约定 retry_summary 跑的**正是** self.failed_bundles 那一整份，所以剩余失败直接以
-        retry_summary 为准（失败原因也换成最新一次的）。total 不动 —— 它是本次回填的规模，
-        不因重试而变；succeeded / written_rows / wall_seconds 累加。
+        The contract is that retry_summary covers **exactly** the whole of self.failed_bundles, so
+        the remaining failures are taken straight from retry_summary (including the newest failure
+        reasons). total stays put -- it is this run's size and does not change with retries;
+        succeeded / written_rows / wall_seconds accumulate.
         """
         recovered = retry_summary.succeeded
         self.succeeded += recovered
@@ -131,25 +139,26 @@ class BackfillSummary:
             f"[backfill] bundles={self.total}  wall={_fmt_duration(self.wall_seconds)}"
             + (f"  (~{self.total / self.wall_seconds:.1f} bundle/s)"
                if self.wall_seconds > 0 else ""),
-            f"  已提交 / 提交失败 = {self.succeeded} / {self.failed}  (失败率 {rate:.1f}%)",
-            f"  worker 报告写入行数 = {self.written_rows}",
+            f"  submitted / submit failed = {self.succeeded} / {self.failed}  (failure rate {rate:.1f}%)",
+            f"  rows written as reported by worker = {self.written_rows}",
         ]
         if self.failed:
-            lines.append(f"  失败码分布  = {dict(self.failure_codes)}")
-            lines.append(f"  失败 bundle = {self.failed_bundles}")
+            lines.append(f"  failure codes  = {dict(self.failure_codes)}")
+            lines.append(f"  failed bundles = {self.failed_bundles}")
             if self.failure_details:
-                lines.append("  失败详情:")
+                lines.append("  failure details:")
                 for detail in self.failure_details:
                     lines.append(f"    - {detail}")
-        lines.append("  ⚠ 「已提交」= worker 受理了这段活儿，不等于数据已经落表："
-                     "写库是后台异步做的。")
-        lines.append("    看真实进度：到前端 table 页面看目标表的 _write 表。")
+        lines.append("  ⚠ \"submitted\" means the worker accepted the work, not that the data "
+                     "is in the table: writing happens asynchronously in the background.")
+        lines.append("    For real progress, open the target table's _write table in the frontend.")
         lines.append("=" * 56)
         return "\n".join(lines)
 
 
 def _written_rows(result) -> int:
-    """从 task 结果的 handler_result（写入 handler 的 payload）取实际落库行数，取不到按 0。"""
+    """Take the number of rows actually persisted from a task result's handler_result (the write
+    handler's payload); 0 when unavailable."""
     hr = getattr(result, "handler_result", None)
     if isinstance(hr, dict):
         try:
@@ -160,11 +169,12 @@ def _written_rows(result) -> int:
 
 
 async def _run_one(bundle_id, config, handler, retry, timeout, gate):
-    """提交单个 bundle，失败重试至多 retry 次。返回 (bundle_id, ok, code, msg, written)。
+    """Submit a single bundle, retrying at most `retry` times. Returns
+    (bundle_id, ok, code, msg, written).
 
-    config.for_bundle(n) 只是往模板里填个 bundle 号（纯内存，不做 IO），所以整个协程从头到
-    尾只有一次网络往返 = 提交 task。每次尝试重建 Task（拿新 task_id）submit，避免重试复用
-    同一 id。
+    config.for_bundle(n) only fills a bundle number into the template (pure memory, no IO), so the
+    whole coroutine makes exactly one network round trip: submitting the task. Every attempt
+    rebuilds the Task (fresh task_id) so retries never reuse an id.
     """
     last_code = "UNKNOWN"
     last_message = ""
@@ -173,8 +183,9 @@ async def _run_one(bundle_id, config, handler, retry, timeout, gate):
         try:
             result_handler = handler.for_bundle(bundle_id)
             task = TaskBuilder.build(call_config=call_config, handler=result_handler)
-            # 集群由 Task.submit_async 按 config/handler 类型自动判定（BlockBundleCallConfig
-            # → bundle 集群）；不显式传 cluster，见 blockx/_task.py _route_cluster。
+            # The cluster is derived automatically by Task.submit_async from the config/handler
+            # type (BlockBundleCallConfig -> bundle cluster); cluster is not passed explicitly,
+            # see _route_cluster in blockx/_task.py.
             result = await task.submit_async(timeout=timeout, gate=gate)
             if bool(result.task_result.success):
                 return (bundle_id, True, None, "", _written_rows(result))
@@ -184,45 +195,52 @@ async def _run_one(bundle_id, config, handler, retry, timeout, gate):
                 or getattr(result.task_result, "message", "")
                 or ""
             )
-        except asyncio.CancelledError:   # 整段中止时别当成"这个 bundle 失败了"去重试
+        except asyncio.CancelledError:   # a whole-run abort must not be retried as "this bundle failed"
             raise
-        except Exception as e:  # noqa: BLE001 —— 提交的任意异常都计入失败码，继续重试
+        except Exception as e:  # noqa: BLE001 -- any submit exception becomes a failure code, keep retrying
             last_code = f"EXC:{type(e).__name__}"
             last_message = str(e)
     return (bundle_id, False, last_code, last_message, 0)
 
 
 def _check_handler(handler):
-    """回填固定跑在 bundle 集群，handler 必须是那边跑得起来的；不是就当场报错。
+    """Backfill always runs on the bundle cluster, so the handler must be one that works there;
+    anything else raises right here.
 
-    否则要等 task 把一个 bundle 的 call 全算完，才在 writer 阶段收到 plugin not found
-    / missing blockBundle，几百上千个 bundle 一起白烧。两种拦法：
-      - ReturnValue：bundle 集群压根没注册这个 plugin；回填也不该用它（结果只回客户端不落库）。
-      - 已经绑定单块的 BlockTableWriteHandler：它发出去的 config 带 block 不带 blockBundle，
-        bundle 集群那套写入实现收不到 blockBundle 会拒。
+    Otherwise the task would have to finish every call of a bundle before the writer stage
+    reports plugin not found / missing blockBundle, burning hundreds or thousands of bundles.
+    Two things are caught:
+      - ReturnValue: the bundle cluster does not register this plugin at all, and backfill should
+        not use it anyway (results go back to the client instead of into a table).
+      - a BlockTableWriteHandler already bound to a single block: the config it emits carries
+        block and not blockBundle, which the bundle cluster's write implementation rejects.
     """
     handler_type = handler_proto_type(handler)
     if handler_type in BLOCK_ONLY_HANDLERS:
         raise ValueError(
-            f"回填走 bundle 集群，不支持 {handler_type}（该集群的 worker 没注册这个 plugin）。"
-            "回填请传写表 handler（BlockTableWriteHandler / NormalTableWriteHandler）；"
-            "只想把结果取回客户端就别用回填，直接 TaskBuilder.build(...).submit() 单发 task。"
+            f"backfill runs on the bundle cluster, which does not support {handler_type} "
+            "(that cluster's worker does not register this plugin). Pass a write handler "
+            "(BlockTableWriteHandler / NormalTableWriteHandler) instead; if you only want the "
+            "results back in the client, do not use backfill at all -- submit a single task with "
+            "TaskBuilder.build(...).submit()."
         )
     if getattr(handler, "block", None) is not None:
         raise ValueError(
-            "回填传进来的 BlockTableWriteHandler 已经绑定了单块 block，bundle 集群按 bundle "
-            "批量写、只认 blockBundle。请传不带 block 的模板："
-            "BlockTableWriteHandler(targetTable=...)，回填会逐 bundle 调 for_bundle(n)。"
+            "The BlockTableWriteHandler passed to backfill is already bound to a single block, but "
+            "the bundle cluster writes a bundle at a time and only accepts blockBundle. Pass a "
+            "template without block: BlockTableWriteHandler(targetTable=...), and backfill will "
+            "call for_bundle(n) per bundle."
         )
 
 
 def _check_concurrency(concurrency):
-    """None → 不设上限（真实并发由后端 slot 反压决定）；<1 报错。返回归一化后的值。"""
+    """None -> no ceiling (real concurrency comes from backend slot backpressure); <1 raises.
+    Returns the normalised value."""
     if concurrency is None:
         return None
     concurrency = int(concurrency)
     if concurrency < 1:
-        raise ValueError(f"concurrency 必须 >= 1，收到 {concurrency}")
+        raise ValueError(f"concurrency must be >= 1, got {concurrency}")
     return concurrency
 
 
@@ -238,13 +256,14 @@ def run_bundle_ids(
     abort_if_first_fails: bool = False,
     retry_later: bool = False,
 ) -> BackfillSummary:
-    """对**给定的一组** bundle id 各提交一个 task —— 不要求连续。
+    """Submit one task for each bundle id in **a given set** -- they need not be contiguous.
 
-    `backfill_block_bundles` 是它的"连续区间"版（多做一道区间校验后调进来）；整段跑完后
-    重试那几个零散的失败 bundle 也走这里。参数含义同 `backfill_block_bundles`，另有：
-
-        retry_later: 只影响提示措辞——True 表示调用方跑完还会统一重试，失败那行会写明
-                     "稍后统一重试"，免得用户看到 ✗ 以为已经定案。
+    `backfill_block_bundles` is the "contiguous range" flavour of this (it validates the range and
+    calls in here); retrying the scattered failures after a full run also goes through here. The
+    arguments mean the same as in `backfill_block_bundles`, plus:
+        retry_later: only affects the wording -- True means the caller will retry everything at
+                     the end, so the failure line says so explicitly and users do not read a x
+                     as final.
     """
     bundle_ids = list(bundle_ids)
     _check_handler(handler)
@@ -257,27 +276,31 @@ def run_bundle_ids(
     first = bundle_ids[0] if bundle_ids else None
 
     async def _one(n, gate):
-        # 第一个单元是"试跑"：它挂了就整段中止（abort_if_first_fails），所以不能被一次瞬时
-        # 抖动误判成配置错误 —— 哪怕调用方传了 retry=0（失败留到最后统一重试），它也照旧
-        # 当场重试。map_submit 先把第一件活儿单独跑完，这里的 n == first 就是那一件。
+        # The first unit is a "trial run": if it fails the whole run aborts (abort_if_first_fails),
+        # so a single transient blip must not be mistaken for a config error -- even when the
+        # caller passed retry=0 (deferring failures to a final retry round) it still retries on
+        # the spot. map_submit runs the first item alone, and n == first is that item.
         r = max(retry, DEFAULT_RETRY) if (abort_if_first_fails and n == first) else retry
         return await _run_one(n, config, handler, r, timeout, gate)
 
-    # 并发跑：一个 bundle 一个协程，不占线程；能同时跑多少由后端还给不给得出 slot 决定
+    # Run concurrently: one coroutine per bundle, no threads; how many run at once depends on
+    # whether the backend still hands out slots
     runs = map_submit(bundle_ids, _one, concurrency=concurrency, label="backfill")
     with closing(runs):
         done = 0
         for bundle_id, ok, code, message, written in runs:
             if not ok and done == 0 and abort_if_first_fails and len(bundle_ids) > 1:
-                # 第一个就挂 = 多半是配置问题（函数不存在 / target 不可写 / 参数不对），
-                # 后面几百上千个只会撞同一堵墙。map_submit 是先把第一件活儿单独跑完再铺开
-                # 其余的，所以此刻其余的还没提交，停在这里代价最小。
+                # Failing on the very first one usually means a config problem (missing function /
+                # unwritable target / wrong arguments), and the next hundreds would hit the same
+                # wall. map_submit runs the first item alone before spreading the rest, so nothing
+                # else has been submitted yet and stopping here costs the least.
                 raise RuntimeError(
-                    f"第一个 bundle（{bundle_id}）就失败了：{code}"
-                    + (f" — {message}" if message else "")
-                    + f"。多半是配置问题（函数不存在 / target 表不可写 / 入参不对），"
-                      f"剩下 {len(bundle_ids) - 1} 个已停止提交。"
-                      f"确认无误后重跑；要跳过这个检查传 abort_if_first_fails=False。"
+                    f"the first bundle ({bundle_id}) failed: {code}"
+                    + (f" -- {message}" if message else "")
+                    + f". This usually means a config problem (missing function / unwritable "
+                      f"target table / wrong arguments); the remaining {len(bundle_ids) - 1} were "
+                      f"not submitted. Fix it and rerun, or pass abort_if_first_fails=False to "
+                      f"skip this check."
                 )
             if ok:
                 summary.succeeded += 1
@@ -287,20 +310,22 @@ def run_bundle_ids(
                 summary.failed_bundles.append(bundle_id)
                 summary.failure_codes[code] += 1
                 summary.failure_details.append(BackfillFailure(bundle_id, code, message))
-                # 失败当场打出来，别让用户等整批跑完才知道哪挂了。结果是经队列回到调用
-                # 线程后单点打印的，不会交错。末尾 summary 仍给全量汇总（分布 + 列表）。
-                lo, hi = bundle_height_range(bundle_id)   # 报高度，用户才好直接重跑
+                # Print failures as they happen instead of making the user wait for the whole
+                # batch. Results come back through a queue to the calling thread and are printed
+                # at a single point, so they never interleave. The final summary still reports
+                # everything (distribution + list).
+                lo, hi = bundle_height_range(bundle_id)   # report heights so users can rerun directly
                 print(
-                    f"[backfill] ✗ 高度 [{lo:,}, {hi:,}] 失败: {code}"
-                    + (f" — {message}" if message else "")
-                    + ("（先记下，整段跑完统一重试）" if retry_later else ""),
+                    f"[backfill] ✗ heights [{lo:,}, {hi:,}] failed: {code}"
+                    + (f" -- {message}" if message else "")
+                    + (" (noted; will be retried after the whole run)" if retry_later else ""),
                     flush=True,
                 )
             done += 1
             if on_progress is not None:
                 try:
                     on_progress(done, summary.total, bundle_id, ok)
-                except Exception:  # noqa: BLE001 —— 进度回调异常不影响回填
+                except Exception:  # noqa: BLE001 -- a failing progress callback must not break the backfill
                     pass
 
     summary.wall_seconds = time.monotonic() - t0
@@ -315,45 +340,58 @@ def backfill_block_bundles(
     config,
     handler,
     *,
-    concurrency: Optional[int] = None,  # DEPRECATED：见 docstring
+    concurrency: Optional[int] = None,  # DEPRECATED: see the docstring
     retry: int = DEFAULT_RETRY,
     timeout: Optional[float] = None,
     progress=None,
     abort_if_first_fails: bool = True,
     retry_later: bool = False,
 ) -> BackfillSummary:
-    """对 [start_bundle_id, end_bundle_id]（闭区间）每个 bundle 提交一个 blockX task。
+    """Submit one blockX task per bundle in [start_bundle_id, end_bundle_id] (inclusive).
 
     Args:
-        start_bundle_id / end_bundle_id: bundle 区间，闭区间。
-        config:  BlockBundleCallConfigTemplate（无 number），逐 bundle for_bundle(n)。
-        handler: 写块表传 BlockTableWriteHandler 模板（不带 block_bundle），逐 bundle
-                  for_bundle(n)；写普通表传 NormalTableWriteHandler（for_bundle 返回自身）。
-        concurrency: 【DEPRECATED，将来去掉】in-flight task 上限。**默认 None = 不设上限**：
-                  一个 bundle 一个协程（不占线程），抢不到 slot（占满 / RESOURCE_EXHAUSTED）
-                  就**无限退避**、不失败 —— 于是真实并发自动等于"后端此刻给得出的 slot 数"，
-                  后端扩缩容就跟着涨落，不需要、也不该由用户设。
-                  以前那个 200 天花板是**客户端线程/pid 额度**（一个在飞 task 一个线程），
-                  改协程后不存在了，所以上限一并去掉。显式传值仍生效（当同时在飞的软上限），
-                  但只会把你限得比后端能给的更少。
-        retry:   单 bundle **当场**重试次数（默认 2，即最多尝试 3 次）。`pipe.backfill` 传 0
-                  —— 它不在中途重试，而是整段跑完后把失败的统一扫两轮（见 Pipeline.backfill）。
-        retry_later: 只影响提示措辞，见 run_bundle_ids。
-        abort_if_first_fails: 第一个 bundle 重试后仍失败就整段中止（默认 True）。第一个就挂
-                  基本是配置问题（函数不存在 / target 不可写 / 入参不对），让剩下几百上千个
-                  去撞同一堵墙纯属浪费（还每个都重试）。传 False 恢复"收集失败继续跑"。
-        timeout: 单 task 在 worker 上的执行上限（秒）→ TaskInput.task_timeout_ms，由 worker
-                  enforce（到点 kill、返回 TIMED_OUT）；None 用 worker 默认。注意：这不是客户端等待时长。
-                  上限受 worker maxTaskTimeoutMs 限制（当前部署 8h），超限被 worker 拒（InvalidArgument）。
-        progress: 进度回调。大区间（成百上千 bundle）回填耗时长，默认会打印进度避免“干等”：
-                  - None（默认）：打印进度到 stdout —— 每完成约 1% 打一行，带 elapsed / 速率 /
-                    ETA / 预计完成时刻（_DefaultProgress）。
-                  - callable：每个 bundle 完成时调用 progress(done, total, bundle_id, ok)，
-                    自行决定如何显示（此时不打默认 bundle 进度行）。
-                  - 想静默：传 progress=lambda *a: None。
+        start_bundle_id / end_bundle_id: the bundle range, inclusive on both ends.
+        config:  a BlockBundleCallConfigTemplate (no number), instantiated per bundle with
+                 for_bundle(n).
+        handler: for block-table writes pass a BlockTableWriteHandler template (without
+                  block_bundle), instantiated per bundle with for_bundle(n); for normal-table
+                  writes pass a NormalTableWriteHandler (whose for_bundle returns itself).
+        concurrency: [DEPRECATED, to be removed] in-flight task ceiling. **Default None = no
+                  ceiling**: one coroutine per bundle (no threads), and failing to reserve a slot
+                  (full / RESOURCE_EXHAUSTED) backs off **indefinitely** instead of failing -- so
+                  real concurrency automatically equals "the number of slots the backend can hand
+                  out right now" and follows backend scaling; users neither need to nor should set
+                  it.
+                  The old 200 ceiling was the **client's thread/pid budget** (one thread per
+                  in-flight task); coroutines removed it, so the ceiling went away with it. An
+                  explicit value still works (as a soft in-flight cap) but can only hold you below
+                  what the backend would give.
+        retry:   **on-the-spot** retries per bundle (default 2, i.e. at most 3 attempts).
+                  `pipe.backfill` passes 0 -- it does not retry midway but sweeps the failures in
+                  two rounds after the whole run (see Pipeline.backfill).
+        retry_later: only affects the wording, see run_bundle_ids.
+        abort_if_first_fails: abort the whole run when the first bundle still fails after retries
+                  (default True). A failure on the very first one is almost always a config
+                  problem (missing function / unwritable target / wrong arguments), and letting
+                  hundreds more hit the same wall (retrying each time) is pure waste. Pass False
+                  to restore "collect failures and keep going".
+        timeout: how long a single task may run on the worker (seconds) ->
+                  TaskInput.task_timeout_ms, enforced by the worker (killed at the deadline,
+                  returning TIMED_OUT); None uses the worker default. Note this is not how long
+                  the client waits. The ceiling is the worker's maxTaskTimeoutMs (8h in the
+                  current deployment); above that the worker rejects it with InvalidArgument.
+        progress: progress callback. Large ranges (hundreds or thousands of bundles) take a long
+                  time, so progress is printed by default rather than leaving the user waiting:
+                  - None (default): print progress to stdout -- one line per ~1% completed, with
+                    elapsed / rate / ETA / estimated finish time (_DefaultProgress).
+                  - a callable: progress(done, total, bundle_id, ok) is called as each bundle
+                    finishes and decides how to display it (the default progress line is then
+                    not printed).
+                  - for silence: pass progress=lambda *a: None.
 
     Returns:
-        BackfillSummary：成功/失败计数、失败 bundle 列表、失败码分布、墙钟耗时。
+        BackfillSummary: success/failure counts, the failed bundle list, the failure-code
+        distribution and the wall-clock duration.
     """
     if end_bundle_id < start_bundle_id:
         raise ValueError(

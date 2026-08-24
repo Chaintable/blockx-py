@@ -1,8 +1,9 @@
-"""gRPC channel 工厂.
+"""gRPC channel factory.
 
-所有服务经 UDS 走 notebook 执行引擎的 proxy（PROXY_SOCKET_PATH 必须设置）。
-链路：sdk --UDS--> proxy --TCP--> blockx(coordinator / worker / sync-invoker)。
-直连 ELB 或内网 endpoint 不再支持；显式传入 addr 参数仅供调试使用。
+Every service goes over UDS through the notebook execution engine's proxy (PROXY_SOCKET_PATH
+must be set). Path: sdk --UDS--> proxy --TCP--> blockx (coordinator / worker / sync-invoker).
+Direct ELB or intranet endpoints are no longer supported; the explicit addr argument is for
+debugging only.
 """
 
 import asyncio
@@ -17,16 +18,17 @@ from grpc import aio as grpc_aio
 
 _LOG = logging.getLogger(__name__)
 
-# gRPC 默认 max_receive_message_length = 4MB，对 callList × 大行 / handler_result
-# 容易超。统一抬到 64MB。
+# The gRPC default max_receive_message_length is 4MB, which callList x wide rows and
+# handler_result easily exceed. Raised to 64MB across the board.
 _MAX_MSG_BYTES = 64 * 1024 * 1024
 _CHANNEL_OPTIONS = [
     ("grpc.max_receive_message_length", _MAX_MSG_BYTES),
     ("grpc.max_send_message_length", _MAX_MSG_BYTES),
 ]
 
-# x-instance-id：前端 notebook 运行实例把自己的 id 写进环境变量 INSTANCE_ID，
-# SDK 每次 RPC 透传给 blockx（coordinator + worker）。拿不到时回退 notebook-unknown。
+# x-instance-id: the frontend notebook run instance writes its own id into the INSTANCE_ID env
+# var, and the SDK forwards it to blockx (coordinator + worker) on every RPC. When unavailable
+# it falls back to notebook-unknown.
 _INSTANCE_ID_ENV = "INSTANCE_ID"
 _INSTANCE_ID_HEADER = "x-instance-id"
 _INSTANCE_ID_DEFAULT = "notebook-unknown"
@@ -36,18 +38,20 @@ def _instance_id() -> str:
     return os.environ.get(_INSTANCE_ID_ENV) or _INSTANCE_ID_DEFAULT
 
 
-# x-blockx-worker-addr：coordinator.ReserveWorkerSlot 返回的 slot 所在 worker pod 的集群内网
-# 地址。proxy 开启时 worker 的 RPC（SubmitTask/GetTaskResult/WatchTasks）全打到 proxy 的单一
-# socket、丢掉了目标 pod 信息，而这些 RPC 的 slot 是 pod-local 的 —— 打到别的 pod 会报
-# FAILED_PRECONDITION "slot not in ALLOCATED state"。SDK 把 slot.worker_addr 放进这个 header
-# 透传，由 proxy 据此路由到 slot 真正所在的 pod（见 blockx/task.py submit_and_wait）。
+# x-blockx-worker-addr: the in-cluster address of the worker pod holding the slot returned by
+# coordinator.ReserveWorkerSlot. With the proxy in place, worker RPCs (SubmitTask/GetTaskResult/
+# WatchTasks) all hit the proxy's single socket and lose the target pod, yet these RPCs' slots
+# are pod-local -- hitting another pod raises FAILED_PRECONDITION "slot not in ALLOCATED state".
+# The SDK forwards slot.worker_addr in this header so the proxy can route to the pod that
+# actually owns the slot (see submit_and_wait in blockx/task.py).
 _WORKER_ROUTE_HEADER = "x-blockx-worker-addr"
 
 
 def worker_route_metadata(slot_worker_addr):
-    """构造把 worker RPC 路由到 slot 所在 pod 的 gRPC metadata（供 proxy 按 header 路由）。
+    """Build the gRPC metadata that routes a worker RPC to the pod holding the slot (the proxy
+    routes on this header).
 
-    slot_worker_addr 为空 → 返回 []（无可路由信息）。
+    An empty slot_worker_addr returns [] (nothing to route on).
     """
     return [(_WORKER_ROUTE_HEADER, slot_worker_addr)] if slot_worker_addr else []
 
@@ -62,7 +66,8 @@ class _ClientCallDetails(grpc.ClientCallDetails):
 
 
 def _augment(client_call_details) -> "_ClientCallDetails":
-    """给 metadata 追加 x-instance-id（每次 RPC 现取环境变量，notebook 中途设值也生效）。"""
+    """Append x-instance-id to the metadata (the env var is read per RPC, so setting it midway
+    through a notebook still takes effect)."""
     metadata = list(client_call_details.metadata or [])
     metadata.append((_INSTANCE_ID_HEADER, _instance_id()))
     return _ClientCallDetails(
@@ -85,7 +90,7 @@ class _InstanceIdInterceptor(grpc.UnaryUnaryClientInterceptor,
 
 _INSTANCE_ID_INTERCEPTOR = _InstanceIdInterceptor()
 
-# ---- 传输层重试 -------------------------------------------------------------
+# ---- transport-level retries ------------------------------------------------
 _RETRYABLE_STATUS = (grpc.StatusCode.UNAVAILABLE,)
 _RETRY_MAX_ATTEMPTS = max(1, int(os.environ.get("BLOCKX_GRPC_MAX_RETRY", "3")))
 _RETRY_INITIAL_BACKOFF = 0.2
@@ -111,7 +116,7 @@ class _RetryInterceptor(grpc.UnaryUnaryClientInterceptor):
                 return response
             backoff = _retry_backoff(attempt)
             _LOG.warning(
-                "gRPC %s 第 %d/%d 次失败(%s)，%.2fs 后重试: %s",
+                "gRPC %s attempt %d/%d failed (%s), retrying in %.2fs: %s",
                 getattr(client_call_details, "method", "?"),
                 attempt + 1, _RETRY_MAX_ATTEMPTS, response.code().name,
                 backoff, response.details(),
@@ -126,25 +131,27 @@ _INTERCEPTORS = (_RETRY_INTERCEPTOR, _INSTANCE_ID_INTERCEPTOR)
 
 @lru_cache(maxsize=None)
 def _intercepted_channel(addr: str) -> "grpc.Channel":
-    """按地址缓存并复用 gRPC channel（含拦截器链）。"""
+    """Cache and reuse the gRPC channel per address (interceptor chain included)."""
     return grpc.intercept_channel(
         grpc.insecure_channel(addr, options=_CHANNEL_OPTIONS), *_INTERCEPTORS
     )
 
 
 # ─── UDS proxy ───────────────────────────────────────────────────────────────
-# Legacy direct endpoints (不再用于代码；proxy 的完整配置在 emulator 仓库 proxy.Dockerfile 的 ENV):
+# Legacy direct endpoints (no longer used in code; the proxy's full configuration lives in the
+# emulator repo's proxy.Dockerfile ENV):
 #   prod coordinator:   blockx-coordinator-20ab999670379bc0.elb.ap-northeast-1.amazonaws.com:80
 #   prod worker ELB:    blockx-worker-11c6960bd596e55d.elb.ap-northeast-1.amazonaws.com:80
 #   prod sync-invoker:  chaintables-blockx-syncinvoker-259e2be94eec2981.elb.ap-northeast-1.amazonaws.com:9900
-# dev 那套 ELB（coordinator / worker / sync-invoker）已下线、DNS 不再解析，故不再列出。
+# The dev ELBs (coordinator / worker / sync-invoker) are decommissioned and no longer resolve
+# in DNS, so they are not listed.
 _PROXY_ENV = "PROXY_SOCKET_PATH"
 
 _logged_services: set = set()
 
 
 def proxy_target() -> "str | None":
-    """设了 PROXY_SOCKET_PATH 时返回 gRPC UDS target ``unix:<sock>``，否则 None。"""
+    """Return the gRPC UDS target ``unix:<sock>`` when PROXY_SOCKET_PATH is set, else None."""
     sock = os.environ.get(_PROXY_ENV)
     return f"unix:{sock}" if sock else None
 
@@ -157,7 +164,7 @@ def _log_route(service: str, target: str) -> None:
 
 
 def _proxy_channel(service: str) -> "grpc.Channel":
-    """返回经 UDS proxy 的 channel；PROXY_SOCKET_PATH 未设时 raise。"""
+    """Return a channel through the UDS proxy; raises when PROXY_SOCKET_PATH is unset."""
     pt = proxy_target()
     if not pt:
         raise RuntimeError(
@@ -176,23 +183,26 @@ def worker_channel() -> "grpc.Channel":
     return _proxy_channel("worker")
 
 
-# ─── asyncio 通道（grpc.aio）──────────────────────────────────────────────────
-# 回填的提交路径走单线程事件循环（见 blockx/_async_engine.py）：一个在飞 task 占一个协程而
-# 不是一个线程，所以并发不再撞容器的线程/pid 额度。这里是给它的一套平行 channel，行为对齐
-# 上面的同步版（同一个 UDS、同样的消息上限、同样的 x-instance-id 和 UNAVAILABLE 重试）。
+# --- asyncio channels (grpc.aio) ---------------------------------------------
+# The backfill submit path runs on a single-threaded event loop (see blockx/_async_engine.py):
+# an in-flight task occupies a coroutine rather than a thread, so concurrency no longer hits the
+# container's thread/pid budget. These are the parallel channels for it, behaving exactly like
+# the synchronous ones above (same UDS, same message limits, same x-instance-id and UNAVAILABLE
+# retries).
 #
-# 两点和同步版不一样，都是 grpc.aio 的硬性要求：
-#   1. aio channel 绑定创建它的事件循环，所以缓存键要带上 loop（不能像同步版那样只按地址
-#      lru_cache）——否则换个循环拿到的 channel 是死的；
-#   2. 拦截器是另一套基类（方法是 async 的），下面重写一遍。
+# Two things differ from the sync version, both hard requirements of grpc.aio:
+#   1. an aio channel is bound to the event loop that created it, so the cache key includes the
+#      loop (a plain per-address lru_cache like the sync version would hand back a dead channel
+#      on another loop);
+#   2. the interceptors come from a different base class (async methods), rewritten below.
 _AIO_CHANNELS = {}
 
 
 def _aio_augment(ccd):
-    """给 metadata 追加 x-instance-id（aio 版 _augment）。"""
+    """Append x-instance-id to the metadata (the aio flavour of _augment)."""
     metadata = grpc_aio.Metadata(*(tuple(ccd.metadata) if ccd.metadata else ()))
     metadata.add(_INSTANCE_ID_HEADER, _instance_id())
-    return ccd._replace(metadata=metadata)   # ClientCallDetails 是 namedtuple
+    return ccd._replace(metadata=metadata)   # ClientCallDetails is a namedtuple
 
 
 class _AioInstanceIdInterceptor(grpc_aio.UnaryUnaryClientInterceptor,
@@ -205,11 +215,13 @@ class _AioInstanceIdInterceptor(grpc_aio.UnaryUnaryClientInterceptor,
 
 
 class _AioRetryInterceptor(grpc_aio.UnaryUnaryClientInterceptor):
-    """UNAVAILABLE 退避重试（同步 _RetryInterceptor 的 aio 版，参数共用）。
+    """Backoff retries on UNAVAILABLE (the aio flavour of _RetryInterceptor, sharing its
+    parameters).
 
-    aio 的 continuation 返回的是 call 对象而不是结果：await 它才知道成败。await 过的 call
-    会把结果/异常缓存住，所以这里 await 完再把同一个 call 交回去，调用方再 await 拿到的是
-    同一份结果（失败则同样再抛一次）。
+    In aio, continuation returns a call object rather than a result: only awaiting it tells you
+    whether it succeeded. An awaited call caches its result/exception, so this awaits it and then
+    hands the same call back -- the caller's own await sees the same result (and a failure is
+    raised again just the same).
     """
 
     async def intercept_unary_unary(self, continuation, client_call_details, request):
@@ -225,7 +237,7 @@ class _AioRetryInterceptor(grpc_aio.UnaryUnaryClientInterceptor):
                     return call
                 backoff = _retry_backoff(attempt)
                 _LOG.warning(
-                    "gRPC %s 第 %d/%d 次失败(%s)，%.2fs 后重试: %s",
+                    "gRPC %s attempt %d/%d failed (%s), retrying in %.2fs: %s",
                     getattr(client_call_details, "method", "?"),
                     attempt + 1, _RETRY_MAX_ATTEMPTS, e.code().name,
                     backoff, e.details(),
@@ -238,7 +250,8 @@ _AIO_INTERCEPTORS = (_AioRetryInterceptor(), _AioInstanceIdInterceptor())
 
 
 def _aio_proxy_channel(service: str):
-    """经 UDS proxy 的 aio channel；按 (事件循环, 地址) 缓存复用。必须在循环内调用。"""
+    """An aio channel through the UDS proxy, cached per (event loop, address). Must be called
+    from inside the loop."""
     pt = proxy_target()
     if not pt:
         raise RuntimeError(
@@ -268,34 +281,36 @@ def sync_invoker_channel() -> "grpc.Channel":
     return _proxy_channel("sync_invoker")
 
 
-# 旧名保留：留给 mock / 旧脚本
+# Old name kept around for mocks and older scripts
 def blockx_channel() -> "grpc.Channel":
     return worker_channel()
 
 
-# ─── channel factory override（executor 桥接接缝，与 blockdb-py 同款）────────
-# executor 内不走真实网络：启动时经 set_channel_factory 注入桥接 channel，把
-# gRPC 调用截回 worker 进程（blockdb-py connection.set_channel_factory 的同款
-# 接缝）。只有能力服务的 channel getter（localtest_channel 等）消费本工厂；
-# notebook 客户面（coordinator/worker/sync_invoker）恒走 proxy、不被拦截。
+# --- channel factory override (the executor bridging seam, same as blockdb-py) ---
+# Inside the executor no real network is used: at startup set_channel_factory injects a bridging
+# channel that routes gRPC calls back into the worker process (the same seam as blockdb-py's
+# connection.set_channel_factory). Only the capability services' channel getters
+# (localtest_channel and friends) consume this factory; the notebook-facing side
+# (coordinator/worker/sync_invoker) always goes through the proxy and is never intercepted.
 _channel_factory = None
 
 
 def set_channel_factory(factory) -> None:
-    """安装 channel 工厂（executor 注入；传 None 复位）。
+    """Install the channel factory (injected by the executor; pass None to reset).
 
-    ``factory(kind: str)`` 返回 channel-like 对象（至少实现 ``unary_unary``）。
+    ``factory(kind: str)`` returns a channel-like object (implementing at least ``unary_unary``).
     """
     global _channel_factory
     _channel_factory = factory
 
 
 def localtest_channel():
-    """LocalTestService 的 channel。
+    """Channel for LocalTestService.
 
-    executor 内被工厂拦截（kind 即 backend 字符串）；该服务目前只活在 worker
-    进程内、无独立 endpoint，故工厂未安装时直接 raise。未来独立部署成真 gRPC
-    服务后，这里改走 proxy 路由（_proxy_channel），stub/调用方零改动。
+    Inside the executor it is intercepted by the factory (kind is the backend string); the
+    service currently lives only inside the worker process with no endpoint of its own, so it
+    raises when no factory is installed. Once it is deployed as a real gRPC service, this will
+    route through the proxy (_proxy_channel) with no change to the stub or its callers.
     """
     if _channel_factory is not None:
         return _channel_factory("localtestservice")
@@ -306,11 +321,12 @@ def localtest_channel():
 
 
 def router_channel():
-    """Router 的 channel。
+    """Channel for Router.
 
-    executor 内被工厂拦截（kind 即 backend 字符串）；该服务目前只活在 worker
-    进程内、无独立 endpoint，故工厂未安装时直接 raise。未来独立部署成真 gRPC
-    服务后，这里改走 proxy 路由（_proxy_channel），stub/调用方零改动。
+    Inside the executor it is intercepted by the factory (kind is the backend string); the
+    service currently lives only inside the worker process with no endpoint of its own, so it
+    raises when no factory is installed. Once it is deployed as a real gRPC service, this will
+    route through the proxy (_proxy_channel) with no change to the stub or its callers.
     """
     if _channel_factory is not None:
         return _channel_factory("router")

@@ -1,10 +1,11 @@
-"""Function — Function service 还没好，本轮把代码内联到 task 里直接传过去执行.
+"""Function — the Function service is not ready yet, so for now the code is inlined into the
+task and shipped along for execution.
 
-triggerSources 里的 entry 优先看 functionId（远端 function service 已存的元信息），
-为空时退而求其次用 code.sourceCode 内联代码。详见 docs/blockx-grpc-tutorial.md
-里的 task JSON 例子。
+An entry in triggerSources prefers functionId (metadata already stored in the remote function
+service) and falls back to the inline code.sourceCode when that is empty. See the task JSON
+examples in docs/blockx-grpc-tutorial.md.
 
-用法（v1.0 first cut）：
+Usage (v1.0 first cut):
     fn = Function(source_code='''
 def _(record, code_hash):
     ...
@@ -14,8 +15,8 @@ def _(record, code_hash):
         triggerSources=[{"table": "...", "func": fn, "params": [...]}],
     )
 
-未来 function service 可用时新增 mode='remote'：
-    Function(name='trace_to_contract', mode='remote') —— functionId 由 service 分配。
+Once the function service exists, mode='remote' will be added:
+    Function(name='trace_to_contract', mode='remote') -- functionId assigned by the service.
 """
 
 import json
@@ -23,8 +24,9 @@ import os
 import time
 from typing import Any, Optional
 
-# 普通调用 timeout（秒）默认值；gRPC RPC deadline 比业务 deadline 多留一点 buffer。
-# 注意：blockx sync-invoker 当前业务 deadline 上限是 5s，默认值不要超过它。
+# Default timeout (seconds) for a plain call; the gRPC RPC deadline leaves a little more
+# buffer than the business deadline. Note: the blockx sync-invoker currently caps the
+# business deadline at 5s, so keep the default at or below that.
 _DEFAULT_TIMEOUT = 5.0
 _RPC_TIMEOUT_BUFFER = 5.0
 
@@ -35,20 +37,21 @@ class Function:
                  function_id: str = "",
                  name: str = "",
                  mode: str = "inline"):
-        # mode 暂时只允许 inline；其余值留 NotImplementedError 提示后续扩展
+        # mode only allows inline for now; other values raise NotImplementedError as a hint
+        # that this is where future modes plug in
         if mode not in ("inline",):
             raise NotImplementedError(
                 f"blockx.Function mode={mode!r} not implemented; only 'inline' supported in v1.0"
             )
         if not source_code and not function_id:
-            raise ValueError("Function 需要 source_code（内联模式）或 function_id（远端模式）")
+            raise ValueError("Function needs source_code (inline mode) or function_id (remote mode)")
         self.source_code = source_code or ""
         self.function_id = function_id or ""
         self.name = name
         self.mode = mode
 
     def to_trigger_dict(self) -> dict:
-        """渲染为 triggerSources[i] 里 functionId / code 两个字段的合体片段."""
+        """Render the combined functionId / code fields of a triggerSources[i] entry."""
         d = {"functionId": self.function_id}
         if self.source_code:
             d["code"] = {"sourceCode": self.source_code}
@@ -56,21 +59,23 @@ class Function:
 
 
 # ===========================================================================
-# 同步调用已注册 function（sync-invoker）
+# Synchronous calls into an already registered function (sync-invoker)
 #
 #   from blockx import function
-#   function.call("yangzichao.zctest4", 1, 2, 3)        # -> 返回值，失败抛异常
+#   function.call("yangzichao.zctest4", 1, 2, 3)        # -> return value, raises on failure
 #
-# 接入契约见 docs/function_invoker/sync_invoker.md；gRPC plumbing 在
-# blockx/_grpc_client/blockx/sync_invoker.py。
+# The integration contract is in docs/function_invoker/sync_invoker.md; the gRPC plumbing
+# lives in blockx/_grpc_client/blockx/sync_invoker.py.
 # ===========================================================================
 
 
 class FunctionInvokeError(Exception):
-    """function.call 失败（准入层 non-OK status 或执行层 success=False）统一抛这个。
+    """Raised for every function.call failure (admission-layer non-OK status or execution-layer
+    success=False).
 
-    对齐旧 SDK 的 FunctionCallError 手感：调用方拿到结果就是返回值，出错就是异常。
-    不要从 message 文本推断控制流，按 code / retryable 字段判断（见 sync_invoker.md §4.3）。
+    Same feel as the old SDK's FunctionCallError: a caller either gets the return value or an
+    exception. Do not infer control flow from the message text -- branch on the code /
+    retryable fields instead (see sync_invoker.md §4.3).
     """
 
     def __init__(self, code: str, message: str, retryable: bool = False,
@@ -84,13 +89,15 @@ class FunctionInvokeError(Exception):
 
 
 def _encode_args(args) -> bytes:
-    """业务参数 → JSON array 原始 bytes（datetime/bytes 兜底复用 call_config._json_default）。"""
+    """Business arguments -> raw bytes of a JSON array (datetime/bytes fall back to
+    call_config._json_default)."""
     from blockx._call_config import _json_default
     return json.dumps(list(args), ensure_ascii=False, default=_json_default).encode("utf-8")
 
 
 def _deadline_ms(timeout) -> int:
-    """业务 timeout（秒）→ 绝对 deadline_unix_ms；假/<=0 → 0（用服务端默认）。"""
+    """Business timeout (seconds) -> absolute deadline_unix_ms; falsy or <=0 -> 0, meaning the
+    server default."""
     if not timeout or timeout <= 0:
         return 0
     return int((time.time() + timeout) * 1000)
@@ -109,22 +116,24 @@ def _decode_result(raw: bytes):
 
 
 def _status_retryable(code) -> bool:
-    """准入层 gRPC status 是否可重试：RESOURCE_EXHAUSTED / UNAVAILABLE（见 sync_invoker.md §4.1）。"""
+    """Whether an admission-layer gRPC status is retryable: RESOURCE_EXHAUSTED / UNAVAILABLE
+    (see sync_invoker.md §4.1)."""
     import grpc
     return code in (grpc.StatusCode.RESOURCE_EXHAUSTED, grpc.StatusCode.UNAVAILABLE)
 
 
-# 通过此环境变量，判断 SDK 此时是否在 BlockX 内运行。
+# This environment variable tells the SDK whether it is currently running inside BlockX.
 def _in_executor_runtime() -> bool:
     return os.getenv("BLOCKX_EXECUTOR_RUNTIME") == "1"
 
 
-# 当 SDK 代码在 BlockX 内运行时，使用 BlockX 提供的接口执行 function call。
+# When SDK code runs inside BlockX, function calls go through the interface BlockX provides.
 def _executor_subcall(function_id: str, args) -> Any:
-    # BLOCKX_EXECUTOR_RUNTIME 只由 BlockX executor 设置。此时当前调用已经被
-    # Worker 接管，嵌套的 function.call() 必须通过注入的 blockx_sdk provider
-    # 留在同一个 task tree 里，而不是重新发起一次 sync-invoker RPC。
-    # 这里保持 lazy import，避免普通 blockx-py 用户安装 executor 包或它的依赖。
+    # BLOCKX_EXECUTOR_RUNTIME is only set by the BlockX executor. At that point the current
+    # call is already owned by the Worker, so a nested function.call() has to stay in the same
+    # task tree via the injected blockx_sdk provider instead of firing a fresh sync-invoker RPC.
+    # The import stays lazy so ordinary blockx-py users need not install the executor package
+    # or its dependencies.
     try:
         from blockx_sdk import runtime
     except ModuleNotFoundError as exc:
@@ -136,18 +145,21 @@ def _executor_subcall(function_id: str, args) -> Any:
 
 
 def call(function_id: str, *args, timeout: float = _DEFAULT_TIMEOUT) -> Any:
-    """同步执行已注册 function，返回其返回值；失败抛 FunctionInvokeError。
+    """Run a registered function synchronously and return its value; raises FunctionInvokeError
+    on failure.
 
     Args:
-        function_id: 已注册的 function id，如 "yangzichao.zctest4"（space.name）。
-        *args:       业务参数，按位置传给目标函数（序列化为 JSON array）。
-        timeout:     秒；换算成绝对 deadline，子调用继承不可放宽。0/None 用服务端默认。
+        function_id: id of a registered function, e.g. "yangzichao.zctest4" (space.name).
+        *args:       business arguments, passed positionally to the target function
+                     (serialised as a JSON array).
+        timeout:     seconds; converted to an absolute deadline that sub-calls inherit and
+                     cannot widen. 0/None uses the server default.
     """
-    # 如果 SDK 代码在 BlockX 内运行，则分流到 BlockX 的运行逻辑执行 function call。
+    # When SDK code runs inside BlockX, dispatch to BlockX's own execution path for the call.
     if _in_executor_runtime():
         return _executor_subcall(function_id, args)
 
-    import grpc  # noqa: F401  # 延迟到调用时，保持 Function 类 import 轻量
+    import grpc  # noqa: F401  # deferred to call time so importing Function stays cheap
     from blockx._grpc_client.blockx import sync_invoker
 
     args_json = _encode_args(args)
@@ -155,7 +167,7 @@ def call(function_id: str, *args, timeout: float = _DEFAULT_TIMEOUT) -> Any:
     try:
         resp = sync_invoker.invoke(function_id, args_json, deadline_ms,
                                    rpc_timeout=_rpc_timeout(timeout))
-    except grpc.RpcError as e:  # 准入层：non-OK status，不降级成 success=False
+    except grpc.RpcError as e:  # admission layer: non-OK status, never folded into success=False
         code = e.code()
         raise FunctionInvokeError(
             code=code.name if code is not None else "RPC_ERROR",
@@ -164,7 +176,7 @@ def call(function_id: str, *args, timeout: float = _DEFAULT_TIMEOUT) -> Any:
             call_id=sync_invoker.call_id_from_rpc_error(e),
         ) from e
 
-    if not resp.success:  # 执行层：gRPC OK + success=False + Failure
+    if not resp.success:  # execution layer: gRPC OK + success=False + Failure
         raise FunctionInvokeError(
             code=sync_invoker.failure_code_name(resp.failure.code),
             message=resp.failure.message,

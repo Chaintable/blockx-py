@@ -4,25 +4,29 @@ package localtestservice.v1;
 
 option go_package = "github.com/Chaintable/blockx/internal/sdk/localtestservice/gen;localtestservicepb";
 
-// LocalTestService 是能力后端通用链路的最小验证件（重能力 / proto 样式）。
-// 服务定义即 wire 契约：executor 内经 UDS 二进制信封进程内分派（adapter.go），
-// 未来作为独立 gRPC 服务时直接挂载同一实现（service.go）。
+// LocalTestService is the minimal end-to-end check of the generic capability-backend path
+// (a heavyweight capability / proto-style one). The service definition is the wire contract:
+// inside the executor it is dispatched in-process over a UDS binary envelope (adapter.go),
+// and once it becomes a standalone gRPC service the same implementation is mounted directly
+// (service.go).
 service LocalTestService {
   rpc HelloWorld(HelloWorldRequest) returns (HelloWorldResponse);
-  // BlockDBGetRow 是组合示范：能力后端借用 blockdb 后端完成一次单行读。
+  // BlockDBGetRow shows composition: the capability backend borrows the blockdb backend to do a
+  // single-row read.
   rpc BlockDBGetRow(BlockDBGetRowRequest) returns (BlockDBGetRowResponse);
 }
 
 message HelloWorldRequest {
-  string name = 1; // 空串视同 "world"
+  string name = 1; // an empty string is treated as "world"
 }
 
 message HelloWorldResponse {
   string message = 1;
 }
 
-// RowId 自包含镜像 blockdb.v1.Value 的标量 oneof：能力 proto 不 import
-// 平台后端的 proto，保持自身 wire 契约独立可演进。NULL = oneof 不设置。
+// RowId is a self-contained mirror of the scalar oneof in blockdb.v1.Value: a capability proto
+// does not import the platform backend's proto, so its own wire contract can evolve
+// independently. NULL = the oneof is not set.
 message RowId {
   oneof kind {
     string string_value = 1;
@@ -39,7 +43,7 @@ message BlockDBGetRowRequest {
 }
 
 message BlockDBGetRowResponse {
-  // blockdb 后端返回的行数组 JSON 原文：能力保持自己的响应信封，
-  // 不把借用后端的载荷形状泄漏成自己的契约。
+  // The raw JSON array of rows returned by the blockdb backend: the capability keeps its own
+  // response envelope rather than leaking the borrowed backend's payload shape into its contract.
   bytes rows_json = 1;
 }

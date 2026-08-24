@@ -1,14 +1,17 @@
-"""task.py 的异步孪生（grpc.aio）——回填的提交路径用。
+"""Async twin of task.py (grpc.aio) -- used by the backfill submit path.
 
-和同步版一模一样的三段：ReserveWorkerSlot → SubmitTask → WatchTasks/轮询，一样的退避与
-超时语义，区别只有两处：
-  1. 用 grpc.aio 的 stub 和 `await`，`time.sleep` 换成 `await asyncio.sleep` —— 一个在飞
-     task 占一个协程而不是一个线程，所以并发不再撞容器的线程/pid 额度；
-  2. reserve 和「submit + 等结果」拆成两个函数（`reserve_slot` / `run_on_slot`），让上层
-     能只给 reserve 加闸（见 blockx/_async_engine.py 的 SlotGate）：抢 slot 是唯一该限流的
-     动作，抢到之后的等待纯粹是挂着，不需要限。
+The same three stages as the sync version: ReserveWorkerSlot -> SubmitTask -> WatchTasks/poll,
+with the same backoff and timeout semantics. Only two things differ:
+  1. it uses grpc.aio stubs and `await`, with `time.sleep` replaced by `await asyncio.sleep` --
+     an in-flight task occupies a coroutine rather than a thread, so concurrency no longer hits
+     the container's thread/pid budget;
+  2. reserve and "submit + wait for result" are split into two functions (`reserve_slot` /
+     `run_on_slot`) so callers can gate reservation alone (see SlotGate in
+     blockx/_async_engine.py): reserving a slot is the only action worth throttling, while
+     waiting afterwards is just idling.
 
-proto 转换、常量、终态判断全部复用同步版（task.py），避免两份定义漂移。
+proto conversion, constants and terminal-state checks are all reused from the sync version
+(task.py) so the two cannot drift apart.
 """
 
 import asyncio
@@ -16,11 +19,11 @@ import asyncio
 import grpc
 
 from blockx._grpc_client import connection
-from blockx._grpc_client.blockx.task import (  # 复用同步版的定义，别再写一遍
+from blockx._grpc_client.blockx.task import (  # reuse the sync definitions, do not restate them
     CLIENT_WAIT_CEILING,
     CLIENT_WAIT_GRACE,
     CLUSTER_BLOCK,
-    CLUSTER_BUNDLE,  # noqa: F401  —— 转出给上层用
+    CLUSTER_BUNDLE,  # noqa: F401  -- re-exported for callers above
     DEFAULT_POLL_INTERVAL,
     DEFAULT_RESERVE_RETRY_INTERVAL,
     DEFAULT_RESERVE_TIMEOUT,
@@ -32,12 +35,12 @@ from blockx._grpc_client.blockx.task import (  # 复用同步版的定义，别�
     _to_proto_task_input,
 )
 
-import blockx_pb2          # noqa: E402  （task.py 已注入 pb2 路径）
+import blockx_pb2          # noqa: E402  (task.py already injected the pb2 path)
 import blockx_pb2_grpc     # noqa: E402
 
 
 class _NullGate:
-    """不限流也不记数的默认闸门（上层没传 gate 时用）。"""
+    """Default gate that neither throttles nor counts (used when the caller passes no gate)."""
 
     def reserving(self):
         return self
@@ -61,13 +64,16 @@ async def reserve_slot(task_id: str,
                        timeout: float = DEFAULT_RESERVE_TIMEOUT,
                        retry_interval: float = DEFAULT_RESERVE_RETRY_INTERVAL,
                        cluster: str = CLUSTER_BLOCK):
-    """连 coordinator 拿 (worker_addr, slot_id)；语义与同步版 reserve_worker_slot 完全一致。
+    """Get (worker_addr, slot_id) from the coordinator; semantics identical to the sync
+    reserve_worker_slot.
 
-    **slot 耗尽是【暂时】状态**（空 slot_id 或 RESOURCE_EXHAUSTED）→ 一直退避重试、不受
-    `timeout` 约束；只有别的错误（coordinator 真出问题）才在 `timeout` 内有限重试、超时 raise。
+    **Running out of slots is a [temporary] state** (empty slot_id or RESOURCE_EXHAUSTED) -> back
+    off and retry forever, unconstrained by `timeout`; only other errors (a coordinator actually
+    in trouble) retry within `timeout` and raise when it expires.
 
-    "还在排队"提示与同步版共用一份按集群的节流状态（_maybe_warn_waiting）——这条路上几百个
-    协程一起等，各喊各的就成刷屏了。
+    The "still queueing" notice shares one per-cluster throttling state with the sync version
+    (_maybe_warn_waiting) -- hundreds of coroutines wait on this path at once, and each shouting
+    on its own would flood the output.
     """
     try:
         stub_cls, request_cls = _COORDINATOR_STUBS[cluster]
@@ -85,10 +91,10 @@ async def reserve_slot(task_id: str,
             resp = await stub.ReserveWorkerSlot(request_cls(task_id=task_id))
             if resp.slot_id:
                 return resp
-            transient = True  # 空 slot_id = 暂时没 slot
+            transient = True  # empty slot_id = no slot for the moment
         except grpc.RpcError as e:
             if e.code() == grpc.StatusCode.RESOURCE_EXHAUSTED:
-                transient = True  # slot 占满 = 暂时（任务完成会释放）
+                transient = True  # slots full = temporary (finished tasks release them)
             else:
                 last_err = e
         except asyncio.CancelledError:
@@ -98,12 +104,12 @@ async def reserve_slot(task_id: str,
 
         now = asyncio.get_running_loop().time()
         if transient:
-            # slot 耗尽 → 无限退避，不看 deadline
+            # Out of slots -> back off indefinitely, ignoring the deadline
             if waiting_since is None:
                 waiting_since = now
             _maybe_warn_waiting(cluster, now - waiting_since)
         else:
-            # 非暂时错误 → 在 timeout 内有限重试，超时 raise
+            # Non-transient error -> retry within timeout, then raise
             waiting_since = None
             if now >= deadline:
                 if last_err is not None:
@@ -116,7 +122,8 @@ async def reserve_slot(task_id: str,
 
 async def submit_task(task_input, slot_id: str,
                       rpc_timeout: float = 10.0, slot_worker_addr: str = None):
-    """提交 task 到 worker via proxy（slot_worker_addr 经 header 让 proxy 路由到该 pod）。"""
+    """Submit a task to the worker via the proxy (slot_worker_addr goes in a header so the proxy
+    routes to that pod)."""
     stub = blockx_pb2_grpc.WorkerServiceStub(connection.worker_channel_async())
     return await stub.SubmitTask(
         blockx_pb2.SubmitTaskRequest(task=task_input, slot_id=slot_id),
@@ -136,7 +143,7 @@ async def get_task_result(task_id: str,
 
 
 def watch_tasks(task_ids, rpc_timeout: float = None, slot_worker_addr: str = None):
-    """返回 server-streaming call（用 `async for` 消费；调用方负责 cancel）。"""
+    """Return the server-streaming call (consume it with `async for`; the caller cancels it)."""
     stub = blockx_pb2_grpc.WorkerServiceStub(connection.worker_channel_async())
     return stub.WatchTasks(
         blockx_pb2.WatchTasksRequest(task_ids=list(task_ids)),
@@ -145,16 +152,18 @@ def watch_tasks(task_ids, rpc_timeout: float = None, slot_worker_addr: str = Non
     )
 
 
-# ---------- 提交 + 等结果 ----------
+# ---------- submit + wait for the result ----------
 
 async def run_on_slot(task_input, slot,
                       poll_interval: float = DEFAULT_POLL_INTERVAL,
                       timeout: float = None,
                       use_watch: bool = True):
-    """已经抢到 slot 之后的两段：SubmitTask → WatchTasks（断了退回轮询）。
+    """The two stages after a slot has been won: SubmitTask -> WatchTasks (falling back to
+    polling if the stream breaks).
 
-    timeout：任务在 worker 上的执行上限（秒）→ TaskInput.task_timeout_ms，由 worker enforce；
-    None/<=0 用 worker 默认。客户端自己的等待上限由此派生（见 task.py 的 CLIENT_WAIT_*）。
+    timeout: how long the task may run on the worker (seconds) -> TaskInput.task_timeout_ms,
+    enforced by the worker; None/<=0 uses the worker default. The client's own wait ceiling is
+    derived from it (see CLIENT_WAIT_* in task.py).
     """
     task_id = task_input.task_id
     if not slot.worker_addr:
@@ -181,13 +190,14 @@ async def run_on_slot(task_input, slot,
                     raise RuntimeError(f"task {task_id} unknown to worker: {upd.error}")
                 if upd.is_terminal or upd.state in _TERMINAL_STATES:
                     return _adapt_update_to_get_result(upd)
-            # 流意外结束，落到轮询兜底
+            # The stream ended unexpectedly, fall through to polling
         except grpc.RpcError:
-            # 传输层错误（连接断开/超时等）→ 退回 GetTaskResult 轮询。
-            # 业务语义错误（RuntimeError）放行，让调用方直接看到。
+            # Transport error (connection dropped, timeout, ...) -> fall back to GetTaskResult
+            # polling. Business errors (RuntimeError) propagate so the caller sees them.
             pass
         finally:
-            call.cancel()   # 提前 return / 出错时不要把流挂在那儿（协程模型下没人替我们收）
+            call.cancel()   # do not leave the stream hanging on an early return or error (under
+                            # the coroutine model nobody cleans up for us)
 
     while True:
         resp = await get_task_result(task_id, slot_worker_addr=slot_worker_addr)
@@ -210,10 +220,12 @@ async def submit_and_wait(task_input,
                           use_watch: bool = True,
                           cluster: str = CLUSTER_BLOCK,
                           gate=None):
-    """三段合一：抢 slot → 提交 → 等终态（同步版 submit_and_wait 的异步孪生）。
+    """All three stages at once: reserve a slot -> submit -> wait for a terminal state (async
+    twin of the sync submit_and_wait).
 
-    gate: 只给「抢 slot」这一段限流/记数的闸门（见 _async_engine.SlotGate）；None = 不限。
-          抢到之后的等待不占闸门 —— 在飞数量因此自然等于"后端此刻给得出的 slot 数"。
+    gate: throttles and counts the **slot reservation** stage only (see _async_engine.SlotGate);
+          None = unlimited. Waiting after a slot has been won does not hold the gate, so the
+          in-flight count naturally equals "the number of slots the backend can hand out now".
     """
     gate = gate if gate is not None else NULL_GATE
     async with gate.reserving():

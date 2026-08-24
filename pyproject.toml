@@ -23,21 +23,25 @@ dependencies = [
     "grpcio-tools>=1.70.0",
     "protobuf>=5.29.0",
 ]
-# 运行期还需 blockdb-py：Pipeline（上层封装）读 _height / 起订阅 / 查 meta / scan 都走
-# blockdb-py。此处不硬 pin——两个 SDK 由 notebook-runtime/requirements.txt 按 git tag 一并
-# 安装（见发版流程），代码里对 blockdb 的 import 全部懒加载，import blockx 本身不依赖它。
+# blockdb-py is also needed at runtime: the Pipeline (the high-level wrapper) reads _height,
+# opens subscriptions, queries meta and scans through blockdb-py. It is deliberately not pinned
+# here -- both SDKs are installed together by git tag from notebook-runtime/requirements.txt (see
+# the release process), and every blockdb import in the code is lazy, so `import blockx` itself
+# does not depend on it.
 
-# extras 全部取消：pyiceberg / s3fs / boto3 只有 SDK 侧解析 bundle 文件（iceberg）和提交
-# spark 预过滤时才需要，那两条路已经下线 —— bundle 的数据文件由 blockx 后端自己解析，SDK
-# 只发表名 + bundle 号。`pip install blockx-py[iceberg|bundle|spark|local-bundle]` 装不到
-# 东西了，去掉那个后缀即可。
+# All extras were dropped: pyiceberg / s3fs / boto3 were only needed when the SDK resolved bundle
+# files itself (iceberg) and submitted spark pre-filtering, and both of those paths are retired --
+# the blockx backend resolves a bundle's data files and the SDK only sends the table name plus the
+# bundle number. `pip install blockx-py[iceberg|bundle|spark|local-bundle]` no longer installs
+# anything; just drop the suffix.
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["blockx", "blockx.*"]
 exclude = ["test*", "dev*"]
 
-# 版本由 git tag 自动派生（打 vX.Y.Z 即发版），不再手维护静态 version。
-# 从 git 安装（pip install git+...@vX.Y.Z）时带着 .git，能解析到准确 tag。
+# The version is derived from git tags automatically (tagging vX.Y.Z is the release), instead of
+# maintaining a static version by hand. Installing from git (pip install git+...@vX.Y.Z) brings
+# .git along, so the exact tag can be resolved.
 [tool.setuptools_scm]
 fallback_version = "0.0.0+unknown"
