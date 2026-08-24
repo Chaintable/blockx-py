@@ -1,15 +1,19 @@
-"""Encoder — 合约特征向量编码器（与 chaintable/router/encoder.Encoder 1:1 对齐）。
+"""Encoder — contract feature vector encoder (1:1 aligned with chaintable/router/encoder.Encoder).
 
-算法：
-  1. MinHash facet：合并后的 selectors（events ×3 + functions ×7）经 MinHash
-     签名，长度 k。
-  2. Opcode facet：固定词表计数向量，长度 len(vocab)，**仅该段**做 L2 归一化。
-  3. 两段拼接为总长 k + len(vocab) 的向量，可直接灌 HNSW 索引。
+Algorithm:
+  1. MinHash facet: the merged selectors (events ×3 + functions ×7) are MinHash
+     signed down to length k.
+  2. Opcode facet: a fixed-vocabulary count vector of length len(vocab), and
+     **only this segment** is L2-normalized.
+  3. The two segments are concatenated into a single vector of length
+     k + len(vocab), ready to be fed straight into an HNSW index.
 
-为什么必须用 float32：
-  Go 端 `Encode()` 的中间值全部走 float32 通路（`float32(v) * invPrime`、
-  `float32(count)`、`float32(1.0/math.Sqrt(...))`）。Python 这边用 `struct`
-  `<f` 模拟 round-to-nearest-even，避免 1 ULP 漂移导致跨语言向量错位。
+Why float32 is required:
+  On the Go side every intermediate value of `Encode()` goes through the float32
+  path (`float32(v) * invPrime`, `float32(count)`,
+  `float32(1.0/math.Sqrt(...))`). Here we use `struct` with `<f` to emulate
+  round-to-nearest-even, avoiding cross-language vector drift from a 1 ULP
+  mismatch.
 """
 
 from __future__ import annotations
@@ -19,13 +23,14 @@ import math
 from blockx._encoder.candidate import Candidate
 from blockx._encoder.minhash import MinHash, _to_float32
 
-# 默认 256 维 EVM opcode 词表：位置 i 对应字节值 0x%02x。所有标准 EVM opcode
-# (PUSH1..PUSH32 / DUP1..DUP16 / SWAP1..SWAP16 / LOG0..LOG4) 都在单字节范围。
+# Default 256-dimension EVM opcode vocabulary: position i maps to byte value
+# 0x%02x. All standard EVM opcodes (PUSH1..PUSH32 / DUP1..DUP16 /
+# SWAP1..SWAP16 / LOG0..LOG4) fall within the single-byte range.
 DEFAULT_OPCODE_VOCAB: list[str] = [f"0x{i:02x}" for i in range(256)]
 
 
 class Encoder:
-    """合约特征向量编码器。"""
+    """Contract feature vector encoder."""
 
     def __init__(
         self,
@@ -33,15 +38,18 @@ class Encoder:
         seed: int = 42,
         vocab: list[str] | None = None,
     ) -> None:
-        """构建编码器。
+        """Build an encoder.
 
         Args:
-            k: 每个 facet 的 MinHash 签名长度（生产默认 128）。
-            seed: PRNG 种子（生产默认 42，与 chaintable/router go/source_debug.go
-                的 debugSeed 一致，保证向量可复现 / 与 Go 端对齐；生产 k/seed 由
-                MySQL router_config 表配置）。
-            vocab: opcode 词表；默认 `[f"0x{i:02x}" for i in range(256)]`。
-                传入的词表会被内部 sort + dedupe（与 Go NewEncoderWithVocab 一致）。
+            k: MinHash signature length per facet (128 in production).
+            seed: PRNG seed (42 in production, matching debugSeed in
+                chaintable/router go/source_debug.go so vectors are reproducible
+                and align with the Go side; production k/seed are configured via
+                the MySQL router_config table).
+            vocab: opcode vocabulary; defaults to
+                `[f"0x{i:02x}" for i in range(256)]`. The supplied vocabulary is
+                internally sorted and de-duplicated (same as Go
+                NewEncoderWithVocab).
         """
         if k <= 0:
             raise ValueError("Encoder: k must be > 0")
@@ -59,18 +67,27 @@ class Encoder:
         self.dim: int = k + len(v)
 
     def encode(self, c: Candidate) -> list[float]:
-        """编码单个 Candidate，返回长度 `dim` 的 float 列表。
+        """Encode a single Candidate, returning a float list of length `dim`.
 
-        返回值的每个元素都是 float32 截断后的值，与 Go `Encoder.Encode()` 的
-        输出 bit-exact 相等（除了 Python 包装成 float64 容器之外）。
+        Every element of the result is float32-truncated and bit-exact equal to
+        the output of Go `Encoder.Encode()` (apart from Python wrapping values
+        in a float64 container).
+
+        Strict validation (1:1 with ``validate`` in
+        chaintable/router/encoder.go:150): when selectors (at least one of
+        events/functions) or the opcode counter are missing it raises
+        ``ValueError`` instead of silently producing a zero vector — an empty
+        fingerprint lacking features would only pollute the HNSW index/query
+        results.
         """
+        self._validate(c)
         out: list[float] = [0.0] * self.dim
 
-        # 1) selector facet：MinHash 签名（float32 数组）
+        # 1) selector facet: MinHash signature (float32 array)
         sig = self.minhash.sign(c.selectors())
         out[: self.selectors_dim] = sig
 
-        # 2) opcode facet：固定词表计数向量，float32 截断（与 Go 一致）
+        # 2) opcode facet: fixed-vocabulary count vector, float32-truncated (matches Go)
         op_start = self.selectors_dim
         for op, count in c.opcode_counter.items():
             i = self.opcode_index.get(op)
@@ -78,10 +95,14 @@ class Encoder:
                 continue
             out[op_start + i] = _to_float32(float(count))
 
-        # 3) 仅 opcode 段做 L2 归一化；inv 用 float32 精度，避免 1 ULP 漂移
+        # 3) only the opcode segment is L2-normalized. To stay bit-exact with Go
+        #    (encoder/encoder.go:122 - sumSq is a float32 accumulator where each
+        #    `sumSq += v*v` rounds the running sum to float32 while v*v is computed
+        #    at full precision, it must NOT be pre-rounded), round only the += to
+        #    float32 — not the v*v product.
         sum_sq = 0.0
         for v in out[op_start:]:
-            sum_sq += v * v
+            sum_sq = _to_float32(sum_sq + v * v)  # float32 running-accumulator
         if sum_sq > 0:
             inv = _to_float32(1.0 / math.sqrt(sum_sq))
             for i in range(op_start, self.dim):
@@ -89,5 +110,24 @@ class Encoder:
         return out
 
     def encode_all(self, cs: list[Candidate]) -> list[list[float]]:
-        """批量封装。"""
+        """Batch wrapper. Raises if validation of any candidate fails."""
         return [self.encode(c) for c in cs]
+
+    @staticmethod
+    def _validate(c: Candidate) -> None:
+        """Validate that a candidate has a complete, encodable fingerprint (1:1 with Go's validate).
+
+        Both selectors (at least one of events/functions) and the opcode counter
+        must be non-empty to be valid; a missing one is treated as invalid
+        features. Matches chaintable/router/encoder.go:150.
+        """
+        if c is None:
+            raise ValueError("encoder: nil candidate")
+        if not c.event_selectors and not c.function_selectors:
+            raise ValueError(
+                "encoder: candidate %r: missing selectors "
+                "(event_selectors=%d function_selectors=%d)"
+                % (c.id, len(c.event_selectors), len(c.function_selectors))
+            )
+        if not c.opcode_counter:
+            raise ValueError("encoder: candidate %r: missing opcode counter" % c.id)
