@@ -30,9 +30,11 @@ from blockx._backfill import backfill_block_bundles, BackfillSummary
 from blockx._bundle import bundle_height_range
 from blockx._pipeline import Pipeline, Trigger, BackfillResult
 from blockx.localtest import LocalTestService
-# Router 是测试期能力，刻意不进 __all__：BLOCKX_EXPORTS 镜像 blockx.__all__，
-# 一旦进了就要同步 blockx 仓库的审计表五处（见 docs/capability-backend-guide.md
-# §4），否则那边的表断言会红。`from blockx import Router` 不受影响。
+# Router is a test-phase capability and deliberately stays out of __all__:
+# BLOCKX_EXPORTS mirrors blockx.__all__, so adding it would require syncing five
+# audit-table entries in the blockx repo (see docs/capability-backend-guide.md
+# §4) or those table assertions would go red. `from blockx import Router` is
+# unaffected.
 from blockx.router import Router
 
 __all__ = [

@@ -1,45 +1,51 @@
-"""MinHash — Go math/rand + Go fnv 兼容的 MinHash 签名。
+"""MinHash — a MinHash signature compatible with Go math/rand + Go fnv.
 
-复刻自 chaintable/router/minhash/minhash.go 以及 Go 1.26 的 src/math/rand/rng.go：
-  - 系数 (a, b) 由 Go `math/rand.NewSource(seed).Int63()` 生成；
-    Python 的 `random` 是 MT19937，不能用，必须手写一份 Lagged Fibonacci Generator
-    （LFG）实现，对齐 Go rng.go 的 rngLen=607 / rngTap=273 + Park-Miller 初始化
-    LCG（48271, 44488, 3399）+ rngCooked 表 XOR。
-  - token 哈希走 FNV-1a 64-bit（与 Go `hash/fnv.New64a()` 一致）。
-  - 签名归一化用 `float32(v) * float32(1)/float32(bigPrime)`，与 Go 的
-    `float32(v) * invPrime` bit-exact 对齐（其中 invPrime = 2^-61 是精确的 float32）。
+Replicated from chaintable/router/minhash/minhash.go and Go 1.26's
+src/math/rand/rng.go:
+  - The (a, b) coefficients come from Go `math/rand.NewSource(seed).Int63()`;
+    Python's `random` is MT19937 and cannot be used, so we hand-write a Lagged
+    Fibonacci Generator (LFG) implementation aligned with Go's rng.go
+    rngLen=607 / rngTap=273 plus the Park-Miller init LCG (48271, 44488, 3399)
+    and the rngCooked table XOR.
+  - Token hashing uses FNV-1a 64-bit (same as Go `hash/fnv.New64a()`).
+  - Signature normalization uses `float32(v) * float32(1)/float32(bigPrime)`,
+    bit-exact aligned with Go's `float32(v) * invPrime` (where invPrime = 2^-61
+    is an exact float32).
 
-这套实现刻意只支持 MinHash 签名需要的最小子集，**不是**通用 Go PRNG。
+This implementation deliberately supports only the minimal subset required for
+MinHash signing; it is **not** a general-purpose Go PRNG.
 """
 
 from __future__ import annotations
 
 import struct
 
-# --- Mersenne prime 2^61 - 1：与 Go 端 `bigPrime` 常量一致。 ---
+# --- Mersenne prime 2^61 - 1: matches the `bigPrime` constant on the Go side. ---
 BIG_PRIME: int = (1 << 61) - 1
 
-# --- int63 掩码：Go 的 `Int63()` 返回无符号位模式的高 63 bit。 ---
+# --- int63 mask: Go's `Int63()` returns the high 63 bits of the unsigned pattern. ---
 _BITS_MASK: int = (1 << 63) - 1
 
-# --- 与 Go `int32max = (1 << 31) - 1` 一致；seedrand / seed 归一化用。 ---
+# --- Matches Go `int32max = (1 << 31) - 1`; used for seedrand / seed normalization. ---
 _INT32MAX: int = (1 << 31) - 1
 
 
 def _to_float32(x: float) -> float:
-    """Python float64 → round-to-nearest-even 到 float32，再回到 float64。
+    """Python float64 → round-to-nearest-even to float32, then back to float64.
 
-    Go 的 `float32(...)` cast 默认是 round-to-nearest-even，与 Python `struct`
-    `<f` 格式的 round-half-to-even 一致。这是 MinHash 归一化和 opcode L2 归一化的
-    精度对齐所必须的——差一个 bit 都会让 HNSW 索引的最近邻错位。
+    Go's `float32(...)` cast defaults to round-to-nearest-even, matching the
+    round-half-to-even behavior of Python's `struct` `<f` format. This is
+    required for precision parity in MinHash normalization and opcode L2
+    normalization — a single bit off would displace the nearest neighbors in the
+    HNSW index.
     """
     return struct.unpack("<f", struct.pack("<f", x))[0]
 
 
 def fnv1a_64(s: str) -> int:
-    """标准 FNV-1a 64-bit 哈希。与 Go `hash/fnv.New64a()` 完全一致。
+    """Standard FNV-1a 64-bit hash. Fully identical to Go `hash/fnv.New64a()`.
 
-    offset basis = 0xcbf29ce484222325, prime = 0x100000001b3, 每字节 `h ^= b; h *= p`。
+    offset basis = 0xcbf29ce484222325, prime = 0x100000001b3, per byte `h ^= b; h *= p`.
     """
     h = 0xCBF29CE484222325
     for b in s.encode("utf-8"):
@@ -49,9 +55,10 @@ def fnv1a_64(s: str) -> int:
 
 
 def _seedrand(x: int) -> int:
-    """Park-Miller LCG step（Q=44488, R=3399, A=48271），int32 域。
+    """Park-Miller LCG step (Q=44488, R=3399, A=48271) in the int32 domain.
 
-    与 Go `func seedrand(x int32) int32` 完全一致：负数时加 `int32max = 2^31 - 1`。
+    Fully identical to Go `func seedrand(x int32) int32`: adds
+    `int32max = 2^31 - 1` when the result is negative.
     """
     Q, R, A = 44488, 3399, 48271
     hi = x // Q
@@ -62,8 +69,9 @@ def _seedrand(x: int) -> int:
     return out
 
 
-# Go src/math/rand/rng.go 的 rngCooked[rngLen] 数组（长度 607）。从 Go 源码逐字
-# 拷贝；调整顺序或删项都会让 `math/rand.NewSource(seed)` 输出错位。
+# The rngCooked[rngLen] array (length 607) from Go src/math/rand/rng.go, copied
+# verbatim from the Go source; reordering or removing entries would shift the
+# output of `math/rand.NewSource(seed)`.
 _RNG_COOKED: tuple[int, ...] = (
     -4181792142133755926, -4576982950128230565, 1395769623340756751, 5333664234075297259,
     -6347679516498800754, 9033628115061424579, 7143218595135194537, 4812947590706362721,
@@ -222,16 +230,19 @@ assert len(_RNG_COOKED) == 607
 
 
 class GoCompatRand:
-    """Go `math/rand.NewSource(seed)` 的 Lagged Fibonacci Generator 兼容版。
+    """A Lagged Fibonacci Generator compatible with Go `math/rand.NewSource(seed)`.
 
-    与 Go 1.26 `src/math/rand/rng.go` 对齐（rngLen=607 / rngTap=273）：
-      1. 用 Park-Miller LCG（Q=44488, R=3399, A=48271）跑 20 步 warmup，
-         再用 3 次 seedrand + XOR rngCooked 填充 state[0..606]；
-      2. tap=0 / feed=334，每次 Uint64() 跑一次 tap：`x = state[feed] + state[tap]`，
-         把符号位抹掉后返回，并把 `x` 写回 `state[feed]`。
+    Aligned with Go 1.26 `src/math/rand/rng.go` (rngLen=607 / rngTap=273):
+      1. Run 20 warmup steps of the Park-Miller LCG (Q=44488, R=3399, A=48271),
+         then fill state[0..606] with 3 seedrand steps plus an XOR against
+         rngCooked;
+      2. tap=0 / feed=334, and each Uint64() runs one tap:
+         `x = state[feed] + state[tap]`, clears the sign bit before returning,
+         and writes `x` back into `state[feed]`.
 
-    不要用作通用 PRNG——state 长度 / 系数 / rngCooked 表都是 MinHash 互操作性固化的，
-    改一个常量就会让 Python 与 Go 的 MinHash 签名错位。
+    Do not use as a general-purpose PRNG — the state length / coefficients /
+    rngCooked table are fixed by MinHash interoperability; changing any constant
+    would make Python's and Go's MinHash signatures diverge.
     """
 
     _RNG_LEN: int = 607
@@ -251,20 +262,20 @@ class GoCompatRand:
         if s == 0:
             s = 89482311
 
-        x = s  # int32 域
+        x = s  # int32 domain
         for i in range(-20, self._RNG_LEN):
             x = _seedrand(x)
             if i >= 0:
                 # Go: u = int64(x) << 40; x = seedrand(x); u ^= int64(x) << 20;
                 #     x = seedrand(x); u ^= int64(x); u ^= rngCooked[i]; rng.vec[i] = u
-                # int64 在 Go 是有符号 64-bit；位运算结果可能是负数，存储为有符号。
+                # int64 is a signed 64-bit in Go; bitwise results may be negative, stored signed.
                 u = (x << 40) & 0xFFFFFFFFFFFFFFFF
                 x = _seedrand(x)
                 u ^= (x << 20) & 0xFFFFFFFFFFFFFFFF
                 x = _seedrand(x)
                 u ^= x & 0xFFFFFFFFFFFFFFFF
                 u ^= _RNG_COOKED[i]
-                # 写回时保持 int64 符号范围
+                # keep the value within the int64 signed range when storing
                 if u >= self._MAX_INT63:
                     u -= self._MOD64
                 self._state[i] = u
@@ -277,7 +288,7 @@ class GoCompatRand:
         if self._feed < 0:
             self._feed += self._RNG_LEN
 
-        # int64 + int64：可能溢出，需 wrap 到 int64 范围
+        # int64 + int64: may overflow, so wrap into the int64 range
         a = self._state[self._feed]
         b = self._state[self._tap]
         x = a + b
@@ -287,7 +298,7 @@ class GoCompatRand:
             x += self._MOD64
 
         self._state[self._feed] = x
-        # uint64(x): 返回无符号位模式
+        # uint64(x): return the unsigned bit pattern
         return x & (self._MOD64 - 1)
 
     def int63(self) -> int:
@@ -295,9 +306,9 @@ class GoCompatRand:
 
 
 class MinHash:
-    """Go `minhash.NewMinHash(numHash, seed)` 的 Python 兼容版。
+    """A Python-compatible version of Go `minhash.NewMinHash(numHash, seed)`.
 
-    用法：
+    Usage:
         mh = MinHash(k=128, seed=42)
         sig = mh.sign(["0xa", "0xb", "0xc"])  # list[float32-bit-exact-equal Go]
     """
@@ -307,20 +318,21 @@ class MinHash:
             raise ValueError("MinHash: k must be > 0")
         rng = GoCompatRand(seed)
         self.k: int = k
-        # Go `for i := range a { a[i] = ...; b[i] = ... }` —— a 与 b **交错**
-        # 调用 int63()：int63#1 → a[0], int63#2 → b[0], int63#3 → a[1], int63#4 → b[1] ...
-        # 用两个独立 list comprehension 会让 a 拿前 k 个 int63、b 拿后 k 个，导致所有
-        # (a, b) 系数与 Go 错位——MinHash 签名也跟着错。
+        # Go `for i := range a { a[i] = ...; b[i] = ... }` — a and b **interleave**
+        # their int63() calls: int63#1 → a[0], int63#2 → b[0], int63#3 → a[1], int63#4 → b[1] ...
+        # Using two separate list comprehensions would give a the first k int63s
+        # and b the last k, misaligning every (a, b) coefficient against Go — and
+        # the MinHash signature along with it.
         self.a: list[int] = []
         self.b: list[int] = []
         for _ in range(k):
             self.a.append((rng.int63() % BIG_PRIME) | 1)
             self.b.append(rng.int63() % BIG_PRIME)
-        # inv_prime = float32(1) / float32(bigPrime) = 2^-61（精确 float32）
+        # inv_prime = float32(1) / float32(bigPrime) = 2^-61 (an exact float32)
         self._inv_prime: float = _to_float32(1.0 / BIG_PRIME)
 
     def sign(self, tokens: list[str]) -> list[float]:
-        """对 token 集合生成 MinHash 签名（list[float]，每个值与 Go bit-exact 相等）。"""
+        """Generate a MinHash signature over a set of tokens (list[float], each value bit-exact equal to Go)."""
         min_vals: list[int] = [BIG_PRIME] * self.k
         for t in tokens:
             h = fnv1a_64(t)
@@ -331,8 +343,8 @@ class MinHash:
                     v -= BIG_PRIME
                 if v < min_vals[i]:
                     min_vals[i] = v
-        # 归一化：与 Go `float32(v) * invPrime` 完全一致
-        # （先 round-to-float32(v)，再 float32 乘法，再 round 回 float32）
+        # normalization: identical to Go `float32(v) * invPrime`
+        # (first round to float32(v), then a float32 multiply, then round back to float32)
         out: list[float] = []
         for v in min_vals:
             v_f32 = _to_float32(float(v))
@@ -341,6 +353,7 @@ class MinHash:
 
 
 def _mul_mod(a: int, b: int, p: int) -> int:
-    """Python 版本的 `(a*b) mod p`。Python int 无溢出，所以直接 `*` 就是
-    数学精确，不需要 Go 的 `math/bits.Mul64 + Div64` 128-bit 中转。"""
+    """A Python version of `(a*b) mod p`. Python ints don't overflow, so the plain
+    `*` is mathematically exact and no Go-style `math/bits.Mul64 + Div64`
+    128-bit intermediate is needed."""
     return (a * b) % p

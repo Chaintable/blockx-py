@@ -1,7 +1,7 @@
-"""Candidate — 合约特征候选（与 chaintable/router/encoder.Candidate 1:1 对齐）。
+"""Candidate — contract feature candidate (1:1 aligned with chaintable/router/encoder.Candidate).
 
-只放 MinHash 编码需要的字段（id / event_selectors / function_selectors /
-opcode_counter）。
+Only holds the fields needed for MinHash encoding (id / event_selectors /
+function_selectors / opcode_counter).
 """
 
 from __future__ import annotations
@@ -9,24 +9,28 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 
-# 与 chaintable/router/encoder/types.go:90-102 一致：events 重复 3 遍、functions
-# 重复 7 遍。MinHash 顺序无关，所以这两个 magic number 命名后悬在源里，
-# 改任一都必须同步改 Go 端 + 重跑 parity 测试。
+# Matches chaintable/router/encoder/types.go:90-102: events repeated 3 times,
+# functions repeated 7 times. MinHash is order-independent, so these two magic
+# numbers sit named in the source; changing either requires updating the Go side
+# and re-running the parity tests.
 EVENT_REPEAT: int = 3
 FUNCTION_REPEAT: int = 7
 
 
 @dataclass
 class Candidate:
-    """单合约的特征指纹。
+    """Feature fingerprint of a single contract.
 
     Attributes:
-        id: 稳定 opaque ID；序列化时必须 round-trip 同一字符串，HNSW 的查找键
-            依赖它。
-        event_selectors: 0x-prefixed 32-byte event topic hash 列表，顺序不重要。
-        function_selectors: 0x-prefixed 4-byte ABI selector 列表，顺序不重要。
-        opcode_counter: EVM opcode（0x-prefixed 小写 hex）→ 在该合约 bytecode 中
-            出现次数。未知 opcode 会被 encoder 静默忽略。
+        id: stable opaque ID; it must round-trip to the same string when
+            serialized, since HNSW relies on it as the lookup key.
+        event_selectors: list of 0x-prefixed 32-byte event topic hashes; order is
+            irrelevant.
+        function_selectors: list of 0x-prefixed 4-byte ABI selectors; order is
+            irrelevant.
+        opcode_counter: EVM opcode (0x-prefixed lowercase hex) → number of
+            occurrences in the contract's bytecode. Unknown opcodes are silently
+            ignored by the encoder.
     """
 
     id: str = ""
@@ -35,10 +39,11 @@ class Candidate:
     opcode_counter: dict[str, int] = field(default_factory=dict)
 
     def selectors(self) -> list[str]:
-        """合并 events + functions 给 MinHash 签名。
+        """Merge events + functions for the MinHash signature.
 
-        与 chaintable/router/encoder/types.go:90-102 一致：事件重复
-        ``EVENT_REPEAT`` 遍、函数重复 ``FUNCTION_REPEAT`` 遍。MinHash 顺序无关。
+        Matches chaintable/router/encoder/types.go:90-102: events repeated
+        ``EVENT_REPEAT`` times, functions repeated ``FUNCTION_REPEAT`` times.
+        MinHash is order-independent.
         """
         out: list[str] = []
         for _ in range(EVENT_REPEAT):

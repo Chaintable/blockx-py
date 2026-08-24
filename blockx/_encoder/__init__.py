@@ -1,12 +1,12 @@
-"""blockx._encoder — 与 chaintable/router 同款 MinHash + opcode 编码器。
+"""blockx._encoder — the same MinHash + opcode encoder used by chaintable/router.
 
-纯 Python 实现，**无任何运行时依赖**（只 import 标准库 struct/math）。
-不引入 PyTorch / numpy / sklearn 之类的重型依赖。
+A pure-Python implementation with **no runtime dependencies** (it only imports
+the stdlib's struct/math). No heavy deps such as PyTorch / numpy / sklearn.
 
-下游公开 API：
-  - Encoder：主编码器类
-  - Candidate：合约特征指纹 dataclass
-  - DEFAULT_OPCODE_VOCAB：默认 256 维 EVM opcode 词表
+Downstream public API:
+  - Encoder: the main encoder class
+  - Candidate: the contract feature fingerprint dataclass
+  - DEFAULT_OPCODE_VOCAB: the default 256-dimension EVM opcode vocabulary
 """
 
 from blockx._encoder.candidate import Candidate

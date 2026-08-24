@@ -306,11 +306,14 @@ def localtest_channel():
 
 
 def router_channel():
-    """Router 的 channel。
+    """Channel for Router.
 
-    executor 内被工厂拦截（kind 即 backend 字符串）；该服务目前只活在 worker
-    进程内、无独立 endpoint，故工厂未安装时直接 raise。未来独立部署成真 gRPC
-    服务后，这里改走 proxy 路由（_proxy_channel），stub/调用方零改动。
+    Intercepted by the factory inside the executor (the kind is the backend
+    string); this service currently lives only inside the worker process and has
+    no standalone endpoint, so it raises directly when the factory is not
+    installed. In the future, when it's deployed as a real gRPC service, this
+    will switch to proxy routing (_proxy_channel) with zero changes to the
+    stub/callers.
     """
     if _channel_factory is not None:
         return _channel_factory("router")
