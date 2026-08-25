@@ -117,7 +117,7 @@ def _extract_list_column(row: Optional[dict], *keys: str) -> list[str]:
 # router_config table, see source_mysql.go). The Encoder is stateless (the MinHash (a, b)
 # coefficients and the opcode vocabulary are frozen at construction), so sharing one instance
 # across Router instances and requests matches the Go side's "build at startup" shape and
-# avoids rerunning the 607-step LFG init (~545us) on every encode().
+# avoids rerunning the 607-step LFG init (~545us) on every _encode().
 _ENCODER_SINGLETON = None
 
 
@@ -130,11 +130,16 @@ def _get_encoder():
 
 
 class Router:
-    """Router capability backend: discover matching function names by parameters, and turn a
+    """Router capability backend: discover matching function names for a contract, and turn a
     contract address into a feature vector.
 
     ``router_id`` **must** be passed at construction -- it is force-written into the
-    ``find_functions`` params, overriding any same-named key supplied by the caller.
+    ``find_functions`` params; callers cannot override it.
+
+    The business-facing entry point is ``find_functions(chain_id, contract_id)``: it encodes
+    the contract's feature vector in-process (via the private ``_encode``) and hands it to the
+    backend as an already-encoded ``query``, shielding the caller from the encode / HNSW /
+    wire-detail machinery.
     """
 
     def __init__(self, router_id: str) -> None:
@@ -142,70 +147,54 @@ class Router:
             raise ValueError("router_id is required")
         self._router_id: str = router_id
 
-    # Server-side query inputs: code_hash (Debug path), contract_id / query (Contract path).
-    # find_functions needs at least one of them, otherwise the backend has nothing to search on.
-    _QUERY_INPUT_KEYS = ("code_hash", "contract_id", "query")
+    def find_functions(
+        self, chain_id: str, contract_id: str, selector: Optional[str] = None
+    ) -> list[dict[str, str | float]]:
+        """Find the functions similar to the given contract, with scores.
 
-    # Similarity threshold: keep only hits with score >= 0.8 (score = 1 - distance, higher is
-    # more similar, a self-match is ~1). Noise hits below the threshold are dropped.
-    _MIN_SCORE = 0.8
-
-    def find_functions(self, params: Optional[dict[str, str]] = None) -> list[str]:
-        """Look up the function names matching the given parameters.
-
-        Calls chaintable/router's ``FindFunctionsWithScores`` RPC underneath; this method keeps
-        only hits with ``score >= self._MIN_SCORE`` (0.8) and returns their ``function_id``
-        values (list[str], in hit order, de-duplicated).
+        Encodes the contract's feature vector in-process (private ``_encode``), then
+        passes it to the router service as the ``query`` key of
+        ``FindFunctionsWithScores`` -- the backend searches HNSW directly. Returns the
+        full top-hit list (no threshold filter), each entry
+        ``{"id": <function_id>, "score": <float>}`` where score is in [0,1]
+        (1-distance, higher = more similar, self-match ~1).
 
         Args:
-            params: query parameter dict. Agreed keys:
-                - ``code_hash``: query key of the Debug router (selector hash); when missing
-                  the backend simply returns an empty list;
-                - ``contract_id`` / ``query``: query keys of the Contract router -- the former
-                  is a contract identifier, the latter an **already encoded feature vector**
-                  (a JSON float-array string, e.g. ``json.dumps(encode(...))``); passing
-                  ``query`` makes the backend skip the encode path and search HNSW directly;
-                - ``router_id``: taken from the constructor; a same-named key from the caller
-                  is overwritten.
-
-            At least one of code_hash / contract_id / query is required.
+            chain_id: chain name (e.g. ``"eth"``); used to read the contract feature
+                table ``contract.contract.{chain_id}`` during encoding.
+            contract_id: contract identifier (EVM contract address, 0x-prefixed hex).
+            selector: reserved. Accepted for API compatibility with future Debug-router
+                code-hash lookups; not used yet.
 
         Returns:
-            The list of matching function names.
+            list[dict]: all matching hits as ``{"id": ..., "score": ...}`` in hit order.
         """
         _require_executor_runtime()
-        if params is None:
-            params = {}
-        if not any(k in params for k in self._QUERY_INPUT_KEYS):
-            raise ValueError("one of code_hash/contract_id/query is required")
-        # Forced override: router_id always comes from the Router constructor, callers cannot
-        # rewrite it
-        params["router_id"] = self._router_id
+        query = json.dumps(self._encode(chain_id, contract_id))
+        params: dict[str, str] = {
+            "router_id": self._router_id,
+            "query": query,
+        }
         req = _pb2().FindFunctionsRequest()
         for k, v in params.items():
             req.params[k] = v
         resp = _stub().FindFunctionsWithScores(req)
-        return [s.function_id for s in resp.scores if s.score >= self._MIN_SCORE]
+        return [{"id": s.function_id, "score": s.score} for s in resp.scores]
 
-    def encode(self, chain: str, contract_id: str) -> list[float]:
-        """Contract id -> feature vector.
+    def _encode(self, chain_id: str, contract_id: str) -> list[float]:
+        """Encode a contract's feature vector (private).
 
         Read path:
-          1. blockdb table ``contract.contract.{chain}`` supplies ``code_hash`` (looked up by
-             ``id`` = contract id);
-          2. blockdb table ``contract.code_features`` supplies ``opcode_counter`` /
-             ``function_selectors`` / ``event_selectors`` (looked up by ``id`` = code_hash);
-          3. the same Encoder as chaintable/router (MinHash k=128 + L2-normalised opcode
-             counts) turns those into a 384-dimension vector.
+          1. blockdb ``contract.contract.{chain_id}._archive`` -> ``code_hash`` (latest row by
+             ``block_height``, filtered on ``original_id`` = contract_id; the archive row ``id``
+             is a 32-byte hash, so it is keyed by ``original_id``, not the address);
+          2. blockdb ``contract.code_features`` -> ``opcode_counter`` / ``function_selectors`` /
+             ``event_selectors`` (by ``id`` = code_hash);
+          3. chaintable/router-aligned Encoder (MinHash k=128 + L2-normalised opcode counts)
+             into a 384-dimension float32-truncated vector.
 
-        Args:
-            chain: chain name (e.g. ``"eth"``), used to build ``contract.contract.{chain}``.
-            contract_id: contract identifier (EVM contract address, 0x-prefixed hex).
-
-        Returns:
-            A float list of length 128 + 256 = 384; every element is a float32-truncated value
-            (bit-exact with the Go chaintable/router/encoder, so it can be fed straight into
-            an HNSW index for nearest-neighbour search).
+        Returns the raw ``list[float]`` of length 128 + 256 = 384; JSON serialization is left
+        to the single consumer ``find_functions``.
 
         Raises:
             LookupError: the blockdb row is missing (contract not registered, or no features).
@@ -215,12 +204,20 @@ class Router:
         # Import blockdb lazily so `import blockx` does not hard-depend on blockdb-py
         from blockdb import Table as _BlockdbTable
 
-        # 1) contract.contract.{chain}: id = contract_id -> code_hash
-        contract_row = _BlockdbTable(f"contract.contract.{chain}").get_row(contract_id)
+        # 1) contract.contract.{chain_id}._archive: latest code_hash by original_id.
+        #    The archive row id is a 32-byte hash while the address lives in original_id,
+        #    so filter on original_id and take the highest block_height (mirrors blockdb's
+        #    L2 state-till semantics).
+        archive_rows = _BlockdbTable(f"contract.contract.{chain_id}._archive").filter_rows(
+            filters=f"original_id = '{contract_id}'",
+            order_by="block_height DESC",
+            limit=1,
+        )
+        contract_row = archive_rows[0] if archive_rows else None
         code_hash = _extract_code_hash(contract_row)
         if code_hash is None:
             raise LookupError(
-                f"contract.contract.{chain} has no row for id={contract_id}"
+                f"contract.contract.{chain_id}._archive has no row for original_id={contract_id}"
             )
 
         # 2) contract.code_features: id = code_hash -> opcode/selectors

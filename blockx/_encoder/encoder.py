@@ -68,7 +68,13 @@ class Encoder:
 
         Every element of the result is a float32-truncated value, bit-exact with the output
         of the Go `Encoder.Encode()` (apart from Python wrapping them in float64 containers).
+
+        Strict validation (1:1 with ``validate`` in chaintable/router/encoder.go:150):
+        when selectors (at least one of events/functions) or the opcode counter are missing
+        it raises ``ValueError`` instead of silently producing a zero vector -- an empty
+        fingerprint lacking features would only pollute the HNSW index/query results.
         """
+        self._validate(c)
         out: list[float] = [0.0] * self.dim
 
         # 1) selector facet: the MinHash signature (float32 values)
@@ -83,10 +89,13 @@ class Encoder:
                 continue
             out[op_start + i] = _to_float32(float(count))
 
-        # 3) L2-normalise the opcode part only; inv uses float32 precision to avoid 1 ULP drift
+        # 3) L2-normalise the opcode part only; inv uses float32 precision to avoid 1 ULP drift.
+        #    To stay bit-exact with Go (encoder/encoder.go:122) the running sum must be
+        #    accumulated in float32, rounding only the `+=` -- never the `v * v` product
+        #    (Go lets that run at full precision while the running sum rounds to float32).
         sum_sq = 0.0
         for v in out[op_start:]:
-            sum_sq += v * v
+            sum_sq = _to_float32(sum_sq + v * v)  # float32 running-accumulator
         if sum_sq > 0:
             inv = _to_float32(1.0 / math.sqrt(sum_sq))
             for i in range(op_start, self.dim):
@@ -96,3 +105,22 @@ class Encoder:
     def encode_all(self, cs: list[Candidate]) -> list[list[float]]:
         """Batch wrapper."""
         return [self.encode(c) for c in cs]
+
+    @staticmethod
+    def _validate(c: Candidate) -> None:
+        """Validate that a candidate has a complete, encodable fingerprint (1:1 with Go's validate).
+
+        Both selectors (at least one of events/functions) and the opcode counter
+        must be non-empty to be valid; a missing one is treated as invalid
+        features. Matches chaintable/router/encoder.go:150.
+        """
+        if c is None:
+            raise ValueError("encoder: nil candidate")
+        if not c.event_selectors and not c.function_selectors:
+            raise ValueError(
+                "encoder: candidate %r: missing selectors "
+                "(event_selectors=%d function_selectors=%d)"
+                % (c.id, len(c.event_selectors), len(c.function_selectors))
+            )
+        if not c.opcode_counter:
+            raise ValueError("encoder: candidate %r: missing opcode counter" % c.id)
