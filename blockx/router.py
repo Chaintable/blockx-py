@@ -174,6 +174,33 @@ class Router:
         Returns:
             The list of matching function names.
         """
+        return [
+            fid
+            for fid, _score in self.find_functions_scored(params)
+            if _score >= self._MIN_SCORE
+        ]
+
+    def find_functions_scored(
+        self, params: Optional[dict[str, str]] = None
+    ) -> list[tuple[str, float]]:
+        """Query the (function_id, score) list matching the given params, **without the 0.8 threshold filter**.
+
+        ``find_functions`` drops hits below ``self._MIN_SCORE`` (0.8) and returns
+        only function names; this method returns the full list of
+        ``(function_id, score)`` tuples with scores preserved as-is, leaving the
+        threshold decision to the caller (e.g. full ranking, inspecting
+        low-score approximate hits).
+
+        Args:
+            params: exactly the same query param dict as ``find_functions``,
+                requiring at least one of ``code_hash`` / ``contract_id`` /
+                ``query``; ``router_id`` is taken from construction time and any
+                same-named key is overridden.
+
+        Returns:
+            ``[(function_id, score), ...]``, in hit order. ``score`` is a
+            ``float`` in [0, 1], higher = more similar (self-match ~1).
+        """
         _require_executor_runtime()
         if params is None:
             params = {}
@@ -186,7 +213,7 @@ class Router:
         for k, v in params.items():
             req.params[k] = v
         resp = _stub().FindFunctionsWithScores(req)
-        return [s.function_id for s in resp.scores if s.score >= self._MIN_SCORE]
+        return [(s.function_id, s.score) for s in resp.scores]
 
     def encode(self, chain: str, contract_id: str, as_json: bool = True) -> str | list[float]:
         """Contract id -> feature vector.
