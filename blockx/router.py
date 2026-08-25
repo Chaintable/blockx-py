@@ -185,7 +185,9 @@ class Router:
         """Encode a contract's feature vector (private).
 
         Read path:
-          1. blockdb ``contract.contract.{chain_id}`` -> ``code_hash`` (by ``id`` = contract_id);
+          1. blockdb ``contract.contract.{chain_id}._archive`` -> ``code_hash`` (latest row by
+             ``block_height``, filtered on ``original_id`` = contract_id; the archive row ``id``
+             is a 32-byte hash, so it is keyed by ``original_id``, not the address);
           2. blockdb ``contract.code_features`` -> ``opcode_counter`` / ``function_selectors`` /
              ``event_selectors`` (by ``id`` = code_hash);
           3. chaintable/router-aligned Encoder (MinHash k=128 + L2-normalised opcode counts)
@@ -202,12 +204,20 @@ class Router:
         # Import blockdb lazily so `import blockx` does not hard-depend on blockdb-py
         from blockdb import Table as _BlockdbTable
 
-        # 1) contract.contract.{chain_id}: id = contract_id -> code_hash
-        contract_row = _BlockdbTable(f"contract.contract.{chain_id}").get_row(contract_id)
+        # 1) contract.contract.{chain_id}._archive: latest code_hash by original_id.
+        #    The archive row id is a 32-byte hash while the address lives in original_id,
+        #    so filter on original_id and take the highest block_height (mirrors blockdb's
+        #    L2 state-till semantics).
+        archive_rows = _BlockdbTable(f"contract.contract.{chain_id}._archive").filter_rows(
+            filters=f"original_id = '{contract_id}'",
+            order_by="block_height DESC",
+            limit=1,
+        )
+        contract_row = archive_rows[0] if archive_rows else None
         code_hash = _extract_code_hash(contract_row)
         if code_hash is None:
             raise LookupError(
-                f"contract.contract.{chain_id} has no row for id={contract_id}"
+                f"contract.contract.{chain_id}._archive has no row for original_id={contract_id}"
             )
 
         # 2) contract.code_features: id = code_hash -> opcode/selectors
