@@ -146,6 +146,31 @@ class Router:
         if not router_id:
             raise ValueError("router_id is required")
         self._router_id: str = router_id
+        self._get_router()
+
+    def _get_router(self) -> None:
+        """Validate the router_id against the backend at construction time.
+
+        Unconditionally issues a ``GetRouter`` RPC so a nonexistent router_id fails fast
+        instead of surfacing only later via ``find_functions``. Outside the executor the
+        bridge ``connection.router_channel()`` raises ``RuntimeError`` -- that is left to
+        propagate unchanged. Stores the response's name/space/type for convenience.
+        """
+        req = _pb2().GetRouterRequest(router_id=self._router_id)
+        try:
+            resp = _stub().GetRouter(req)
+        except Exception as exc:
+            msg = str(exc)
+            if "NotFound" in msg or "not found" in msg.lower():
+                # The bridge does not classify backend errors; NotFound arrives as a generic
+                # error whose message mentions the code / description. Match on the string.
+                raise ValueError(
+                    f"router {self._router_id!r} not found"
+                ) from exc
+            raise
+        self.name = resp.name
+        self.space = resp.space
+        self.type = resp.type
 
     def find_functions(
         self, chain_id: str, contract_id: str, selector: Optional[str] = None
