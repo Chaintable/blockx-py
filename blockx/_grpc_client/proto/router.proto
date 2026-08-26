@@ -37,4 +37,6 @@ message GetRouterResponse {
   string space = 3;
   string type = 4;
   bytes  config = 7;
+  bytes  function_parameters = 8;   // raw JSON, as stored in the router row
+  string function_return_type = 9;
 }

@@ -154,7 +154,8 @@ class Router:
         Unconditionally issues a ``GetRouter`` RPC so a nonexistent router_id fails fast
         instead of surfacing only later via ``find_functions``. Outside the executor the
         bridge ``connection.router_channel()`` raises ``RuntimeError`` -- that is left to
-        propagate unchanged. Stores the response's name/space/type for convenience.
+        propagate unchanged. Stores the response's name/space/type/function_parameters/
+        function_return_type for convenience.
         """
         req = _pb2().GetRouterRequest(router_id=self._router_id)
         try:
@@ -171,6 +172,8 @@ class Router:
         self.name = resp.name
         self.space = resp.space
         self.type = resp.type
+        self.function_parameters = resp.function_parameters
+        self.function_return_type = resp.function_return_type
 
     def find_functions(
         self, chain_id: str, contract_id: str, selector: Optional[str] = None
