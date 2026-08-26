@@ -178,6 +178,9 @@ class Router:
         self.type = resp.type
         self.function_parameters = resp.function_parameters
         self.function_return_type = resp.function_return_type
+        # GetRouterResponse.config (bytes, field 7) is intentionally NOT consumed or
+        # exposed: it is kept in the verbatim proto copy (matching router source-of-truth)
+        # but carries no client meaning here. Do not surface it as an instance attribute.
 
     def find_functions(self, chain_id: str, feature_object: dict) -> list[str]:
         """Public entry point: find function_ids similar to a feature object.
