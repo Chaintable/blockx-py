@@ -7,6 +7,7 @@ option go_package = "github.com/chaintable/router/go/gen;routerpb";
 service Router {
   rpc FindFunctions(FindFunctionsRequest) returns (FindFunctionsResponse);
   rpc FindFunctionsWithScores(FindFunctionsRequest) returns (FindFunctionsWithScoresResponse);
+  rpc GetRouter(GetRouterRequest) returns (GetRouterResponse);
 }
 
 message FindFunctionsRequest {
@@ -24,4 +25,18 @@ message FunctionScore {
 
 message FindFunctionsWithScoresResponse {
   repeated FunctionScore scores = 1;
+}
+
+message GetRouterRequest {
+  string router_id = 1;
+}
+
+message GetRouterResponse {
+  string id = 1;
+  string name = 2;
+  string space = 3;
+  string type = 4;
+  bytes  config = 7;
+  bytes  function_parameters = 8;   // raw JSON, as stored in the router row
+  string function_return_type = 9;
 }
