@@ -112,6 +112,10 @@ def _extract_list_column(row: Optional[dict], *keys: str) -> list[str]:
 # ---------------------------------------------------------------------------
 # Router
 # ---------------------------------------------------------------------------
+# Minimum similarity score (1-distance) for a HNSW hit to be returned to the caller.
+# find_functions only returns matching function_ids whose score >= _MIN_SCORE.
+_MIN_SCORE = 0.8
+
 # Production defaults are k=128, seed=42 (matching debugK=128 / debugSeed=42 in
 # chaintable/router go/source_debug.go; in production k/seed come from the MySQL
 # router_config table, see source_mysql.go). The Encoder is stateless (the MinHash (a, b)
@@ -136,10 +140,10 @@ class Router:
     ``router_id`` **must** be passed at construction -- it is force-written into the
     ``find_functions`` params; callers cannot override it.
 
-    The business-facing entry point is ``find_functions(chain_id, contract_id)``: it encodes
-    the contract's feature vector in-process (via the private ``_encode``) and hands it to the
-    backend as an already-encoded ``query``, shielding the caller from the encode / HNSW /
-    wire-detail machinery.
+    The business-facing entry point is ``find_functions(chain_id, feature_object)``: it
+    dispatches by router ``type``, encodes the contract's feature vector in-process (via the
+    private ``_encode``) and hands it to the backend as an already-encoded ``query``,
+    shielding the caller from the encode / HNSW / wire-detail machinery.
     """
 
     def __init__(self, router_id: str) -> None:
@@ -175,93 +179,140 @@ class Router:
         self.function_parameters = resp.function_parameters
         self.function_return_type = resp.function_return_type
 
-    def find_functions(
-        self, chain_id: str, contract_id: str, selector: Optional[str] = None
-    ) -> list[dict[str, str | float]]:
-        """Find the functions similar to the given contract, with scores.
+    def find_functions(self, chain_id: str, feature_object: dict) -> list[str]:
+        """Public entry point: find function_ids similar to a feature object.
 
-        Encodes the contract's feature vector in-process (private ``_encode``), then
-        passes it to the router service as the ``query`` key of
-        ``FindFunctionsWithScores`` -- the backend searches HNSW directly. Returns the
-        full top-hit list (no threshold filter), each entry
-        ``{"id": <function_id>, "score": <float>}`` where score is in [0,1]
-        (1-distance, higher = more similar, self-match ~1).
+        Dispatches by ``self.type`` to the matching ``find_{type}_functions`` handler.
+        Only ``contract`` is implemented today; ``trace``/``event`` raise
+        ``NotImplementedError`` as placeholders.
 
         Args:
             chain_id: chain name (e.g. ``"eth"``); used to read the contract feature
                 table ``contract.contract.{chain_id}`` during encoding.
-            contract_id: contract identifier (EVM contract address, 0x-prefixed hex).
-            selector: reserved. Accepted for API compatibility with future Debug-router
-                code-hash lookups; not used yet.
+            feature_object: a contract record dict (with ``id`` = 0x contract address,
+                and typically ``code_hash``); the encoding reads the address from
+                ``feature_object["id"]`` and re-reads blockdb for the code_hash.
 
         Returns:
-            list[dict]: all matching hits as ``{"id": ..., "score": ...}`` in hit order.
+            list[str]: the matching function_ids whose score >= ``_MIN_SCORE`` (0.8),
+            in hit order. Scores are filtered out -- callers only get the ids.
         """
         _require_executor_runtime()
-        query = json.dumps(self._encode(chain_id, contract_id))
+        handler = getattr(self, f"find_{self.type}_functions", None)
+        if handler is None:
+            raise NotImplementedError(
+                f"router type {self.type!r} has no find dispatcher "
+                f"(router_id={self._router_id!r})"
+            )
+        return handler(chain_id, feature_object)
+
+    def find_contract_functions(self, chain_id: str, feature_object: dict) -> list[str]:
+        """Find contract functions similar to ``feature_object``.
+
+        Encodes the contract's feature vector in-process (private ``_encode``), then passes
+        it to the router service as the ``query`` key of ``FindFunctionsWithScores`` -- the
+        backend searches HNSW directly. Returns only the function_ids whose score is at
+        least ``_MIN_SCORE`` (0.8), with scores filtered out.
+
+        Args:
+            chain_id: chain name (e.g. ``"eth"``); used to read the contract feature
+                table ``contract.contract.{chain_id}`` during encoding.
+            feature_object: a contract record dict (``id`` = 0x contract address).
+
+        Returns:
+            list[str]: the matching function_ids in hit order (score >= ``_MIN_SCORE``).
+        """
+        encoded = self._encode(chain_id, feature_object)  # -> {"vector": [...], "code_hash": ...}
+        # Today only the float-array vector is sent on the wire (the backend's
+        # parseQueryParam expects a JSON float array). Future versions may send the whole
+        # encoded dict, at which point the backend changes too.
+        query = json.dumps(encoded["vector"])
         params: dict[str, str] = {
             "router_id": self._router_id,
             "query": query,
+            "code_hash": encoded["code_hash"],
         }
         req = _pb2().FindFunctionsRequest()
         for k, v in params.items():
             req.params[k] = v
         resp = _stub().FindFunctionsWithScores(req)
-        return [{"id": s.function_id, "score": s.score} for s in resp.scores]
+        return [s.function_id for s in resp.scores if s.score >= _MIN_SCORE]
 
-    def _encode(self, chain_id: str, contract_id: str) -> list[float]:
-        """Encode a contract's feature vector (private).
+    def find_trace_functions(self, chain_id: str, feature_object: dict) -> list[str]:
+        raise NotImplementedError("trace router type not implemented yet")
 
-        Read path:
+    def find_event_functions(self, chain_id: str, feature_object: dict) -> list[str]:
+        raise NotImplementedError("event router type not implemented yet")
+
+    def _encode(self, chain_id: str, feature_object: dict) -> dict:
+        """Encode a feature object into a vector + code_hash (private).
+
+        Branches by ``self.type``; only ``contract`` is implemented today.
+
+        ``contract`` read path:
           1. blockdb ``contract.contract.{chain_id}._archive`` -> ``code_hash`` (latest row by
-             ``block_height``, filtered on ``original_id`` = contract_id; the archive row ``id``
-             is a 32-byte hash, so it is keyed by ``original_id``, not the address);
+             ``block_height``, filtered on ``original_id`` = ``feature_object["id"]``; the
+             archive row ``id`` is a 32-byte hash, so it is keyed by ``original_id``, not the
+             address);
           2. blockdb ``contract.code_features`` -> ``opcode_counter`` / ``function_selectors`` /
              ``event_selectors`` (by ``id`` = code_hash);
           3. chaintable/router-aligned Encoder (MinHash k=128 + L2-normalised opcode counts)
              into a 384-dimension float32-truncated vector.
 
-        Returns the raw ``list[float]`` of length 128 + 256 = 384; JSON serialization is left
-        to the single consumer ``find_functions``.
+        Even if ``feature_object`` carries a ``code_hash`` it is ignored: the code_hash is
+        always re-read from blockdb (by design).
+
+        Returns a dict ``{"vector": <list[float]>, "code_hash": <str>}``; the consumer decides
+        what to send on the wire.
 
         Raises:
             LookupError: the blockdb row is missing (contract not registered, or no features).
         """
         _require_executor_runtime()
 
-        # Import blockdb lazily so `import blockx` does not hard-depend on blockdb-py
-        from blockdb import Table as _BlockdbTable
+        if self.type == "contract":
+            contract_id = feature_object["id"]  # 0x contract address, blockdb original_id filter
+            # Import blockdb lazily so `import blockx` does not hard-depend on blockdb-py
+            from blockdb import Table as _BlockdbTable
 
-        # 1) contract.contract.{chain_id}._archive: latest code_hash by original_id.
-        #    The archive row id is a 32-byte hash while the address lives in original_id,
-        #    so filter on original_id and take the highest block_height (mirrors blockdb's
-        #    L2 state-till semantics).
-        archive_rows = _BlockdbTable(f"contract.contract.{chain_id}._archive").filter_rows(
-            filters=f"original_id = '{contract_id}'",
-            order_by="block_height DESC",
-            limit=1,
-        )
-        contract_row = archive_rows[0] if archive_rows else None
-        code_hash = _extract_code_hash(contract_row)
-        if code_hash is None:
-            raise LookupError(
-                f"contract.contract.{chain_id}._archive has no row for original_id={contract_id}"
+            # 1) contract.contract.{chain_id}._archive: latest code_hash by original_id.
+            #    The archive row id is a 32-byte hash while the address lives in original_id,
+            #    so filter on original_id and take the highest block_height (mirrors blockdb's
+            #    L2 state-till semantics).
+            archive_rows = _BlockdbTable(f"contract.contract.{chain_id}._archive").filter_rows(
+                filters=f"original_id = '{contract_id}'",
+                order_by="block_height DESC",
+                limit=1,
             )
+            contract_row = archive_rows[0] if archive_rows else None
+            code_hash = _extract_code_hash(contract_row)
+            if code_hash is None:
+                raise LookupError(
+                    "contract.contract."
+                    f"{chain_id}._archive has no row for original_id={contract_id}"
+                )
 
-        # 2) contract.code_features: id = code_hash -> opcode/selectors
-        feature_row = _BlockdbTable("contract.code_features").get_row(code_hash)
-        if feature_row is None:
-            raise LookupError(
-                f"contract.code_features has no row for id={code_hash}"
+            # 2) contract.code_features: id = code_hash -> opcode/selectors
+            feature_row = _BlockdbTable("contract.code_features").get_row(code_hash)
+            if feature_row is None:
+                raise LookupError(
+                    f"contract.code_features has no row for id={code_hash}"
+                )
+
+            # 3) encode
+            from blockx._encoder import Candidate
+
+            cand = Candidate(
+                id=code_hash,
+                opcode_counter=_extract_dict_column(feature_row, "opcode_counter"),
+                function_selectors=_extract_list_column(feature_row, "function_selectors"),
+                event_selectors=_extract_list_column(feature_row, "event_selectors"),
             )
+            return {
+                "vector": _get_encoder().encode(cand),
+                "code_hash": code_hash,
+            }
 
-        # 3) encode
-        from blockx._encoder import Candidate
-
-        cand = Candidate(
-            id=code_hash,
-            opcode_counter=_extract_dict_column(feature_row, "opcode_counter"),
-            function_selectors=_extract_list_column(feature_row, "function_selectors"),
-            event_selectors=_extract_list_column(feature_row, "event_selectors"),
-        )
-        return _get_encoder().encode(cand)
+        # Non-contract router types are placeholders for future selector/data-driven
+        # encoding (e.g. trace/event routers); not implemented today.
+        raise NotImplementedError(f"_encode not implemented for router type {self.type!r}")
