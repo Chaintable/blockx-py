@@ -26,6 +26,7 @@ import coordinator_pb2  # noqa: E402
 import coordinator_pb2_grpc  # noqa: E402
 import bundle_coordinator_pb2  # noqa: E402
 import bundle_coordinator_pb2_grpc  # noqa: E402
+import bundle_worker_pb2_grpc  # noqa: E402
 
 from blockx._grpc_client import connection  # noqa: E402
 
@@ -96,6 +97,23 @@ def _maybe_warn_waiting(cluster: str, waited_s: float,
 CLIENT_WAIT_GRACE = 30.0
 CLIENT_WAIT_CEILING = float(os.environ.get("BLOCKX_TASK_CLIENT_WAIT_CEILING", "3600"))
 
+# The proxy throttles per account, and the two throttled BlockX APIs are ReserveWorkerSlot and
+# SubmitTask (GetTaskResult / WatchTasks are deliberately left unthrottled, so a task already
+# accepted always gets its result read back). A throttled call returns RESOURCE_EXHAUSTED -- the
+# same status the backend already uses for "no slot free right now" -- and for a client both mean
+# the same thing: transient, retry.
+#
+# Reserve retries indefinitely (nothing is held yet, see reserve_worker_slot). Submit cannot do
+# that: a slot is already held by then and it has a server-side TTL, so backing off forever would
+# just burn the slot's lifetime and then fail on an expired slot. Submit therefore retries within
+# a budget; if the slot expires anyway the worker answers FAILED_PRECONDITION and submit_and_wait
+# takes a fresh slot (SUBMIT_SLOT_ROUNDS) instead of failing the task.
+SUBMIT_THROTTLE_BUDGET_S = float(os.environ.get("BLOCKX_SUBMIT_THROTTLE_BUDGET_S", "30"))
+SUBMIT_RETRY_INTERVAL_S = 0.2
+SUBMIT_RETRY_INTERVAL_MAX_S = 2.0
+# How many times submit_and_wait reserves a fresh slot after the held one turned out to be dead.
+SUBMIT_SLOT_ROUNDS = 3
+
 _TERMINAL_STATES = {"SUCCEEDED", "FAILED"}
 
 
@@ -120,13 +138,23 @@ def _to_proto_task_input(dto, task_timeout_ms: int = 0) -> "blockx_pb2.TaskInput
 
 # ---------- coordinator ----------
 
-# Two coordinators: block uses the original CoordinatorService, bundle its own
-# BundleCoordinatorService. Their request/response messages are identical and only the gRPC
-# service identity (method path) differs -- the proxy sits on a single UDS and splits requests
-# by method path between the block and bundle backend clusters (see bundle_coordinator.proto).
-# So one coordinator_channel() suffices, and picking a stub is picking a cluster. The worker side
-# is unaffected: the worker_addr returned by the bundle coordinator is already a bundle-cluster
-# pod, and later worker RPCs reach it directly via x-blockx-worker-addr.
+# Both stages are split by cluster, and both splits work the same way: the block and bundle
+# deployments expose the *same* request/response messages under *different* gRPC service
+# identities, so only the method path differs. The proxy sits on a single UDS and routes on that
+# path, which is why one coordinator_channel() / worker_channel() suffices and picking a stub is
+# picking a cluster.
+#
+#   stage        block                              bundle
+#   reserve      coordinator.v1.CoordinatorService  bundlecoordinator.v1.BundleCoordinatorService
+#   submit/wait  worker.v1.WorkerService            bundleworker.v1.BundleWorkerService
+#
+# The worker split is the newer half (blockx v1.0.34, docs/specs/2026-08-26-bundle-worker-api.md):
+# before it, both deployments served worker.v1.WorkerService and the worker stage was
+# cluster-agnostic. Each worker now registers exactly one service and does **not** fall back to
+# the other, so sending bundle traffic to worker.v1 gets UNIMPLEMENTED -- the cluster has to be
+# carried all the way down to the worker RPCs, not just to the reserve stage.
+# x-blockx-worker-addr still selects the individual pod; the method path decides which pool that
+# address belongs to.
 CLUSTER_BLOCK = "block"
 CLUSTER_BUNDLE = "bundle"
 _COORDINATOR_STUBS = {
@@ -135,6 +163,23 @@ _COORDINATOR_STUBS = {
     CLUSTER_BUNDLE: (bundle_coordinator_pb2_grpc.BundleCoordinatorServiceStub,
                      bundle_coordinator_pb2.ReserveWorkerSlotRequest),
 }
+# Only the stub differs here, not the messages: bundleworker.v1 reuses the worker.v1 messages
+# (it imports them), so every request below is still built from blockx_pb2.
+_WORKER_STUBS = {
+    CLUSTER_BLOCK: blockx_pb2_grpc.WorkerServiceStub,
+    CLUSTER_BUNDLE: bundle_worker_pb2_grpc.BundleWorkerServiceStub,
+}
+
+
+def _worker_stub(cluster: str, channel):
+    """Pick the worker stub for a cluster (see _WORKER_STUBS)."""
+    try:
+        stub_cls = _WORKER_STUBS[cluster]
+    except KeyError:
+        raise ValueError(
+            f"unknown cluster {cluster!r}; expected one of {sorted(_WORKER_STUBS)}"
+        )
+    return stub_cls(channel)
 
 
 def reserve_worker_slot(task_id: str,
@@ -201,27 +246,58 @@ def reserve_worker_slot(task_id: str,
 
 # ---------- worker ----------
 
+def is_slot_lost(err) -> bool:
+    """Whether a worker error means "this slot is gone".
+
+    blockx maps ErrInvalidSlot -- slotId not found, slot not in ALLOCATED state, slotId bound to
+    a different taskId -- to FAILED_PRECONDITION. Resubmitting on the same slot can never
+    succeed after that; only reserving a new one can.
+    """
+    return (isinstance(err, grpc.RpcError)
+            and err.code() == grpc.StatusCode.FAILED_PRECONDITION)
+
+
 def submit_task(task_input, slot_id: str,
-                rpc_timeout: float = 10.0, slot_worker_addr: str = None):
+                rpc_timeout: float = 10.0, slot_worker_addr: str = None,
+                cluster: str = CLUSTER_BLOCK, throttle_budget: float = None):
     """Submit a task to the worker via the proxy.
 
     slot_worker_addr: the slot.worker_addr returned by the coordinator (the in-cluster address of
                       the pod holding the slot), forwarded in the x-blockx-worker-addr header so
                       the proxy routes there.
+    cluster: which worker service to call (see _WORKER_STUBS).
+
+    RESOURCE_EXHAUSTED (proxy throttle, or the worker having no executable slot) is retried with
+    backoff for throttle_budget seconds -- a slot is already held, so failing the task outright on
+    a transient rejection would waste it. Everything else, including the FAILED_PRECONDITION that
+    says the slot died while queueing, propagates to the caller (submit_and_wait re-reserves).
     """
-    stub = blockx_pb2_grpc.WorkerServiceStub(connection.worker_channel())
+    stub = _worker_stub(cluster, connection.worker_channel())
     proto_task = task_input if not hasattr(task_input, "function_call_config") or \
         isinstance(task_input, blockx_pb2.TaskInput) else _to_proto_task_input(task_input)
-    return stub.SubmitTask(
-        blockx_pb2.SubmitTaskRequest(task=proto_task, slot_id=slot_id),
-        timeout=rpc_timeout,
-        metadata=connection.worker_route_metadata(slot_worker_addr),
-    )
+    req = blockx_pb2.SubmitTaskRequest(task=proto_task, slot_id=slot_id)
+    budget = SUBMIT_THROTTLE_BUDGET_S if throttle_budget is None else throttle_budget
+    deadline = time.monotonic() + budget
+    interval = SUBMIT_RETRY_INTERVAL_S
+    while True:
+        try:
+            return stub.SubmitTask(
+                req,
+                timeout=rpc_timeout,
+                metadata=connection.worker_route_metadata(slot_worker_addr),
+            )
+        except grpc.RpcError as e:
+            if (e.code() != grpc.StatusCode.RESOURCE_EXHAUSTED
+                    or time.monotonic() >= deadline):
+                raise
+        time.sleep(interval)
+        interval = min(interval * 2, SUBMIT_RETRY_INTERVAL_MAX_S)
 
 
 def get_task_result(task_id: str,
-                    rpc_timeout: float = 5.0, slot_worker_addr: str = None):
-    stub = blockx_pb2_grpc.WorkerServiceStub(connection.worker_channel())
+                    rpc_timeout: float = 5.0, slot_worker_addr: str = None,
+                    cluster: str = CLUSTER_BLOCK):
+    stub = _worker_stub(cluster, connection.worker_channel())
     return stub.GetTaskResult(
         blockx_pb2.GetTaskResultRequest(task_id=task_id),
         timeout=rpc_timeout,
@@ -229,8 +305,9 @@ def get_task_result(task_id: str,
     )
 
 
-def watch_tasks(task_ids, rpc_timeout: float = None, slot_worker_addr: str = None):
-    stub = blockx_pb2_grpc.WorkerServiceStub(connection.worker_channel())
+def watch_tasks(task_ids, rpc_timeout: float = None, slot_worker_addr: str = None,
+                cluster: str = CLUSTER_BLOCK):
+    stub = _worker_stub(cluster, connection.worker_channel())
     req = blockx_pb2.WatchTasksRequest(task_ids=list(task_ids))
     return stub.WatchTasks(
         req, timeout=rpc_timeout,
@@ -255,8 +332,9 @@ def submit_and_wait(task_input,
     enforced by the worker; None/<=0 uses the worker default. The client wait is derived from it
     (see CLIENT_WAIT_*) and not exposed separately.
 
-    cluster: which coordinator to reserve the slot from (CLUSTER_BLOCK / CLUSTER_BUNDLE); it only
-    affects ReserveWorkerSlot, while the worker stage still routes by slot.worker_addr.
+    cluster: which backend cluster runs the task (CLUSTER_BLOCK / CLUSTER_BUNDLE). It selects the
+    coordinator service for ReserveWorkerSlot *and* the worker service for the submit/wait stage;
+    within that cluster, slot.worker_addr still selects the individual pod.
     """
     task_id = task_input.task_id
 
@@ -265,30 +343,41 @@ def submit_and_wait(task_input,
     # Client wait fallback: T+grace when there is an execution limit, else the ceiling (see the constants).
     client_wait = (timeout + CLIENT_WAIT_GRACE) if timeout and timeout > 0 else CLIENT_WAIT_CEILING
 
-    # Reserving a slot is control-plane overhead, so it keeps its own DEFAULT_RESERVE_TIMEOUT
-    # rather than reusing the execution limit.
-    slot = reserve_worker_slot(task_id, cluster=cluster)
-    if not slot.worker_addr:
-        raise RuntimeError(
-            f"coordinator returned empty worker_addr for slot {slot.slot_id}, "
-            f"task {task_id}; cannot route worker RPCs to the correct pod"
-        )
-    slot_id = slot.slot_id
-    # slot.worker_addr is the in-cluster address of the pod holding the slot; it is forwarded to
-    # the proxy in the x-blockx-worker-addr header so the proxy connects to that pod directly
-    # (an ELB round-robin to another pod would trigger FAILED_PRECONDITION "slot not in
-    # ALLOCATED state").
-    slot_worker_addr = slot.worker_addr
-
     proto_task = _to_proto_task_input(task_input, task_timeout_ms=task_timeout_ms)
-    submit_task(proto_task, slot_id, slot_worker_addr=slot_worker_addr)
+
+    # Reserve -> submit, retried as a pair: a slot can die between the two stages (its TTL runs
+    # server-side and SubmitTask may have spent time queueing behind the proxy throttle), and the
+    # only cure for a dead slot is a fresh one.
+    for round_no in range(SUBMIT_SLOT_ROUNDS):
+        # Reserving a slot is control-plane overhead, so it keeps its own DEFAULT_RESERVE_TIMEOUT
+        # rather than reusing the execution limit.
+        slot = reserve_worker_slot(task_id, cluster=cluster)
+        if not slot.worker_addr:
+            raise RuntimeError(
+                f"coordinator returned empty worker_addr for slot {slot.slot_id}, "
+                f"task {task_id}; cannot route worker RPCs to the correct pod"
+            )
+        slot_id = slot.slot_id
+        # slot.worker_addr is the in-cluster address of the pod holding the slot; it is forwarded
+        # to the proxy in the x-blockx-worker-addr header so the proxy connects to that pod
+        # directly (an ELB round-robin to another pod would trigger FAILED_PRECONDITION "slot not
+        # in ALLOCATED state").
+        slot_worker_addr = slot.worker_addr
+        try:
+            submit_task(proto_task, slot_id, slot_worker_addr=slot_worker_addr,
+                        cluster=cluster)
+            break
+        except grpc.RpcError as e:
+            if not is_slot_lost(e) or round_no == SUBMIT_SLOT_ROUNDS - 1:
+                raise
 
     deadline = time.monotonic() + client_wait
 
     if use_watch:
         try:
             for upd in watch_tasks([task_id], rpc_timeout=client_wait,
-                                    slot_worker_addr=slot_worker_addr):
+                                    slot_worker_addr=slot_worker_addr,
+                                    cluster=cluster):
                 if upd.error:
                     raise RuntimeError(f"task {task_id} unknown to worker: {upd.error}")
                 if upd.is_terminal or upd.state in _TERMINAL_STATES:
@@ -300,7 +389,8 @@ def submit_and_wait(task_input,
             pass
 
     while True:
-        resp = get_task_result(task_id, slot_worker_addr=slot_worker_addr)
+        resp = get_task_result(task_id, slot_worker_addr=slot_worker_addr,
+                               cluster=cluster)
         state = getattr(resp, "state", "")
         if resp.HasField("result") or state in _TERMINAL_STATES:
             return resp

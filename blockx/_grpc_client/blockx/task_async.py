@@ -28,15 +28,34 @@ from blockx._grpc_client.blockx.task import (  # reuse the sync definitions, do 
     DEFAULT_RESERVE_RETRY_INTERVAL,
     DEFAULT_RESERVE_TIMEOUT,
     DEFAULT_TTL_MS,
+    SUBMIT_RETRY_INTERVAL_MAX_S,
+    SUBMIT_RETRY_INTERVAL_S,
+    SUBMIT_SLOT_ROUNDS,
+    SUBMIT_THROTTLE_BUDGET_S,
     _COORDINATOR_STUBS,
     _TERMINAL_STATES,
     _adapt_update_to_get_result,
     _maybe_warn_waiting,
     _to_proto_task_input,
+    _worker_stub,
+    is_slot_lost,
 )
 
 import blockx_pb2          # noqa: E402  (task.py already injected the pb2 path)
-import blockx_pb2_grpc     # noqa: E402
+
+
+class _SlotLost(Exception):
+    """Raised when SubmitTask rejected the slot (see is_slot_lost), so the caller can tell that
+    apart from anything the wait stage may raise.
+
+    It only ever wraps a submit that did **not** land: taking a fresh slot and submitting the
+    same task_id again is safe precisely because the task was never accepted. Once submit
+    succeeds, a slot problem can no longer trigger a resubmit.
+    """
+
+    def __init__(self, cause: grpc.RpcError):
+        self.cause = cause
+        super().__init__(str(cause))
 
 
 class _NullGate:
@@ -121,20 +140,40 @@ async def reserve_slot(task_id: str,
 # ---------- worker ----------
 
 async def submit_task(task_input, slot_id: str,
-                      rpc_timeout: float = 10.0, slot_worker_addr: str = None):
+                      rpc_timeout: float = 10.0, slot_worker_addr: str = None,
+                      cluster: str = CLUSTER_BLOCK, throttle_budget: float = None):
     """Submit a task to the worker via the proxy (slot_worker_addr goes in a header so the proxy
-    routes to that pod)."""
-    stub = blockx_pb2_grpc.WorkerServiceStub(connection.worker_channel_async())
-    return await stub.SubmitTask(
-        blockx_pb2.SubmitTaskRequest(task=task_input, slot_id=slot_id),
-        timeout=rpc_timeout,
-        metadata=connection.worker_route_metadata(slot_worker_addr),
-    )
+    routes to that pod).
+
+    cluster picks the worker service; RESOURCE_EXHAUSTED is retried within throttle_budget, same
+    contract as the sync submit_task (see its docstring for why submit retries but reserve does
+    not).
+    """
+    stub = _worker_stub(cluster, connection.worker_channel_async())
+    req = blockx_pb2.SubmitTaskRequest(task=task_input, slot_id=slot_id)
+    budget = SUBMIT_THROTTLE_BUDGET_S if throttle_budget is None else throttle_budget
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + budget
+    interval = SUBMIT_RETRY_INTERVAL_S
+    while True:
+        try:
+            return await stub.SubmitTask(
+                req,
+                timeout=rpc_timeout,
+                metadata=connection.worker_route_metadata(slot_worker_addr),
+            )
+        except grpc.RpcError as e:
+            if (e.code() != grpc.StatusCode.RESOURCE_EXHAUSTED
+                    or loop.time() >= deadline):
+                raise
+        await asyncio.sleep(interval)
+        interval = min(interval * 2, SUBMIT_RETRY_INTERVAL_MAX_S)
 
 
 async def get_task_result(task_id: str,
-                          rpc_timeout: float = 5.0, slot_worker_addr: str = None):
-    stub = blockx_pb2_grpc.WorkerServiceStub(connection.worker_channel_async())
+                          rpc_timeout: float = 5.0, slot_worker_addr: str = None,
+                          cluster: str = CLUSTER_BLOCK):
+    stub = _worker_stub(cluster, connection.worker_channel_async())
     return await stub.GetTaskResult(
         blockx_pb2.GetTaskResultRequest(task_id=task_id),
         timeout=rpc_timeout,
@@ -142,9 +181,10 @@ async def get_task_result(task_id: str,
     )
 
 
-def watch_tasks(task_ids, rpc_timeout: float = None, slot_worker_addr: str = None):
+def watch_tasks(task_ids, rpc_timeout: float = None, slot_worker_addr: str = None,
+                cluster: str = CLUSTER_BLOCK):
     """Return the server-streaming call (consume it with `async for`; the caller cancels it)."""
-    stub = blockx_pb2_grpc.WorkerServiceStub(connection.worker_channel_async())
+    stub = _worker_stub(cluster, connection.worker_channel_async())
     return stub.WatchTasks(
         blockx_pb2.WatchTasksRequest(task_ids=list(task_ids)),
         timeout=rpc_timeout,
@@ -157,13 +197,19 @@ def watch_tasks(task_ids, rpc_timeout: float = None, slot_worker_addr: str = Non
 async def run_on_slot(task_input, slot,
                       poll_interval: float = DEFAULT_POLL_INTERVAL,
                       timeout: float = None,
-                      use_watch: bool = True):
+                      use_watch: bool = True,
+                      cluster: str = CLUSTER_BLOCK):
     """The two stages after a slot has been won: SubmitTask -> WatchTasks (falling back to
     polling if the stream breaks).
 
     timeout: how long the task may run on the worker (seconds) -> TaskInput.task_timeout_ms,
     enforced by the worker; None/<=0 uses the worker default. The client's own wait ceiling is
     derived from it (see CLIENT_WAIT_* in task.py).
+
+    cluster: which worker service the RPCs go to; must be the cluster the slot came from.
+
+    Raises _SlotLost when the submit was rejected because the slot is gone -- submit_and_wait
+    turns that into "reserve another slot and try again".
     """
     task_id = task_input.task_id
     if not slot.worker_addr:
@@ -177,13 +223,20 @@ async def run_on_slot(task_input, slot,
     client_wait = (timeout + CLIENT_WAIT_GRACE) if timeout and timeout > 0 else CLIENT_WAIT_CEILING
 
     proto_task = _to_proto_task_input(task_input, task_timeout_ms=task_timeout_ms)
-    await submit_task(proto_task, slot.slot_id, slot_worker_addr=slot_worker_addr)
+    try:
+        await submit_task(proto_task, slot.slot_id, slot_worker_addr=slot_worker_addr,
+                          cluster=cluster)
+    except grpc.RpcError as e:
+        if is_slot_lost(e):
+            raise _SlotLost(e)
+        raise
 
     deadline = asyncio.get_running_loop().time() + client_wait
 
     if use_watch:
         call = watch_tasks([task_id], rpc_timeout=client_wait,
-                           slot_worker_addr=slot_worker_addr)
+                           slot_worker_addr=slot_worker_addr,
+                           cluster=cluster)
         try:
             async for upd in call:
                 if upd.error:
@@ -200,7 +253,8 @@ async def run_on_slot(task_input, slot,
                             # the coroutine model nobody cleans up for us)
 
     while True:
-        resp = await get_task_result(task_id, slot_worker_addr=slot_worker_addr)
+        resp = await get_task_result(task_id, slot_worker_addr=slot_worker_addr,
+                                     cluster=cluster)
         state = getattr(resp, "state", "")
         if resp.HasField("result") or state in _TERMINAL_STATES:
             return resp
@@ -228,8 +282,18 @@ async def submit_and_wait(task_input,
           in-flight count naturally equals "the number of slots the backend can hand out now".
     """
     gate = gate if gate is not None else NULL_GATE
-    async with gate.reserving():
-        slot = await reserve_slot(task_input.task_id, cluster=cluster)
-    async with gate.running():
-        return await run_on_slot(task_input, slot, poll_interval=poll_interval,
-                                 timeout=timeout, use_watch=use_watch)
+    # Reserve -> submit is retried as a pair: a slot can expire before the submit lands (its TTL
+    # runs server-side, and the submit may have queued behind the proxy throttle), and only a
+    # fresh slot fixes that. Re-reserving goes through the gate again, so the in-flight accounting
+    # stays honest.
+    for round_no in range(SUBMIT_SLOT_ROUNDS):
+        async with gate.reserving():
+            slot = await reserve_slot(task_input.task_id, cluster=cluster)
+        try:
+            async with gate.running():
+                return await run_on_slot(task_input, slot, poll_interval=poll_interval,
+                                         timeout=timeout, use_watch=use_watch,
+                                         cluster=cluster)
+        except _SlotLost as e:
+            if round_no == SUBMIT_SLOT_ROUNDS - 1:
+                raise e.cause

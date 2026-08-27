@@ -86,18 +86,20 @@ def reserve_worker_slot(task_id: str, **_):
     )
 
 
-def submit_task(task_input, slot_id: str, slot_worker_addr: str = None):
+# The real functions also take `cluster` (which worker service to call); the mock has no
+# services to tell apart, so it accepts and ignores it -- same as reserve_worker_slot above.
+def submit_task(task_input, slot_id: str, slot_worker_addr: str = None, **_):
     _submitted.append(task_input)
     return MockSubmitResponse(state="ACCEPTED")
 
 
-def get_task_result(task_id: str, slot_worker_addr: str = None):
+def get_task_result(task_id: str, slot_worker_addr: str = None, **_):
     if _next_results:
         return _next_results.pop(0)
     return MockGetTaskResultResponse(task_id=task_id)
 
 
-def watch_tasks(task_ids, rpc_timeout=None, slot_worker_addr: str = None):
+def watch_tasks(task_ids, rpc_timeout=None, slot_worker_addr: str = None, **_):
     return iter([])
 
 

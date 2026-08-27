@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package bundleworker.v1;
+
+option go_package = "blockx/api/grpc/bundleworker/bundleworkerpb";
+
+// Upstream this file imports "api/grpc/worker/worker.proto"; here the worker.v1
+// messages live in blockx.proto (this repo keeps every proto flat in one dir,
+// see the Makefile's -I), so only the import path differs from blockx's copy.
+import "blockx.proto";
+
+// BundleWorkerService exposes the bundle deployment's Worker RPCs under a
+// distinct gRPC service identity so proxies can route bundle traffic by
+// method path. The request and response messages are shared with WorkerService
+// because both deployments currently have the same task and lifecycle wire
+// semantics.
+service BundleWorkerService {
+  rpc RequestTaskSlot(worker.v1.RequestTaskSlotRequest) returns (worker.v1.RequestTaskSlotResponse);
+  rpc SubmitTask(worker.v1.SubmitTaskRequest) returns (worker.v1.SubmitTaskResponse);
+  rpc GetTaskResult(worker.v1.GetTaskResultRequest) returns (worker.v1.GetTaskResultResponse);
+
+  // WatchTasks has the same subscription and running-credential semantics as
+  // worker.v1.WorkerService.WatchTasks; only the service identity differs.
+  rpc WatchTasks(worker.v1.WatchTasksRequest) returns (stream worker.v1.TaskUpdate);
+}

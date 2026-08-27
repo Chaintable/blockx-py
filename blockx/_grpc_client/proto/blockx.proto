@@ -26,12 +26,15 @@ service WorkerService {
   rpc SubmitTask(SubmitTaskRequest) returns (SubmitTaskResponse);
   rpc GetTaskResult(GetTaskResultRequest) returns (GetTaskResultResponse);
 
-  // WatchTasks is a server-streaming subscription: the client sends one
-  // request listing the taskIds to watch; the server first emits one
-  // TaskUpdate per requested taskId carrying the current snapshot, and then
-  // pushes one terminal TaskUpdate per task as it converges.  The stream
-  // closes when every requested task has produced its terminal update or the
-  // client cancels the RPC.
+  // WatchTasks is both a server-streaming subscription and the running
+  // credential for each non-terminal task in the request. The server first
+  // emits one TaskUpdate per requested taskId carrying the current snapshot,
+  // then pushes one terminal TaskUpdate per task as it converges. A running
+  // task continues while at least one WatchTasks stream remains attached;
+  // after the last stream detaches, the worker starts its configured
+  // watch-disconnect grace and fails the task with WATCH_DISCONNECTED if no
+  // stream reconnects. The stream closes after every requested task produces
+  // a terminal update or the client cancels the RPC.
   rpc WatchTasks(WatchTasksRequest) returns (stream TaskUpdate);
 }
 
@@ -45,6 +48,11 @@ message RequestTaskSlotRequest {
 message RequestTaskSlotResponse {
   string slot_id = 1;
   string state   = 2; // TaskState value
+  // Worker-process-local monotonic allocation sequence covering this slot's
+  // allocation. A heartbeat whose allocSeq is >= this value was derived after
+  // the allocation, so its occupancy gauges already include it. 0 = unknown
+  // (legacy worker); the coordinator then falls back to slot-TTL retirement.
+  uint64 alloc_seq = 3;
 }
 
 // ── SubmitTask ──────────────────────────────────────────────────────────────
