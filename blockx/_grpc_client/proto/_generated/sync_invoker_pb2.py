@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x12sync_invoker.proto\x12\x0esyncinvoker.v1\"\x9d\x01\n\rInvokeRequest\x12\x15\n\x0b\x66unction_id\x18\x01 \x01(\tH\x00\x12\x35\n\rinline_source\x18\x02 \x01(\x0b\x32\x1c.syncinvoker.v1.InlineSourceH\x00\x12\x11\n\targs_json\x18\x03 \x01(\x0c\x12\x18\n\x10\x64\x65\x61\x64line_unix_ms\x18\x04 \x01(\x03\x42\x11\n\x0f\x66unction_source\"\xa7\x01\n\x0eInvokeResponse\x12\x0f\n\x07\x63\x61ll_id\x18\x01 \x01(\t\x12\x0f\n\x07success\x18\x02 \x01(\x08\x12\x13\n\x0bresult_json\x18\x03 \x01(\x0c\x12(\n\x07\x66\x61ilure\x18\x04 \x01(\x0b\x32\x17.syncinvoker.v1.Failure\x12\x1d\n\x15\x65xecution_duration_ms\x18\x05 \x01(\x03\x12\x15\n\rqueue_wait_ms\x18\x06 \x01(\x03\"#\n\x0cInlineSource\x12\x13\n\x0bsource_code\x18\x01 \x01(\t\"X\n\x07\x46\x61ilure\x12)\n\x04\x63ode\x18\x01 \x01(\x0e\x32\x1b.syncinvoker.v1.FailureCode\x12\x0f\n\x07message\x18\x02 \x01(\t\x12\x11\n\tretryable\x18\x03 \x01(\x08*\xca\x01\n\x0b\x46\x61ilureCode\x12\x1c\n\x18\x46\x41ILURE_CODE_UNSPECIFIED\x10\x00\x12!\n\x1d\x46\x41ILURE_CODE_CODE_LOAD_FAILED\x10\x01\x12\x1c\n\x18\x46\x41ILURE_CODE_CALL_FAILED\x10\x02\x12\x1a\n\x16\x46\x41ILURE_CODE_TIMED_OUT\x10\x03\x12 \n\x1c\x46\x41ILURE_CODE_IO_PROXY_FAILED\x10\x04\x12\x1e\n\x1a\x46\x41ILURE_CODE_EXECUTOR_LOST\x10\x05\x32]\n\x12SyncInvokerService\x12G\n\x06Invoke\x12\x1d.syncinvoker.v1.InvokeRequest\x1a\x1e.syncinvoker.v1.InvokeResponseB+Z)blockx/api/grpc/syncinvoker/syncinvokerpbb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x12sync_invoker.proto\x12\x0esyncinvoker.v1\"\x9d\x01\n\rInvokeRequest\x12\x15\n\x0b\x66unction_id\x18\x01 \x01(\tH\x00\x12\x35\n\rinline_source\x18\x02 \x01(\x0b\x32\x1c.syncinvoker.v1.InlineSourceH\x00\x12\x11\n\targs_json\x18\x03 \x01(\x0c\x12\x18\n\x10\x64\x65\x61\x64line_unix_ms\x18\x04 \x01(\x03\x42\x11\n\x0f\x66unction_source\"\xa7\x01\n\x0eInvokeResponse\x12\x0f\n\x07\x63\x61ll_id\x18\x01 \x01(\t\x12\x0f\n\x07success\x18\x02 \x01(\x08\x12\x13\n\x0bresult_json\x18\x03 \x01(\x0c\x12(\n\x07\x66\x61ilure\x18\x04 \x01(\x0b\x32\x17.syncinvoker.v1.Failure\x12\x1d\n\x15\x65xecution_duration_ms\x18\x05 \x01(\x03\x12\x15\n\rqueue_wait_ms\x18\x06 \x01(\x03\"\xa2\x01\n\x12\x44\x65\x62ugInvokeRequest\x12\x15\n\x0b\x66unction_id\x18\x01 \x01(\tH\x00\x12\x35\n\rinline_source\x18\x02 \x01(\x0b\x32\x1c.syncinvoker.v1.InlineSourceH\x00\x12\x11\n\targs_json\x18\x03 \x01(\x0c\x12\x18\n\x10\x64\x65\x61\x64line_unix_ms\x18\x04 \x01(\x03\x42\x11\n\x0f\x66unction_source\"\xdf\x01\n\x13\x44\x65\x62ugInvokeResponse\x12\x0f\n\x07\x63\x61ll_id\x18\x01 \x01(\t\x12\x0f\n\x07success\x18\x02 \x01(\x08\x12\x13\n\x0bresult_json\x18\x03 \x01(\x0c\x12(\n\x07\x66\x61ilure\x18\x04 \x01(\x0b\x32\x17.syncinvoker.v1.Failure\x12\x1d\n\x15\x65xecution_duration_ms\x18\x05 \x01(\x03\x12\x15\n\rqueue_wait_ms\x18\x06 \x01(\x03\x12\x31\n\x0c\x64\x65\x62ug_output\x18\x07 \x01(\x0b\x32\x1b.syncinvoker.v1.DebugOutput\"#\n\x0cInlineSource\x12\x13\n\x0bsource_code\x18\x01 \x01(\t\"\x87\x01\n\x07\x46\x61ilure\x12)\n\x04\x63ode\x18\x01 \x01(\x0e\x32\x1b.syncinvoker.v1.FailureCode\x12\x0f\n\x07message\x18\x02 \x01(\t\x12\x11\n\tretryable\x18\x03 \x01(\x08\x12-\n\x06origin\x18\x04 \x01(\x0e\x32\x1d.syncinvoker.v1.FailureOrigin\"\x87\x01\n\x0b\x44\x65\x62ugOutput\x12\x1a\n\x12stdout_stderr_tail\x18\x01 \x01(\x0c\x12\x11\n\ttruncated\x18\x02 \x01(\x08\x12\x1b\n\x13original_size_bytes\x18\x03 \x01(\x04\x12\x13\n\x0b\x65rror_stack\x18\x04 \x01(\t\x12\x17\n\x0flocal_vars_json\x18\x05 \x01(\t\"&\n\x0fPrecheckRequest\x12\x13\n\x0bsource_code\x18\x01 \x01(\t\"P\n\x10PrecheckResponse\x12\x0c\n\x04pass\x18\x01 \x01(\x08\x12.\n\x08\x66indings\x18\x02 \x03(\x0b\x32\x1c.syncinvoker.v1.AuditFinding\"H\n\x0c\x41uditFinding\x12\x0c\n\x04\x63ode\x18\x01 \x01(\t\x12\x0c\n\x04line\x18\x02 \x01(\x05\x12\x0b\n\x03\x63ol\x18\x03 \x01(\x05\x12\x0f\n\x07message\x18\x04 \x01(\t*\xf8\x01\n\x0b\x46\x61ilureCode\x12\x1c\n\x18\x46\x41ILURE_CODE_UNSPECIFIED\x10\x00\x12!\n\x1d\x46\x41ILURE_CODE_CODE_LOAD_FAILED\x10\x01\x12\x1c\n\x18\x46\x41ILURE_CODE_CALL_FAILED\x10\x02\x12\x1a\n\x16\x46\x41ILURE_CODE_TIMED_OUT\x10\x03\x12 \n\x1c\x46\x41ILURE_CODE_IO_PROXY_FAILED\x10\x04\x12\x1e\n\x1a\x46\x41ILURE_CODE_EXECUTOR_LOST\x10\x05\x12,\n(FAILURE_CODE_EXECUTOR_CAPACITY_EXHAUSTED\x10\x06*\x9c\x01\n\rFailureOrigin\x12\x1e\n\x1a\x46\x41ILURE_ORIGIN_UNSPECIFIED\x10\x00\x12\x17\n\x13\x46\x41ILURE_ORIGIN_USER\x10\x01\x12\x19\n\x15\x46\x41ILURE_ORIGIN_SYSTEM\x10\x02\x12\x1b\n\x17\x46\x41ILURE_ORIGIN_CAPACITY\x10\x03\x12\x1a\n\x16\x46\x41ILURE_ORIGIN_UNKNOWN\x10\x04\x32\x84\x02\n\x12SyncInvokerService\x12G\n\x06Invoke\x12\x1d.syncinvoker.v1.InvokeRequest\x1a\x1e.syncinvoker.v1.InvokeResponse\x12V\n\x0b\x44\x65\x62ugInvoke\x12\".syncinvoker.v1.DebugInvokeRequest\x1a#.syncinvoker.v1.DebugInvokeResponse\x12M\n\x08Precheck\x12\x1f.syncinvoker.v1.PrecheckRequest\x1a .syncinvoker.v1.PrecheckResponseB+Z)blockx/api/grpc/syncinvoker/syncinvokerpbb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -32,16 +32,30 @@ _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'sync_invoker_pb2', _globals
 if not _descriptor._USE_C_DESCRIPTORS:
   _globals['DESCRIPTOR']._loaded_options = None
   _globals['DESCRIPTOR']._serialized_options = b'Z)blockx/api/grpc/syncinvoker/syncinvokerpb'
-  _globals['_FAILURECODE']._serialized_start=496
-  _globals['_FAILURECODE']._serialized_end=698
+  _globals['_FAILURECODE']._serialized_start=1269
+  _globals['_FAILURECODE']._serialized_end=1517
+  _globals['_FAILUREORIGIN']._serialized_start=1520
+  _globals['_FAILUREORIGIN']._serialized_end=1676
   _globals['_INVOKEREQUEST']._serialized_start=39
   _globals['_INVOKEREQUEST']._serialized_end=196
   _globals['_INVOKERESPONSE']._serialized_start=199
   _globals['_INVOKERESPONSE']._serialized_end=366
-  _globals['_INLINESOURCE']._serialized_start=368
-  _globals['_INLINESOURCE']._serialized_end=403
-  _globals['_FAILURE']._serialized_start=405
-  _globals['_FAILURE']._serialized_end=493
-  _globals['_SYNCINVOKERSERVICE']._serialized_start=700
-  _globals['_SYNCINVOKERSERVICE']._serialized_end=793
+  _globals['_DEBUGINVOKEREQUEST']._serialized_start=369
+  _globals['_DEBUGINVOKEREQUEST']._serialized_end=531
+  _globals['_DEBUGINVOKERESPONSE']._serialized_start=534
+  _globals['_DEBUGINVOKERESPONSE']._serialized_end=757
+  _globals['_INLINESOURCE']._serialized_start=759
+  _globals['_INLINESOURCE']._serialized_end=794
+  _globals['_FAILURE']._serialized_start=797
+  _globals['_FAILURE']._serialized_end=932
+  _globals['_DEBUGOUTPUT']._serialized_start=935
+  _globals['_DEBUGOUTPUT']._serialized_end=1070
+  _globals['_PRECHECKREQUEST']._serialized_start=1072
+  _globals['_PRECHECKREQUEST']._serialized_end=1110
+  _globals['_PRECHECKRESPONSE']._serialized_start=1112
+  _globals['_PRECHECKRESPONSE']._serialized_end=1192
+  _globals['_AUDITFINDING']._serialized_start=1194
+  _globals['_AUDITFINDING']._serialized_end=1266
+  _globals['_SYNCINVOKERSERVICE']._serialized_start=1679
+  _globals['_SYNCINVOKERSERVICE']._serialized_end=1939
 # @@protoc_insertion_point(module_scope)

@@ -45,6 +45,18 @@ def failure_code_name(code) -> str:
         return str(code)
 
 
+def failure_origin_name(origin) -> str:
+    """Failure.origin enum value -> name (FAILURE_ORIGIN_USER / _SYSTEM / _CAPACITY / _UNKNOWN);
+    empty string for UNSPECIFIED, which is what an older sync-invoker that never sets the field
+    decodes to."""
+    try:
+        if not origin:
+            return ""
+        return sync_invoker_pb2.FailureOrigin.Name(origin)
+    except Exception:  # noqa: BLE001
+        return str(origin)
+
+
 def call_id_from_rpc_error(err) -> str:
     """Pull the call_id out of an admission-layer RpcError's trailing metadata (empty string
     when absent)."""

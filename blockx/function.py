@@ -76,14 +76,20 @@ class FunctionInvokeError(Exception):
     Same feel as the old SDK's FunctionCallError: a caller either gets the return value or an
     exception. Do not infer control flow from the message text -- branch on the code /
     retryable fields instead (see sync_invoker.md §4.3).
+
+    origin says who the failure belongs to (FAILURE_ORIGIN_USER = the function's own code,
+    _SYSTEM = blockx, _CAPACITY = no room to run it right now, _UNKNOWN). It is empty against a
+    sync-invoker old enough not to set the field, and empty for admission-layer failures, which
+    carry a gRPC status instead.
     """
 
     def __init__(self, code: str, message: str, retryable: bool = False,
-                 call_id: str = ""):
+                 call_id: str = "", origin: str = ""):
         self.code = code
         self.message = message
         self.retryable = retryable
         self.call_id = call_id
+        self.origin = origin
         suffix = f" (call_id={call_id})" if call_id else ""
         super().__init__(f"[{code}] {message}{suffix}")
 
@@ -182,5 +188,6 @@ def call(function_id: str, *args, timeout: float = _DEFAULT_TIMEOUT) -> Any:
             message=resp.failure.message,
             retryable=resp.failure.retryable,
             call_id=resp.call_id,
+            origin=sync_invoker.failure_origin_name(resp.failure.origin),
         )
     return _decode_result(resp.result_json)
