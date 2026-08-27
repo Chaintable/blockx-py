@@ -33,17 +33,23 @@ def reserve_worker_slot(task_id, **kwargs):
     return _task().reserve_worker_slot(task_id, **kwargs)
 
 
-def submit_task(task_input, slot_id, slot_worker_addr=None):
-    return _task().submit_task(task_input, slot_id, slot_worker_addr=slot_worker_addr)
+# cluster picks the worker service (block -> worker.v1, bundle -> bundleworker.v1) and must match
+# the cluster the slot was reserved from; None keeps the callee's default (block).
+def submit_task(task_input, slot_id, slot_worker_addr=None, cluster=None):
+    kwargs = {} if cluster is None else {"cluster": cluster}
+    return _task().submit_task(task_input, slot_id, slot_worker_addr=slot_worker_addr,
+                               **kwargs)
 
 
-def get_task_result(task_id, slot_worker_addr=None):
-    return _task().get_task_result(task_id, slot_worker_addr=slot_worker_addr)
+def get_task_result(task_id, slot_worker_addr=None, cluster=None):
+    kwargs = {} if cluster is None else {"cluster": cluster}
+    return _task().get_task_result(task_id, slot_worker_addr=slot_worker_addr, **kwargs)
 
 
-def watch_tasks(task_ids, rpc_timeout=None, slot_worker_addr=None):
+def watch_tasks(task_ids, rpc_timeout=None, slot_worker_addr=None, cluster=None):
+    kwargs = {} if cluster is None else {"cluster": cluster}
     return _task().watch_tasks(task_ids, rpc_timeout=rpc_timeout,
-                                slot_worker_addr=slot_worker_addr)
+                                slot_worker_addr=slot_worker_addr, **kwargs)
 
 
 def submit_and_wait(task_input, poll_interval=None, timeout=None, ttl_ms=None,

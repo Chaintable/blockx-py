@@ -14,6 +14,17 @@ Client
   ├─ WorkerService.RequestTaskSlot(task_id, ttl_ms)
   ├─ WorkerService.SubmitTask(task, slot_id)
   └─ WorkerService.WatchTasks([task_id])  或  GetTaskResult(task_id) 轮询
+两套集群，两套 service identity
+上面写的是 block 集群。bundle 集群（回填）用的是同样的消息、不同的服务名，proxy 按
+gRPC method path 转发，不做 fallback —— 发错服务名直接 UNIMPLEMENTED：
+
+  阶段        block                              bundle
+  抢 slot     coordinator.v1.CoordinatorService  bundlecoordinator.v1.BundleCoordinatorService
+  提交/等待   worker.v1.WorkerService            bundleworker.v1.BundleWorkerService
+
+worker 侧的拆分是 blockx v1.0.34 才有的（在此之前两个集群都用 worker.v1.WorkerService）。
+x-blockx-worker-addr 仍然只负责在集群内选中具体 pod，method path 决定这个地址属于哪个池。
+
 任务状态流转
 PENDING → QUEUED → RUNNING → SUCCEEDED
                            ↘ FAILED
