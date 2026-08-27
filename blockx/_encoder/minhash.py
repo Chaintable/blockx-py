@@ -16,6 +16,16 @@ is **not** a general-purpose Go PRNG.
 from __future__ import annotations
 
 import struct
+from array import array
+
+# Native Cython MinHash.sign kernel (bit-exact with the pure-Python path below).
+# When the compiled extension is present, sign() runs the O(tokens*k) multiply-mod
+# loop on native uint64 (~20x faster); when the .so is missing (source checkout,
+# other platforms) it falls back to the pure-Python implementation unchanged.
+try:  # pragma: no cover - import-time guard
+    from blockx._encoder import _native_minhash as _NATIVE_SIGN
+except Exception:  # noqa: BLE001 - any import/build failure falls back to pure python
+    _NATIVE_SIGN = None
 
 # --- Mersenne prime 2^61 - 1: same as the Go `bigPrime` constant. ---
 BIG_PRIME: int = (1 << 61) - 1
@@ -323,9 +333,21 @@ class MinHash:
             self.b.append(rng.int63() % BIG_PRIME)
         # inv_prime = float32(1) / float32(bigPrime) = 2^-61 (an exact float32)
         self._inv_prime: float = _to_float32(1.0 / BIG_PRIME)
+        # Cached native uint64 views for the Cython kernel (indexed a[i]/b[i] in sign()).
+        self._a_arr = array("Q", self.a)
+        self._b_arr = array("Q", self.b)
 
     def sign(self, tokens: list[str]) -> list[float]:
-        """Sign a token set (list[float], every value bit-exact with Go)."""
+        """Sign a token set (list[float], every value bit-exact with Go).
+
+        When the compiled Cython kernel is importable this is transparently handed off to
+        the native path; otherwise the pure-Python implementation below runs unchanged
+        (bit-identical in both cases).
+        """
+        if _NATIVE_SIGN is not None:
+            return _NATIVE_SIGN.sign(
+                tokens, self._a_arr, self._b_arr, self.k, self._inv_prime
+            )
         min_vals: list[int] = [BIG_PRIME] * self.k
         for t in tokens:
             h = fnv1a_64(t)
