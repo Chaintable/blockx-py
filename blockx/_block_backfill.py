@@ -21,7 +21,7 @@ import asyncio
 from contextlib import closing
 
 from blockx._async_engine import map_submit
-from blockx._backfill import _written_rows
+from blockx._backfill import _abort_if_throttled, _written_rows
 from blockx._call_config import BlockTableCallConfig
 from blockx._task import TaskBuilder
 
@@ -79,6 +79,7 @@ def _run_one_block(triple, trigger_sources, make_handler, retry, timeout):
                 return (height, True, None, "", written)
             last_code, last_msg = code, msg
         except Exception as e:  # noqa: BLE001 -- any exception counts as a failure, keep retrying
+            _abort_if_throttled(e, f"block {height}")
             last_code = f"EXC:{type(e).__name__}"
             last_msg = str(e)
     return (height, False, last_code, last_msg, 0)
@@ -99,6 +100,7 @@ async def _run_one_block_async(triple, trigger_sources, make_handler, retry, tim
         except asyncio.CancelledError:   # a whole-run abort must not be retried as "this block failed"
             raise
         except Exception as e:  # noqa: BLE001 -- any exception counts as a failure, keep retrying
+            _abort_if_throttled(e, f"block {height}")
             last_code = f"EXC:{type(e).__name__}"
             last_msg = str(e)
     return (height, False, last_code, last_msg, 0)
