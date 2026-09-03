@@ -35,11 +35,18 @@ DEFAULT_POLL_INTERVAL = 1.0
 DEFAULT_RESERVE_TIMEOUT = 30.0
 DEFAULT_RESERVE_RETRY_INTERVAL = 0.1
 
-# The "still queueing" notice printed while waiting for a slot. Not getting a slot is normal,
-# not a fault (a full cluster means queueing), but prolonged silence must still reach the user
-# -- one observed case had the bundle cluster saturated: the coordinator answered in 1ms, always
-# with RESOURCE_EXHAUSTED, and let only 6 slots through in 150s. That line is the only clue in
-# such a situation, so the first one must not come too late.
+# The "still waiting" notice printed while waiting for a slot. Not getting a slot is usually
+# normal, not a fault (a full cluster means queueing), but prolonged silence must still reach the
+# user -- one observed case had the bundle cluster saturated: the coordinator answered in 1ms,
+# always with RESOURCE_EXHAUSTED, and let only 6 slots through in 150s. That line is the only clue
+# in such a situation, so the first one must not come too late.
+#
+# It must not, however, *diagnose*. The line used to assert "the cluster has none free right now
+# ... this is normal queueing, not an error ... the backend capacity is probably saturated and
+# needs scaling up" no matter what came back. When the real cause was blockx throttling the
+# caller's traffic, every one of those claims was wrong and pointed the reader at capacity, which
+# cost real debugging time. The SDK cannot tell the two apart on its own, so the rule now is:
+# report what the coordinator actually said, guess only when it said nothing.
 # Noise is handled by two other rules (it used to be "one line per coroutine every 60s", which
 # flooded the output when hundreds of coroutines queued):
 #   1. growing interval: the first line waits RESERVE_WARN_FIRST_S, and each printed line doubles
@@ -61,9 +68,17 @@ _reserve_warn_state = {}
 
 
 def _maybe_warn_waiting(cluster: str, waited_s: float,
-                        first: float = None, cap: float = None) -> None:
-    """Print a globally throttled per-cluster "still queueing" line; callers only report how long
-    they have been waiting."""
+                        first: float = None, cap: float = None, detail: str = "") -> None:
+    """Print a globally throttled per-cluster "still waiting" line; callers only report how long
+    they have been waiting, plus the status message the coordinator last answered with.
+
+    `detail` decides how much the line is allowed to claim:
+      * non-empty (the coordinator rejected with a status message) -> quote it and draw no
+        conclusion. The rejection may be capacity, or blockx throttling this caller's traffic;
+        only the message says which, and misreading it as capacity is what this line used to do.
+      * empty (the coordinator simply returned no slot_id) -> nothing to quote, and "no slot free"
+        is then a fair reading of an empty answer, so the old capacity wording stands.
+    """
     first = RESERVE_WARN_FIRST_S if first is None else first
     cap = RESERVE_WARN_MAX_S if cap is None else cap
     if waited_s < first:            # this caller has not waited long enough yet, stay quiet
@@ -76,10 +91,18 @@ def _maybe_warn_waiting(cluster: str, waited_s: float,
     if now < due:
         return
     _reserve_warn_state[cluster] = (now + interval, min(interval * 2, cap))
-    print(f"[reserve] queueing for a slot: the {cluster} cluster has none free right now, "
-          f"waited {int(waited_s)}s. This is normal queueing, not an error, and it keeps "
-          f"retrying; if nothing moves for a long time the backend capacity is probably "
-          f"saturated and needs scaling up.", file=sys.stderr)
+    if detail:
+        said = str(detail).replace("\n", " ")[:200]
+        msg = (f"[reserve] still waiting for a slot on the {cluster} cluster, "
+               f"{int(waited_s)}s so far. The coordinator keeps rejecting with: {said!r}. "
+               f"Still retrying. Read that message before assuming it is a capacity problem: "
+               f"if it says your traffic is being throttled, waiting will not clear it.")
+    else:
+        msg = (f"[reserve] queueing for a slot: the {cluster} cluster has none free right now, "
+               f"waited {int(waited_s)}s. This is normal queueing, not an error, and it keeps "
+               f"retrying; if nothing moves for a long time the backend capacity is probably "
+               f"saturated and needs scaling up.")
+    print(msg, file=sys.stderr)
 
 
 # submit's timeout is now "how long the task may run on the worker" (seconds) ->
@@ -100,9 +123,22 @@ CLIENT_WAIT_CEILING = float(os.environ.get("BLOCKX_TASK_CLIENT_WAIT_CEILING", "3
 # The proxy throttles per account, and the two throttled BlockX APIs are ReserveWorkerSlot and
 # SubmitTask (GetTaskResult / WatchTasks are deliberately left unthrottled, so a task already
 # accepted always gets its result read back). A throttled call returns RESOURCE_EXHAUSTED -- the
-# same status the backend already uses for "no slot free right now" -- and for a client both mean
-# the same thing: transient, retry.
+# same status the backend already uses for "no slot free right now" -- so the status alone no
+# longer says which of the two happened, and the two want opposite handling:
 #
+#   * no slot free      -- the cluster is busy and running tasks release slots, so waiting is the
+#                          right answer (indefinitely for reserve, see reserve_worker_slot).
+#   * account throttled -- the caller is over their usage limit. No amount of waiting here grants
+#                          more quota, and treating it as queueing hangs the SDK forever while
+#                          printing "this is normal queueing, not an error" -- exactly backwards,
+#                          since it is the user's own limit, not missing capacity. Report it.
+#
+# Only the status message tells them apart, per the agreement with the server side: usage control
+# answers "throttled for <op> operation on service <svc>", capacity answers with slot wording.
+# Match on the throttle marker rather than on the slot one, so anything unrecognised (an older
+# backend, a reworded capacity message) keeps the previous queueing behaviour.
+_THROTTLE_DETAIL_MARKER = "throttled for "
+
 # Reserve retries indefinitely (nothing is held yet, see reserve_worker_slot). Submit cannot do
 # that: a slot is already held by then and it has a server-side TTL, so backing off forever would
 # just burn the slot's lifetime and then fail on an expired slot. Submit therefore retries within
@@ -115,6 +151,15 @@ SUBMIT_RETRY_INTERVAL_MAX_S = 2.0
 SUBMIT_SLOT_ROUNDS = 3
 
 _TERMINAL_STATES = {"SUCCEEDED", "FAILED"}
+
+
+def is_usage_throttled(err) -> bool:
+    """Whether a RESOURCE_EXHAUSTED is the account's usage limit rather than a full cluster
+    (see _THROTTLE_DETAIL_MARKER). Everything else, including a RESOURCE_EXHAUSTED whose message
+    is not recognised, is treated as capacity."""
+    return (isinstance(err, grpc.RpcError)
+            and err.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+            and _THROTTLE_DETAIL_MARKER in (err.details() or "").lower())
 
 
 # ---------- proto helpers ----------
@@ -196,6 +241,11 @@ def reserve_worker_slot(task_id: str,
     Only **other errors** (a coordinator actually in trouble) retry within `timeout` and raise
     once it expires.
 
+    A usage-limit rejection also arrives as RESOURCE_EXHAUSTED but is **not** one of those
+    temporary states (see is_usage_throttled): waiting never returns quota, so it counts as an
+    "other error" -- bounded retry within `timeout`, then the server's own status (message
+    included) is raised to the caller.
+
     While waiting for a slot, a "still queueing" line goes to stderr (throttling rules in
     _maybe_warn_waiting) so that "infinite backoff" does not look like a hang.
 
@@ -215,16 +265,18 @@ def reserve_worker_slot(task_id: str,
     waiting_since = None
     while True:
         transient = False
+        transient_detail = ""
         try:
             resp = stub.ReserveWorkerSlot(request_cls(task_id=task_id))
             if resp.slot_id:
                 return resp
             transient = True  # empty slot_id = no slot for the moment
         except grpc.RpcError as e:
-            if e.code() == grpc.StatusCode.RESOURCE_EXHAUSTED:
+            if e.code() == grpc.StatusCode.RESOURCE_EXHAUSTED and not is_usage_throttled(e):
                 transient = True  # slots full = temporary (finished tasks release them)
+                transient_detail = e.details() or ""
             else:
-                last_err = e
+                last_err = e     # includes a usage limit: waiting cannot grant more quota
         except Exception as e:  # noqa: BLE001
             last_err = e
 
@@ -233,7 +285,7 @@ def reserve_worker_slot(task_id: str,
             now = time.monotonic()
             if waiting_since is None:
                 waiting_since = now
-            _maybe_warn_waiting(cluster, now - waiting_since)
+            _maybe_warn_waiting(cluster, now - waiting_since, detail=transient_detail)
         else:
             # Non-transient error -> retry within timeout, then raise
             waiting_since = None
@@ -267,10 +319,12 @@ def submit_task(task_input, slot_id: str,
                       the proxy routes there.
     cluster: which worker service to call (see _WORKER_STUBS).
 
-    RESOURCE_EXHAUSTED (proxy throttle, or the worker having no executable slot) is retried with
-    backoff for throttle_budget seconds -- a slot is already held, so failing the task outright on
-    a transient rejection would waste it. Everything else, including the FAILED_PRECONDITION that
-    says the slot died while queueing, propagates to the caller (submit_and_wait re-reserves).
+    RESOURCE_EXHAUSTED (the worker having no executable slot) is retried with backoff for
+    throttle_budget seconds -- a slot is already held, so failing the task outright on a transient
+    rejection would waste it. A usage-limit RESOURCE_EXHAUSTED (is_usage_throttled) is not
+    transient and raises at once rather than sitting on the slot for the whole budget first.
+    Everything else, including the FAILED_PRECONDITION that says the slot died while queueing,
+    propagates to the caller (submit_and_wait re-reserves).
     """
     stub = _worker_stub(cluster, connection.worker_channel())
     proto_task = task_input if not hasattr(task_input, "function_call_config") or \
@@ -288,6 +342,7 @@ def submit_task(task_input, slot_id: str,
             )
         except grpc.RpcError as e:
             if (e.code() != grpc.StatusCode.RESOURCE_EXHAUSTED
+                    or is_usage_throttled(e)
                     or time.monotonic() >= deadline):
                 raise
         time.sleep(interval)
