@@ -18,6 +18,7 @@ from blockx import (
     BlockBundleCallConfigTemplate,
     BlockTableWriteHandler,     # 结果写入 L2 块表（block= 单块 / block_bundle= 一个 bundle）
     NormalTableWriteHandler,    # 结果写入 L1 普通表
+    TimeTableWriteHandler,      # 结果写入时间表（id/time_at/value 时序点）
     ReturnValueHandler,         # 结果直接回传（不写表）
     TaskBuilder, Task, TaskResult,
     Function,                   # 业务函数封装
@@ -215,6 +216,58 @@ condition={"column": "first_seen_at", "policy": "UpdateIfLarger"}  # dict
 
 ---
 
+## `TimeTableWriteHandler` — 写时间表结果处理器
+
+```python
+from blockx import TimeTableWriteHandler
+```
+
+把 function 返回的**时序点**写进一张**时间表**（blockdb-py 的 `TimeTable`：记录某个 id 的值
+沿物理时间的变化，而不是沿区块高度）。
+
+### `TimeTableWriteHandler(targetTable=None, debug=None)`
+
+| 参数 | 类型 | 说明 |
+|------|------|------|
+| `targetTable` | `str \| TimeTable` | 写入目标时间表名 |
+| `debug` | `bool \| None` | 调试开关（None 时读 `BLOCKDB_DEBUG` 环境变量） |
+
+两边集群都注册了它，**config 完全一样**（没有 block / bundle 身份，也就没有模板态），走哪条
+写入路径由集群决定、调用方不用管：
+
+| 集群 | 服务端行为 | PluginResult |
+|---|---|---|
+| block | 一次 `TimeWriteService.UpsertTimeRows(sync=false)` | `{written_rows, finish_time}` |
+| bundle | 一个 BatchWrite `time_upsert` job（Init → PUT → Commit） | `{written_rows, finish_time, job_id}` |
+
+**没有 `condition` / `sync` / `writeMode` / `timeAt` 这些配置**：时间表的 BatchWrite strategy
+不支持条件更新，写入方式跟集群走，时间属于每一行数据而不属于 handler。
+
+**行契约在 function 的返回值上**，服务端在写任何东西之前统一校验
+（blockx `internal/plugin/event/batchwrite.ValidateTimeUpsertRow`）：
+
+```python
+return {"id": "0xabc", "time_at": "2026-08-31T10:15:00Z", "value": 123.45}   # 一行
+```
+
+- 每行**恰好** `id` / `time_at` / `value` 三个字段，且都非 `null`；
+- `time_at` 必须是 **RFC3339 字符串**（`"2026-08-31T10:15:00Z"`），epoch int / datetime 会被拒；
+- `value` 必须是 JSON 数字；
+- **一个 task 的所有行必须是同一个 `time_at`**——block 集群拿第一行的时间填到 request 上，
+  某一行不一致整个 task 失败（两边集群实测都是 `PLUGIN_FAILED`，写之前就拦下）。一个 task
+  只表达一个时间点，多个时间点拆成多个 task。
+- 返回 `None` = 这次 call 没有输出；一个 task 所有 call 都没输出则直接成功，不调 BlockDB。
+- 多带字段是契约里唯一「没人拦」的违规：bundle 按表 schema 编码直接丢掉，实时路径实测也是忽略
+  （prod 实测 2026-09-03，两条路都写成功）。但这不是协议的一部分，别依赖，老实只返回三个字段。
+
+> ⚠️ **成功 ≠ 点已按原样存下**：服务端还会按**数据年龄**分桶（3 天内按分钟、100 天内按小时、更早
+> 按天），同一个桶只留 `time_at` 最大的那个点。所以回填老数据分辨率会被静默吃掉。真实结果看
+> `<表>._write`。
+
+`to_proto_type()` → `"TimeTableWriteHandler"`。
+
+---
+
 ## `TaskBuilder` / `Task` — 任务构造与提交
 
 ```python
@@ -345,6 +398,7 @@ backfill_block_bundles(
     handler,                             # 落 L2 用 BlockTableWriteHandler(targetTable=...)
                                          #   —— 不带 block_bundle 的模板态，逐 bundle for_bundle(n)
                                          # 落 L1 用 NormalTableWriteHandler
+                                         # 落时间表用 TimeTableWriteHandler
     *,
     retry: int = 2,
     timeout: float | None = None,
@@ -427,9 +481,9 @@ pipe.backfill(block_start=25_000_001, block_end=25_100_000)   # 历史回填
 | 参数 | 说明 |
 |------|------|
 | `triggers` | `list[Trigger]`（或等价 dict），至少一个。`Trigger(table, func=None, params=None, operator=None, code=None)` |
-| `target_table` | 目标表名。**是 L2 块表还是 L1 普通表自动判定**，内部选对应 handler |
+| `target_table` | 目标表名。**是 L2 块表、时间表还是 L1 普通表自动判定**（`_target_kind`），内部选对应 handler（`BlockTableWriteHandler` / `TimeTableWriteHandler` / `NormalTableWriteHandler`）。写时间表时函数要返回 `{id, time_at, value}` 点 |
 | `depends` | 严格依赖的上游表——不触发函数、也不当入参，但函数会在 worker 里点查它，**它没就绪的高度一律不处理**。实时段由 `Aligned` 的 `strict_align` 把关；回填 / 补块段和 trigger 源一起纳入高度门槛 |
-| `condition` | 只在写 L1 普通表时有意义，透传给 `NormalTableWriteHandler` |
+| `condition` | 只在写 L1 普通表时有意义，透传给 `NormalTableWriteHandler`（写块表 / 时间表都没有条件更新，忽略） |
 
 > **两栖表**：同一张表可以既在 `triggers` 又在 `depends`（既要它的新行触发、又要在函数里点查它自己
 > 处理好的历史行）。两个位置职责不同，写一边不顶另一边。**要求 blockdb-py >= v0.1.23**。
@@ -467,7 +521,7 @@ for lo, hi, code, msg in result.failed_ranges:
 - **中途落下的高度不归 `update` 管**——上游怎么补的，下游照样 `pipe.backfill(...)` 补一次。
   实时段要是回头补洞，就会一边逐块慢补一边错过新事件，越补越落后。
 - 实时段看到高度一跳一大截是正常的：bundle 写按设计不发订阅事件。
-- L1 target 没有高度进度，跳过补块直接进实时（`start_at = now - l1_lookback_s`，默认 20min）。
+- L1 / 时间表 target 没有高度进度，跳过补块直接进实时（`start_at = now - l1_lookback_s`，默认 20min）。
 - 全程自动打印状态：在补块还是实时、处理到哪个高度、闲着时在等谁。
 
 ---
@@ -482,8 +536,8 @@ for lo, hi, code, msg in result.failed_ranges:
 export BLOCKDB_DEBUG=1
 ```
 
-两个写表 handler（`BlockTableWriteHandler` / `NormalTableWriteHandler`）还各自收一个
-`debug=True|False|None`：不传跟随环境变量，传了以参数为准。
+三个写表 handler（`BlockTableWriteHandler` / `NormalTableWriteHandler` /
+`TimeTableWriteHandler`）还各自收一个 `debug=True|False|None`：不传跟随环境变量，传了以参数为准。
 
 blockdb 侧被拦下的是 7 个写操作（`upsert_rows` / `batch_upsert_rows` / `upsert_block` /
 `upsert_block_bundle` / `batch_upsert_block_bundle` / `upsert_time_rows` / `delete_rows`），
@@ -534,7 +588,7 @@ real 路径在 grpc_client 层把 DTO 转 `blockx_pb2.TaskInput`；上层只持�
 |------|------|------|
 | 输入 | `Subscribe.listen()` 推区块 | 按 bundle 号切分（1 bundle = 1000 块） |
 | CallConfig | `BlockTableCallConfig` | `BlockBundleCallConfig(Template)` |
-| Handler | `BlockTableWriteHandler(block=)`（写 L2）/ `NormalTableWriteHandler`（写 L1） | `BlockTableWriteHandler(block_bundle=)`（写 L2）/ `NormalTableWriteHandler`（写 L1） |
+| Handler | `BlockTableWriteHandler(block=)`（写 L2）/ `NormalTableWriteHandler`（写 L1）/ `TimeTableWriteHandler`（写时间表） | `BlockTableWriteHandler(block_bundle=)`（写 L2）/ `NormalTableWriteHandler`（写 L1）/ `TimeTableWriteHandler`（写时间表） |
 | 集群 | `block` | `bundle` |
 | 单 task 触发 | 一个 block | 一个 bundle |
 | 并发 | 单流按 block 顺序 | 一个 task 一个协程（并发上限由后端 slot 决定，客户端不设） |

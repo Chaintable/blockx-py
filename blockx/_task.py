@@ -109,9 +109,9 @@ def _parse_response(resp, handler_plugin_name: str) -> TaskResult:
     )
 
 
-# The bundle cluster's worker only registers the BlockTableWrite / NormalTableWrite plugins
-# (see the profile allowlist in blockx cmd/bundle_worker/main.go); ReturnValue exists on the
-# block cluster only.
+# The bundle cluster's worker only registers the BlockTableWrite / NormalTableWrite /
+# TimeTableWrite plugins (see the profile allowlist in blockx cmd/bundle_worker/main.go);
+# ReturnValue exists on the block cluster only.
 BLOCK_ONLY_HANDLERS = frozenset({"ReturnValueHandler"})
 
 # The block-table write handler has two implementations under one name: the block cluster's
@@ -148,8 +148,9 @@ def _route_cluster(call_config, handler=None) -> str:
         decide: both worker profiles register this builder. The tie-break is then the shape an
         already bound BlockTableWriteHandler carries -- with block it wants per-block writes
         (only the block cluster's implementation does that), with block_bundle or still as a
-        template it follows the backfill path to bundle. Other handlers (NormalTableWrite,
-        registered on both sides with the same config, or no handler at all) default to bundle.
+        template it follows the backfill path to bundle. Other handlers (NormalTableWrite and
+        TimeTableWrite, registered on both sides with the same config, or no handler at all)
+        default to bundle.
 
     The handler only breaks ties, it never overrides a choice the config already fixed; a shape
     that does not match the final cluster is caught before submission by _check_handler_cluster.
@@ -184,8 +185,8 @@ def _check_handler_cluster(handler, cluster) -> None:
     directly.
 
     Only this one handler is checked: ReturnValue is pinned to block by BLOCK_ONLY_HANDLERS, and
-    NormalTableWrite is registered on both clusters with the same config, so it has no shapes to
-    tell apart.
+    NormalTableWrite / TimeTableWrite are registered on both clusters with the same config, so
+    they have no shapes to tell apart.
     """
     if handler is None or handler_proto_type(handler) != _BLOCK_TABLE_WRITE_HANDLER:
         return

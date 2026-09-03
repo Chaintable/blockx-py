@@ -220,9 +220,9 @@ def _check_handler(handler):
         raise ValueError(
             f"backfill runs on the bundle cluster, which does not support {handler_type} "
             "(that cluster's worker does not register this plugin). Pass a write handler "
-            "(BlockTableWriteHandler / NormalTableWriteHandler) instead; if you only want the "
-            "results back in the client, do not use backfill at all -- submit a single task with "
-            "TaskBuilder.build(...).submit()."
+            "(BlockTableWriteHandler / NormalTableWriteHandler / TimeTableWriteHandler) instead; "
+            "if you only want the results back in the client, do not use backfill at all -- "
+            "submit a single task with TaskBuilder.build(...).submit()."
         )
     if getattr(handler, "block", None) is not None:
         raise ValueError(
