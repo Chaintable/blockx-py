@@ -128,12 +128,12 @@ CLIENT_WAIT_CEILING = float(os.environ.get("BLOCKX_TASK_CLIENT_WAIT_CEILING", "3
 #
 #   * no slot free -- the cluster is busy and running tasks release slots, so waiting is the right
 #                     answer (indefinitely for reserve, see reserve_worker_slot).
-#   * throttled    -- the backend is turning this caller's traffic away. Bounded backoff is worth
-#                     it (throttling sheds part of the traffic, not all of it, so retries do get
-#                     through), but waiting *indefinitely* is not: it hangs the run while printing
-#                     "this is normal queueing, not an error", which is exactly backwards -- it is
-#                     not missing capacity, and a caller who keeps waiting on it is hammering the
-#                     very guard that is shedding them. Bound the wait, then report it.
+#   * throttled    -- the caller is out of allowance. Retrying cannot make more of it, so there is
+#                     nothing to wait for: not one retry, not a bounded backoff. Every attempt
+#                     just hammers the guard that is already shedding this caller, and the old
+#                     behaviour (treat it as queueing, back off forever, print "this is normal
+#                     queueing, not an error") hung the run while telling the user the exact
+#                     opposite of what was happening. Fail on the spot, quoting the server.
 #
 # Only the status message tells them apart, per the agreement with the server side: usage control
 # answers "throttled for <op> operation on service <svc>", capacity answers with slot wording.
@@ -244,9 +244,9 @@ def reserve_worker_slot(task_id: str,
     once it expires.
 
     A usage-limit rejection also arrives as RESOURCE_EXHAUSTED but is **not** one of those
-    temporary states (see is_usage_throttled): waiting never returns quota, so it counts as an
-    "other error" -- bounded retry within `timeout`, then the server's own status (message
-    included) is raised to the caller.
+    temporary states (see is_usage_throttled): the caller is out of allowance and no amount of
+    retrying makes more, so it is **not retried at all** -- the server's own status, message
+    included, is raised on the first one.
 
     While waiting for a slot, a "still queueing" line goes to stderr (throttling rules in
     _maybe_warn_waiting) so that "infinite backoff" does not look like a hang.
@@ -274,11 +274,13 @@ def reserve_worker_slot(task_id: str,
                 return resp
             transient = True  # empty slot_id = no slot for the moment
         except grpc.RpcError as e:
-            if e.code() == grpc.StatusCode.RESOURCE_EXHAUSTED and not is_usage_throttled(e):
+            if is_usage_throttled(e):
+                raise            # out of allowance: not retried at all, fail with the server's message
+            if e.code() == grpc.StatusCode.RESOURCE_EXHAUSTED:
                 transient = True  # slots full = temporary (finished tasks release them)
                 transient_detail = e.details() or ""
             else:
-                last_err = e     # includes a usage limit: waiting cannot grant more quota
+                last_err = e
         except Exception as e:  # noqa: BLE001
             last_err = e
 
@@ -321,14 +323,14 @@ def submit_task(task_input, slot_id: str,
                       the proxy routes there.
     cluster: which worker service to call (see _WORKER_STUBS).
 
-    Every RESOURCE_EXHAUSTED -- the worker having no executable slot, and equally the backend
-    throttling this caller -- is retried with backoff for throttle_budget seconds. A slot is
-    already held, so failing outright on a rejection that may well clear would waste it, and
-    throttling does clear: it turns away part of the traffic rather than all of it, which is why
-    a throttled backfill still gets most of its submissions through. Raising immediately instead
-    was tried and reverted -- callers now abort the whole run on a throttle
-    (_backfill._abort_if_throttled), so giving up before the budget is spent would kill a run
-    that backing off would have carried through.
+    A capacity RESOURCE_EXHAUSTED (the worker having no executable slot) is retried with backoff
+    for throttle_budget seconds -- a slot is already held, so failing the task outright on a
+    transient rejection would waste it.
+
+    A usage-limit RESOURCE_EXHAUSTED (is_usage_throttled) is **not retried**, not even once: the
+    caller is out of allowance, the budget would be spent waiting for something that cannot
+    arrive, and the slot is better released than sat on. It raises on the spot and the caller
+    aborts the run (_backfill._abort_if_throttled).
 
     Everything else, including the FAILED_PRECONDITION that says the slot died while queueing,
     propagates to the caller (submit_and_wait re-reserves).
@@ -349,6 +351,7 @@ def submit_task(task_input, slot_id: str,
             )
         except grpc.RpcError as e:
             if (e.code() != grpc.StatusCode.RESOURCE_EXHAUSTED
+                    or is_usage_throttled(e)
                     or time.monotonic() >= deadline):
                 raise
         time.sleep(interval)

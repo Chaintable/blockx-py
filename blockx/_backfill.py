@@ -180,8 +180,9 @@ def _abort_if_throttled(err, what: str) -> None:
 
     Raising travels out through map_submit to the calling thread, which cancels whatever else is
     in flight and fails the process -- a scheduled run goes red instead of quietly leaving gaps.
-    It is deliberately not retried here either: submit already backs off within its own budget
-    (see task.submit_task), so by the time this is reached the wall did not move.
+    Nothing below retried it either (see task.submit_task / reserve_worker_slot): being throttled
+    means the allowance is gone, and retrying cannot make more of it, so the first one is final.
+    Every other failure keeps the old treatment -- collected, retried at the end, printed.
 
     The server's message is quoted verbatim, no SDK wording layered on top of it.
     """

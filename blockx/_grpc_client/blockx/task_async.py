@@ -88,9 +88,9 @@ async def reserve_slot(task_id: str,
     reserve_worker_slot.
 
     **Running out of slots is a [temporary] state** (empty slot_id or a capacity
-    RESOURCE_EXHAUSTED) -> back off and retry forever, unconstrained by `timeout`; only other
-    errors (a coordinator actually in trouble, or the account's usage limit -- is_usage_throttled)
-    retry within `timeout` and raise when it expires.
+    RESOURCE_EXHAUSTED) -> back off and retry forever, unconstrained by `timeout`; a coordinator
+    actually in trouble retries within `timeout` and raises when it expires; a usage limit
+    (is_usage_throttled) is not retried at all and raises on the first one.
 
     The "still queueing" notice shares one per-cluster throttling state with the sync version
     (_maybe_warn_waiting) -- hundreds of coroutines wait on this path at once, and each shouting
@@ -115,11 +115,13 @@ async def reserve_slot(task_id: str,
                 return resp
             transient = True  # empty slot_id = no slot for the moment
         except grpc.RpcError as e:
-            if e.code() == grpc.StatusCode.RESOURCE_EXHAUSTED and not is_usage_throttled(e):
+            if is_usage_throttled(e):
+                raise            # out of allowance: not retried at all, fail with the server's message
+            if e.code() == grpc.StatusCode.RESOURCE_EXHAUSTED:
                 transient = True  # slots full = temporary (finished tasks release them)
                 transient_detail = e.details() or ""
             else:
-                last_err = e     # includes a usage limit: waiting cannot grant more quota
+                last_err = e
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -149,9 +151,9 @@ async def submit_task(task_input, slot_id: str,
     """Submit a task to the worker via the proxy (slot_worker_addr goes in a header so the proxy
     routes to that pod).
 
-    cluster picks the worker service; every RESOURCE_EXHAUSTED (capacity or throttling) is retried
-    within throttle_budget, same contract as the sync submit_task (see its docstring for why
-    submit spends the budget before giving up, and why reserve does not).
+    cluster picks the worker service; a capacity RESOURCE_EXHAUSTED is retried within
+    throttle_budget while a usage-limit one is not retried at all, same contract as the sync
+    submit_task (see its docstring).
     """
     stub = _worker_stub(cluster, connection.worker_channel_async())
     req = blockx_pb2.SubmitTaskRequest(task=task_input, slot_id=slot_id)
@@ -168,6 +170,7 @@ async def submit_task(task_input, slot_id: str,
             )
         except grpc.RpcError as e:
             if (e.code() != grpc.StatusCode.RESOURCE_EXHAUSTED
+                    or is_usage_throttled(e)
                     or loop.time() >= deadline):
                 raise
         await asyncio.sleep(interval)
