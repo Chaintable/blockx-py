@@ -22,6 +22,11 @@ dependencies = [
     "grpcio>=1.70.0",
     "grpcio-tools>=1.70.0",
     "protobuf>=5.29.0",
+    # numpy is for the router's contract-feature vectors (blockx._encoder): the encoding used to be
+    # hand-rolled Python, and the vector math is going to numpy instead. The floor is the oldest
+    # release that still resolves on every Python this package supports; no upper bound, numpy 2.x
+    # is fine.
+    "numpy>=1.24",
 ]
 # blockdb-py is also needed at runtime: the Pipeline (the high-level wrapper) reads _height,
 # opens subscriptions, queries meta and scans through blockdb-py. It is deliberately not pinned
