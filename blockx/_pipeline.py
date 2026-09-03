@@ -117,10 +117,11 @@ def _source_latest_height(source_names) -> int:
     """The [strict consensus] across several sources = min = the highest height every source has
     processed [contiguously].
 
-    A source's consensus is the right end of the first contiguous interval of its `_height` (see
-    `_consensus_height`, which stops at the first gap); taking the min across sources guarantees
-    that every source has data at that height and that no source's gap is crossed. Used by
-    backfill's default end and by update's latest. No sources -> 0.
+    A source's consensus comes from the server (see `_consensus_height`: the right end of the first
+    contiguous interval, stopping at the first gap, and only if that interval starts at the start
+    block); taking the min across sources guarantees that every source has data at that height and
+    that no source's gap is crossed. Used by backfill's default end and by update's latest. No
+    sources -> 0.
     """
     if not source_names:
         return 0
@@ -269,27 +270,41 @@ def _fetch_block_triples(chain, start, end):
 
 
 def _consensus_height(table_name) -> int:
-    """The target's processed [consensus height] = the right end of the first contiguous interval
-    of `<table>._height` (stopping at the first gap).
+    """The table's processed [consensus height], asked of blockdb's `GetConsensusHeight` rpc.
 
-    Reads `_height` with `order by block_height_start asc, limit 1` -> `block_height_end`; no rows
-    -> `start_height - 1` (nothing processed yet, so the next block to do is the start block). Same
-    consensus algorithm as blockdb-py's Aligned: continue from consensus+1, so any gap is always
-    filled and no block is missed (see docs/pipeline-plan.md §2).
+    The server reads `<table>._height` itself: the right end of the first contiguous interval,
+    stopping at the first gap, **and** that interval has to start at the table's `start_height`.
+    Same consensus algorithm as blockdb-py's Aligned: continue from consensus+1, so any gap is
+    always filled and no block is missed (see docs/pipeline-plan.md §2).
 
-    Why an empty table cannot return 0: for a table whose start is not 0 (see `_start_height`), 0
-    would be taken as "already processed up to 0" in the min and the range checks, making both the
-    computed backfill range and "how far upstream got" wrong.
+    The server collapses "no consensus yet" into **0** -- never processed, or a coverage with a
+    hole at the bottom (the first interval starts above the start block). That 0 is turned back
+    into `start_height - 1` here, i.e. "nothing done from the start block onwards, the next block
+    to do is the start block". It cannot be left at 0: for a table whose start is not 0 (see
+    `_start_height`), 0 would be taken as "already processed up to 0" in the min and the range
+    checks, making both the computed backfill range and "how far upstream got" wrong.
+
+    Note this is stricter than the old client-side version, which took the first interval's right
+    end no matter where that interval started, and so read a bottom hole as processed. An upstream
+    with a hole at the bottom now reports "no consensus" and holds the downstream back until the
+    hole is filled -- which is what the guarantee in `_source_latest_height` claims ("every source
+    has data at that height") actually requires.
+
+    Needs blockdb-py >= v0.1.32 (the rpc's wrapper).
     """
-    from blockdb import Table  # lazy import: a runtime dependency on blockdb-py
+    from blockdb import BlockTable  # lazy import: a runtime dependency on blockdb-py
 
-    rows = _retry_read(
-        f"read {table_name}._height (consensus height)",
-        lambda: Table(f"{table_name}._height").filter_rows(
-            filters="", order_by="block_height_start asc", limit=1))
-    if rows:
-        return int(rows[0].get("block_height_end", 0))
-    return _start_height(table_name) - 1
+    table = BlockTable(table_name)
+    if not hasattr(table, "get_consensus_height"):
+        raise RuntimeError(
+            f"the installed blockdb-py cannot query a consensus height ({table_name}). "
+            "The pipeline needs BlockTable.get_consensus_height (blockdb-py >= v0.1.32). "
+            "Please upgrade blockdb-py and rerun.")
+    con = _retry_read(f"read the consensus height of {table_name}",
+                      table.get_consensus_height)
+    if con == 0:
+        return _start_height(table_name) - 1
+    return int(con)
 
 
 def _covered_intervals(table_name):
@@ -300,9 +315,10 @@ def _covered_intervals(table_name):
     at 0.1s even when `token.token_transfer.eth._height` was fragmented into 9249 intervals, so
     paging is not worth it.
 
-    Difference from `_consensus_height` (which takes only the first interval's right end): that
-    one stops at the first gap and cannot see past it, while filling blocks has to skip "the
-    middle parts someone else already filled", which needs the full interval table.
+    Difference from `_consensus_height` (a single watermark from the server): that one stops at the
+    first gap and cannot see past it, while filling blocks has to skip "the middle parts someone
+    else already filled", which needs the full interval table -- so this one still reads `_height`
+    directly, there being no rpc that hands out every interval.
     """
     from blockdb import Table  # lazy import: a runtime dependency on blockdb-py
 
@@ -755,8 +771,9 @@ class Pipeline:
         no such guard and rely entirely on this.
 
         Deduplication: a dual-membership table (both trigger and depends, see the class docstring)
-        appears once in each list, and without dedup the same table's `_height` would be queried
-        twice -- the threshold is a min, so the second query changes nothing and only wastes an RPC.
+        appears once in each list, and without dedup the same table's consensus height would be
+        queried twice -- the threshold is a min, so the second query changes nothing and only
+        wastes an RPC.
         """
         names = []
         for n in self._source_names() + self.depends:
