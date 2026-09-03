@@ -1,7 +1,8 @@
 """blockx._encoder — the same MinHash + opcode encoder used by chaintable/router.
 
-Pure Python, **no runtime dependencies at all** (only the stdlib struct/math are imported).
-No heavyweight deps such as PyTorch / numpy / sklearn are pulled in.
+Currently pure Python -- only the stdlib struct/math are imported. numpy is a declared SDK
+dependency and may be used here for the vector math; heavyweight deps such as PyTorch / sklearn
+still are not pulled in.
 
 Public API for downstream users:
   - Encoder: the main encoder class
