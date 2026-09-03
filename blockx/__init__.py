@@ -25,6 +25,7 @@ from blockx._handler import (
     BlockTableWriteHandler,
     ReturnValueHandler,
     NormalTableWriteHandler,
+    TimeTableWriteHandler,
 )
 from blockx._task import TaskBuilder, Task, TaskResult
 from blockx.function import Function
@@ -48,6 +49,7 @@ __all__ = [
     "BlockTableWriteHandler",
     "ReturnValueHandler",
     "NormalTableWriteHandler",
+    "TimeTableWriteHandler",
     "TaskBuilder",
     "Task",
     "TaskResult",

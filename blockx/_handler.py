@@ -1,11 +1,12 @@
 """result handler -- maps to a task's resultHandler.type / resultHandler.config.
 
-Three protocol names (one per entry in the blockx server-side registry):
+Four protocol names (one per entry in the blockx server-side registry):
     BlockTableWriteHandler   writes a block table (L2). The block cluster writes block by
                              block, the bundle cluster writes a whole bundle at a time; two
                              implementations share the name, and whether the config carries
                              `block` or `blockBundle` must follow the cluster.
     NormalTableWriteHandler  writes a normal table (L1); present in both clusters.
+    TimeTableWriteHandler    writes a time table; present in both clusters with the same config.
     ReturnValueHandler       returns results to the client instead of writing a table; only
                              the block cluster has it.
 
@@ -232,3 +233,71 @@ class NormalTableWriteHandler:
 
     def to_proto_type(self) -> str:
         return "NormalTableWriteHandler"
+
+
+class TimeTableWriteHandler:
+    """Maps to a task's resultHandler.type = "TimeTableWriteHandler".
+
+    Writes the points a function returns into a [time table] -- the table kind that records one
+    id's value along physical time (blockdb-py's `TimeTable`), as opposed to along block height.
+
+    Both clusters register it with the same config (no block/bundle identity, so nothing to
+    instantiate per bundle); only the server implementation differs, and the cluster picks it,
+    not the caller: the block cluster makes one realtime
+    `TimeWriteService.UpsertTimeRows(sync=false)` call, the bundle cluster submits one BatchWrite
+    `time_upsert` job (its `job_id` comes back in `TaskResult.handler_result`).
+
+    wire schema:
+        {"targetTable": str}
+
+    `condition` / `sync` / `writeMode` / `timeAt` are deliberately absent (blockx design doc
+    "TimeTableWriteHandler 插件设计" §1.1): the time-table BatchWrite strategy has no conditional
+    update, the write mode follows the cluster, and time belongs to each row rather than to the
+    handler.
+
+    **The row contract lives in the function's return value**, and the server enforces it before
+    anything is written (blockx internal/plugin/event/batchwrite.ValidateTimeUpsertRow):
+
+      - every row carries `id`, `time_at` and `value`, all three non-null;
+      - `time_at` is an RFC3339 **string** ("2026-08-31T10:15:00Z"); an epoch int or a datetime
+        is rejected;
+      - `value` is a JSON number;
+      - **all rows of one task share one `time_at`** -- the block cluster puts the first row's
+        time on the realtime request, so a row that disagrees fails the whole task (measured on
+        both clusters: `PLUGIN_FAILED`, before anything is written). Splitting one task's output
+        across several timestamps is not supported; emit one task per point in time.
+
+    Returning `None` from a call means "no row", and a task whose calls all return nothing
+    succeeds without calling BlockDB at all.
+
+    An extra field is the one thing the contract forbids that nothing actually rejects: the
+    bundle path encodes by table schema and drops it, and the realtime path was measured to
+    ignore it as well (prod, 2026-09-03). Return exactly the three fields anyway -- that
+    tolerance is not part of the protocol.
+
+    Success means BlockDB accepted the request / the job was committed -- not that the point is
+    stored: the server still aligns it into a time bucket (by data age: minute within 3 days,
+    hour within 100 days, day beyond) and keeps only the largest `time_at` in each bucket, so
+    backfilled history loses resolution silently. Check `<table>._write` for the real outcome.
+    """
+
+    def __init__(self, targetTable=None, debug=None):
+        self.targetTable = getattr(targetTable, "name", targetTable) if targetTable else ""
+        self.debug = _env_debug() if debug is None else bool(debug)
+
+    def to_dict(self) -> dict:
+        d = {"targetTable": self.targetTable}
+        if self.debug:
+            d["debug"] = True
+        return d
+
+    def to_proto_config(self) -> bytes:
+        return _json_dumps(self.to_dict())
+
+    def for_bundle(self, number: int) -> "TimeTableWriteHandler":
+        """The config carries no bundle identity, so every bundle reuses this instance; returns
+        self to satisfy backfill's handler.for_bundle(n) protocol (cf. NormalTableWriteHandler)."""
+        return self
+
+    def to_proto_type(self) -> str:
+        return "TimeTableWriteHandler"

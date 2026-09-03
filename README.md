@@ -9,7 +9,8 @@ ChainTable blockX Python SDK —— 任务层。
   - CallConfig：`BlockTableCallConfig`（实时）/ `InputsCallConfig`（批处理、dry-run）/
     `BlockBundleCallConfig(Template)`（回填）
   - ResultHandler：`BlockTableWriteHandler`（写 L2，`block=` 实时 / `block_bundle=` 回填）/
-    `NormalTableWriteHandler`（写 L1）/ `ReturnValueHandler`（不落库）
+    `NormalTableWriteHandler`（写 L1）/ `TimeTableWriteHandler`（写时间表）/
+    `ReturnValueHandler`（不落库）
   - 其它：`TaskBuilder` / `Task` / `TaskResult` / `Function` / `function.call`（子调用）/
     `backfill_block_bundles` / `BackfillSummary` / `bundle_height_range`
 - `blockx/_grpc_client/` —— 内部 gRPC 客户端（Coordinator + Worker），用户一般不直接 import
@@ -152,6 +153,32 @@ handler = NormalTableWriteHandler(
 - `condition` 列不能为空、不能是主键 `id`，非法值在构造 handler 时立即报错。
 - 整条任务的搭法和 §1.1 完全一样，只是把 handler 从 `BlockTableWriteHandler` 换成 `NormalTableWriteHandler`。
 
+§1.3 写入【时间表】：`TimeTableWriteHandler`
+
+目标是一张**时间表**（某个 id 的值沿物理时间变化，blockdb-py 的 `TimeTable`）时用它。
+config 只有 `targetTable`，两边集群都注册、形状一样——block 集群走一次实时 `UpsertTimeRows`，
+bundle 集群走一个 BatchWrite `time_upsert` job，调用方不用管：
+
+```python
+from blockx import TimeTableWriteHandler
+
+handler = TimeTableWriteHandler(targetTable='chaintabledev.price_token')
+```
+
+契约在**函数返回值**上，服务端写之前统一校验：
+
+```python
+def price_at(block):
+    return {"id": "0xabc", "time_at": "2026-08-31T10:15:00Z", "value": 123.45}
+```
+
+- 每行**恰好** `id` / `time_at` / `value` 三个字段且都非 `null`；`time_at` 是 RFC3339 **字符串**
+  （epoch int / datetime 会被拒），`value` 是数字。
+- **一个 task 的所有行必须同一个 `time_at`**（block 集群拿第一行的时间填 request，行不一致整个
+  task `PLUGIN_FAILED`，写之前就拦下）。要写多个时间点就拆成多个 task。
+- 成功只代表请求被受理 / job 已 commit：服务端还会按数据年龄分桶（3 天内按分钟、100 天内按小时、
+  更早按天），同桶只留 `time_at` 最大的点——**回填老数据分辨率会被静默吃掉**。真实结果看 `<表>._write`。
+
 ## 已知约束 / 注意事项
 
 - **Function 暂只支持 inline 模式**：`func=callable` 会用 `inspect.getsource`
@@ -159,7 +186,8 @@ handler = NormalTableWriteHandler(
 - **函数只管算，不管写**：返回 `dict` / `list[dict]`（`None` = 丢弃该行），由 ResultHandler 统一落库，别在函数里自己写表。
 - **数据列类型还原**：worker 当前把 `FLOAT` 等数值列以 `str` 传给函数，做比较 / 算术前需自行 `float()`。
 - **两套集群**：`BlockTableCallConfig` 走 block 集群，`InputsCallConfig` / `BlockBundleCallConfig` 走
-  bundle 集群。两边都注册了 `BlockTableWriteHandler` / `NormalTableWriteHandler`，但
+  bundle 集群。两边都注册了 `BlockTableWriteHandler` / `NormalTableWriteHandler` /
+  `TimeTableWriteHandler`，但
   **`BlockTableWriteHandler` 同名两套实现**——block 集群那套逐块写、只认 `block=`，bundle 集群
   那套按 bundle 批量写、只认 `block_bundle=`，形状发错集群服务端要等所有 call 算完才在写入阶段
   拒（SDK 已在提交前拦一道，见 `_check_handler_cluster`）。`ReturnValueHandler` 只有 block 集群有，

@@ -24,6 +24,7 @@ from blockx._call_config import BlockBundleCallConfigTemplate
 from blockx._handler import (
     BlockTableWriteHandler,
     NormalTableWriteHandler,
+    TimeTableWriteHandler,
 )
 
 # -- update orchestration constants (see docs/pipeline-plan.md §1/§3; tunable after proxy measurements) --
@@ -158,6 +159,37 @@ def _block_table_meta(table_name):
         raise
     bt = (meta or {}).get("block_table") or {}
     return bt if bt.get("id") else None
+
+
+def _target_kind(table_name) -> str:
+    """Which kind of table the pipeline is writing into, i.e. which write handler it needs:
+
+        "block"  -> an L2 block table   -> BlockTableWriteHandler
+        "time"   -> a time table        -> TimeTableWriteHandler
+        "normal" -> a plain L1 table    -> NormalTableWriteHandler
+
+    A time table is not a block table (`GetBlockTable` answers NOT_FOUND for it, exactly like for
+    an L1 table), so the L2 probe alone cannot tell the two apart and every time-table target
+    would silently be written as a normal upsert. The generic table meta does distinguish them:
+    `type` is `event` / `state` for a block table, `time` for a time table and `table` (or empty
+    on older tables) for a plain one -- all four spellings measured against prod meta.
+
+    Called once per backfill / update run, so the extra GetTable RPC does not repeat.
+    """
+    import grpc
+    from blockdb._grpc_client.blockdb import get_table
+
+    try:
+        resp = _retry_read(f"query the table meta of {table_name}",
+                           lambda: get_table(table_name))
+    except grpc.RpcError as e:
+        if e.code() == grpc.StatusCode.NOT_FOUND:
+            resp = None     # _assert_table_exists reports a missing table with a better message
+        else:
+            raise
+    if ((resp or {}).get("table") or {}).get("type") == "time":
+        return "time"
+    return "block" if _block_table_meta(table_name) is not None else "normal"
 
 
 _start_height_cache = {}
@@ -653,7 +685,9 @@ class Pipeline:
 
     Args:
         triggers:     list[Trigger] (or equivalent dicts). At least one.
-        target_table: target table name (or a table object with .name).
+        target_table: target table name (or a table object with .name). Its kind decides the write
+                      handler on its own (`_target_kind`): an L2 block table, a time table (whose
+                      function returns `{id, time_at, value}` points) or a plain L1 table.
         depends:      strictly required upstream tables: they trigger nothing and are not passed
                       as arguments, but the function looks rows up in them inside the worker, so
                       heights where they are not ready are never processed. In the realtime phase
@@ -661,7 +695,8 @@ class Pipeline:
                       they count towards the height threshold together with the trigger sources
                       (see `_upstream_names`).
         condition:    optional, only meaningful when writing a plain L1 table, forwarded to
-                      NormalTableWriteHandler.
+                      NormalTableWriteHandler (a block table and a time table have no conditional
+                      update, and ignore it).
 
     **The same table may appear in both triggers and depends** ("dual membership" below), e.g. when
     its new rows should trigger the function and the function also looks up its own already
@@ -733,14 +768,17 @@ class Pipeline:
         """The highest height every upstream (depends included) has reached contiguously."""
         return _source_latest_height(self._upstream_names())
 
-    def _make_bundle_write_handler(self, is_l2):
-        """Write handler for the bundle stage (is_l2 is looked up once by the caller and passed in
-        so meta is not queried repeatedly):
-        L2 -> a `BlockTableWriteHandler` template (no block_bundle; backfill instantiates it per
-        bundle with for_bundle(n); condition is meaningless for L2 and ignored);
-        L1 -> a `NormalTableWriteHandler` (condition forwarded)."""
-        if is_l2:
+    def _make_bundle_write_handler(self, kind):
+        """Write handler for the bundle stage (kind is looked up once by the caller and passed in
+        so meta is not queried repeatedly, see `_target_kind`):
+        block -> a `BlockTableWriteHandler` template (no block_bundle; backfill instantiates it per
+        bundle with for_bundle(n); condition is meaningless for a block table and ignored);
+        time  -> a `TimeTableWriteHandler` (condition is not part of that protocol and ignored);
+        normal -> a `NormalTableWriteHandler` (condition forwarded)."""
+        if kind == "block":
             return BlockTableWriteHandler(targetTable=self.target_table)
+        if kind == "time":
+            return TimeTableWriteHandler(targetTable=self.target_table)
         return NormalTableWriteHandler(
             targetTable=self.target_table, condition=self.condition)
 
@@ -832,7 +870,7 @@ class Pipeline:
 
         t_all = time.monotonic()
         trigger_sources = self._trigger_sources()
-        is_l2 = _block_table_meta(self.target_table) is not None  # queried once, used by both stages
+        kind = _target_kind(self.target_table)   # queried once, used by both stages
         full_bundles, block_ranges = _split_bundle_range(block_start, block_end)
 
         n_batched = (full_bundles[1] - full_bundles[0] + 1) * BUNDLE_SIZE if full_bundles else 0
@@ -851,8 +889,8 @@ class Pipeline:
 
         # config / handler shared by both stages (the final retries reuse them to rerun the failures)
         bundle_config = BlockBundleCallConfigTemplate(triggerSources=trigger_sources)
-        bundle_handler = self._make_bundle_write_handler(is_l2)
-        make_handler = self._block_handler_factory(is_l2)
+        bundle_handler = self._make_bundle_write_handler(kind)
+        make_handler = self._block_handler_factory(kind)
 
         # Whole-bundle stage: the existing bundle backfill (failures collected into the summary,
         # progress printed)
@@ -1010,12 +1048,15 @@ class Pipeline:
                       f"still empty).", flush=True)
         return origin
 
-    def _block_handler_factory(self, is_l2):
-        """Return make_handler(block) -- L2 writes a block table (the handler carries that block);
-        L1 writes a normal table (condition forwarded)."""
-        if is_l2:
+    def _block_handler_factory(self, kind):
+        """Return make_handler(block) -- a block-table target writes the block it carries; a time
+        table and a plain L1 table have no block identity in their config, so every block reuses
+        the same shape (condition forwarded for the L1 one only)."""
+        if kind == "block":
             return lambda blk: BlockTableWriteHandler(
                 targetTable=self.target_table, block=blk)
+        if kind == "time":
+            return lambda blk: TimeTableWriteHandler(targetTable=self.target_table)
         cond = self.condition
         return lambda blk: NormalTableWriteHandler(
             targetTable=self.target_table, condition=cond)
@@ -1267,18 +1308,19 @@ class Pipeline:
         with one `pipe.backfill(...)`. If the realtime phase turned back to fill holes, it would
         crawl block by block while missing new events and fall further behind.
 
-        - L1 target: no height progress, so filling is skipped and realtime starts immediately
-          (start_at = now - l1_lookback_s, 20min by default).
+        - L1 or time-table target: no height progress, so filling is skipped and realtime starts
+          immediately (start_at = now - l1_lookback_s, 20min by default).
 
         Status is printed throughout: filling or realtime, which height was processed, and who we
         are waiting on while idle. Users need no print of their own.
         """
-        is_l2 = _block_table_meta(self.target_table) is not None
-        make_handler = self._block_handler_factory(is_l2)
+        kind = _target_kind(self.target_table)
+        make_handler = self._block_handler_factory(kind)
 
-        if not is_l2:
+        if kind != "block":
+            what = "a time table" if kind == "time" else "a plain L1 table"
             print("=" * 56, flush=True)
-            print(f"[update] target = {self.target_table} (a plain L1 table, no block height progress)", flush=True)
+            print(f"[update] target = {self.target_table} ({what}, no block height progress)", flush=True)
             print(f"[update] source = {', '.join(self._source_names())}", flush=True)
             print("[update] no height to resume from -> skipping [fill blocks], going straight to [realtime]", flush=True)
             _print_submit_caveat(self.target_table)
