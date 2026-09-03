@@ -92,7 +92,11 @@ def _retry_read(what, call):
         try:
             return call()
         except grpc.RpcError as e:  # noqa: PERF203
-            if left == 0 or e.code() not in retryable:
+            # Throttling arrives as RESOURCE_EXHAUSTED too, but it is the one thing in that set
+            # retrying cannot help: the allowance is gone, and seven more reads only hammer the
+            # guard that is already shedding this caller.
+            from blockx._grpc_client.blockx.task import is_usage_throttled
+            if left == 0 or e.code() not in retryable or is_usage_throttled(e):
                 raise
             detail = str(e.details() or "").replace("\n", " ")[:200]
             print(f"[pipeline] {what} failed ({e.code().name}: {detail})"
