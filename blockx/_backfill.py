@@ -168,35 +168,6 @@ def _written_rows(result) -> int:
     return 0
 
 
-def _abort_if_throttled(err, what: str) -> None:
-    """Re-raise a usage-throttle rejection instead of letting the caller fold it into a failed
-    unit; anything else returns and is handled as before.
-
-    Being throttled does not mean "this bundle is bad". The backend is turning this caller's
-    traffic away, so the units after it are about to hit the same wall, and every one the loop
-    then records is a hole in the target table. Collecting them is how a throttled backfill came
-    to print its failures and still exit 0: the summary said some submissions failed, nothing
-    raised, the process ended normally and the schedule reported success over incomplete data.
-
-    Raising travels out through map_submit to the calling thread, which cancels whatever else is
-    in flight and fails the process -- a scheduled run goes red instead of quietly leaving gaps.
-    Nothing below retried it either (see task.submit_task / reserve_worker_slot): being throttled
-    means the allowance is gone, and retrying cannot make more of it, so the first one is final.
-    Every other failure keeps the old treatment -- collected, retried at the end, printed.
-
-    The server's message is quoted verbatim, no SDK wording layered on top of it.
-    """
-    from blockx._grpc_client.blockx.task import is_usage_throttled  # lazy: keeps grpc off the import path
-
-    if not is_usage_throttled(err):
-        return
-    raise RuntimeError(
-        f"aborted: {what} was throttled by the backend -- {err.details() or err}. "
-        f"The remaining work was not submitted, because continuing would leave gaps in the "
-        f"target table. Rerun the range once the limit clears."
-    ) from err
-
-
 async def _run_one(bundle_id, config, handler, retry, timeout, gate):
     """Submit a single bundle, retrying at most `retry` times. Returns
     (bundle_id, ok, code, msg, written).
@@ -227,7 +198,6 @@ async def _run_one(bundle_id, config, handler, retry, timeout, gate):
         except asyncio.CancelledError:   # a whole-run abort must not be retried as "this bundle failed"
             raise
         except Exception as e:  # noqa: BLE001 -- any submit exception becomes a failure code, keep retrying
-            _abort_if_throttled(e, f"bundle {bundle_id}")
             last_code = f"EXC:{type(e).__name__}"
             last_message = str(e)
     return (bundle_id, False, last_code, last_message, 0)
