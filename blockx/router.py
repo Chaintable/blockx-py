@@ -109,6 +109,37 @@ def _extract_list_column(row: Optional[dict], *keys: str) -> list[str]:
     return []
 
 
+def _extract_vector_column(row: Optional[dict], *keys: str) -> Optional[list[float]]:
+    """Extract a pre-encoded feature vector from a row; accepts a LIST/DICT column of numbers
+    or a JSON-str fallback.
+
+    Returns ``None`` when the column is absent, empty, or not numeric so callers can fall
+    back to in-process encoding.
+    """
+    raw = _row_first(row, *keys)
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        nums = raw
+    elif isinstance(raw, tuple):
+        nums = list(raw)
+    elif isinstance(raw, str):
+        try:
+            obj = json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+        if isinstance(obj, list):
+            nums = obj
+        else:
+            return None
+    else:
+        return None
+    try:
+        return [float(x) for x in nums]
+    except (TypeError, ValueError):
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Router
 # ---------------------------------------------------------------------------
@@ -259,9 +290,12 @@ class Router:
              ``block_height``, filtered on ``original_id`` = ``feature_object["id"]``; the
              archive row ``id`` is a 32-byte hash, so it is keyed by ``original_id``, not the
              address);
-          2. blockdb ``contract.code_features`` -> ``opcode_counter`` / ``function_selectors`` /
-             ``event_selectors`` (by ``id`` = code_hash);
-          3. chaintable/router-aligned Encoder (MinHash k=128 + L2-normalised opcode counts)
+          2. blockdb ``contract.code_features`` -> run by ``id`` = code_hash; if the row
+             carries a pre-encoded ``feature_vector`` column it is returned directly (the
+             whole encode is skipped); otherwise the raw ``opcode_counter`` /
+             ``function_selectors`` / ``event_selectors`` are read and encoded in-process;
+          3. pre-encoded ``feature_vector`` fast path (when present), else the
+             chaintable/router-aligned Encoder (MinHash k=128 + L2-normalised opcode counts)
              into a 384-dimension float32-truncated vector.
 
         Even if ``feature_object`` carries a ``code_hash`` it is ignored: the code_hash is
@@ -304,7 +338,15 @@ class Router:
                     f"contract.code_features has no row for id={code_hash}"
                 )
 
-            # 3) encode
+            # 3) Pre-encoded feature_vector fast path, else in-process encode.
+            _vec = _extract_vector_column(feature_row, "feature_vector")
+            if _vec is not None:
+                # code_features carries a pre-encoded vector: skip the Candidate build and
+                # the Encoder computation, hand the vector straight through.
+                return {
+                    "vector": _vec,
+                    "code_hash": code_hash,
+                }
             from blockx._encoder import Candidate
 
             cand = Candidate(
