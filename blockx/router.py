@@ -391,11 +391,6 @@ class Router:
             #    encode in-process. Whatever we resolved is written back to the LRU so the
             #    next lookup for this code_hash is served from memory (no re-read, no
             #    re-encode -- the "db has no write-back" gap).
-            #
-            #    An encode that cannot produce a vector (e.g. a code_features row with no
-            #    selectors/opcodes raises ValueError) is cached as an empty-list sentinel, so
-            #    a subsequent LRU hit returns the empty vector instead of re-attempting the
-            #    doomed encode. The LRU is authoritative on a hit even for empty values.
             _vec = _extract_vector_column(feature_row, "feature_vector")
             if _vec is None:
                 _vec = _FEATURE_VEC_LRU.get(code_hash)  # mem cache (refreshes recency)
@@ -408,12 +403,7 @@ class Router:
                         function_selectors=_extract_list_column(feature_row, "function_selectors"),
                         event_selectors=_extract_list_column(feature_row, "event_selectors"),
                     )
-                    try:
-                        _vec = _get_encoder().encode(cand)
-                    except Exception:
-                        # Negative cache: an unencodable contract stays empty so we don't
-                        # pay the encode cost (and the ValueError) on every subsequent lookup.
-                        _vec = []
+                    _vec = _get_encoder().encode(cand)
                 _FEATURE_VEC_LRU.put(code_hash, _vec)  # write back (encode result or mem hit)
             return {
                 "vector": _vec,
