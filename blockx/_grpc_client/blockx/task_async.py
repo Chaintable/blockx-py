@@ -39,7 +39,6 @@ from blockx._grpc_client.blockx.task import (  # reuse the sync definitions, do 
     _to_proto_task_input,
     _worker_stub,
     is_slot_lost,
-    is_usage_throttled,
 )
 
 import blockx_pb2          # noqa: E402  (task.py already injected the pb2 path)
@@ -83,14 +82,19 @@ NULL_GATE = _NullGate()
 async def reserve_slot(task_id: str,
                        timeout: float = DEFAULT_RESERVE_TIMEOUT,
                        retry_interval: float = DEFAULT_RESERVE_RETRY_INTERVAL,
-                       cluster: str = CLUSTER_BLOCK):
+                       cluster: str = CLUSTER_BLOCK,
+                       gate=None):
     """Get (worker_addr, slot_id) from the coordinator; semantics identical to the sync
     reserve_worker_slot.
 
-    **Running out of slots is a [temporary] state** (empty slot_id or a capacity
-    RESOURCE_EXHAUSTED) -> back off and retry forever, unconstrained by `timeout`; a coordinator
-    actually in trouble retries within `timeout` and raises when it expires; a usage limit
-    (is_usage_throttled) is not retried at all and raises on the first one.
+    gate: the caller's SlotGate, used for reporting only -- the rate-limit notice quotes its
+          in-flight counts so "run fewer things at once" comes with the current number. The gate
+          is held *around* this call by submit_and_wait, not acquired in here.
+
+    **Running out of slots is a [temporary] state** (empty slot_id or RESOURCE_EXHAUSTED, whether
+    that is the cluster being full or the account's rate window) -> back off and retry forever,
+    unconstrained by `timeout`; only other errors (a coordinator actually in trouble) retry within
+    `timeout` and raise when it expires.
 
     The "still queueing" notice shares one per-cluster throttling state with the sync version
     (_maybe_warn_waiting) -- hundreds of coroutines wait on this path at once, and each shouting
@@ -115,10 +119,10 @@ async def reserve_slot(task_id: str,
                 return resp
             transient = True  # empty slot_id = no slot for the moment
         except grpc.RpcError as e:
-            if is_usage_throttled(e):
-                raise            # out of allowance: not retried at all, fail with the server's message
             if e.code() == grpc.StatusCode.RESOURCE_EXHAUSTED:
-                transient = True  # slots full = temporary (finished tasks release them)
+                # Cluster full or account rate window full: both come back on their own, both
+                # queue; only the notice's wording differs (see the sync twin).
+                transient = True
                 transient_detail = e.details() or ""
             else:
                 last_err = e
@@ -132,7 +136,8 @@ async def reserve_slot(task_id: str,
             # Out of slots -> back off indefinitely, ignoring the deadline
             if waiting_since is None:
                 waiting_since = now
-            _maybe_warn_waiting(cluster, now - waiting_since, detail=transient_detail)
+            _maybe_warn_waiting(cluster, now - waiting_since, detail=transient_detail,
+                                gate=gate)
         else:
             # Non-transient error -> retry within timeout, then raise
             waiting_since = None
@@ -151,9 +156,9 @@ async def submit_task(task_input, slot_id: str,
     """Submit a task to the worker via the proxy (slot_worker_addr goes in a header so the proxy
     routes to that pod).
 
-    cluster picks the worker service; a capacity RESOURCE_EXHAUSTED is retried within
-    throttle_budget while a usage-limit one is not retried at all, same contract as the sync
-    submit_task (see its docstring).
+    cluster picks the worker service; RESOURCE_EXHAUSTED is retried within throttle_budget, same
+    contract as the sync submit_task (see its docstring for why submit retries but reserve does
+    not).
     """
     stub = _worker_stub(cluster, connection.worker_channel_async())
     req = blockx_pb2.SubmitTaskRequest(task=task_input, slot_id=slot_id)
@@ -170,7 +175,6 @@ async def submit_task(task_input, slot_id: str,
             )
         except grpc.RpcError as e:
             if (e.code() != grpc.StatusCode.RESOURCE_EXHAUSTED
-                    or is_usage_throttled(e)
                     or loop.time() >= deadline):
                 raise
         await asyncio.sleep(interval)
@@ -295,7 +299,7 @@ async def submit_and_wait(task_input,
     # stays honest.
     for round_no in range(SUBMIT_SLOT_ROUNDS):
         async with gate.reserving():
-            slot = await reserve_slot(task_input.task_id, cluster=cluster)
+            slot = await reserve_slot(task_input.task_id, cluster=cluster, gate=gate)
         try:
             async with gate.running():
                 return await run_on_slot(task_input, slot, poll_interval=poll_interval,
