@@ -67,8 +67,26 @@ RESERVE_WARN_MIN_INTERVAL_S = 1.0
 _reserve_warn_state = {}
 
 
+def _describe_load(gate) -> str:
+    """The caller's own in-flight counts, for the rate-limit notice.
+
+    That notice tells the user to run fewer things at once, which is only actionable if they can
+    see how many that currently is -- the number is theirs to lower, unlike a full cluster. Reads
+    _async_engine.SlotGate's per-stage counters; empty when there is no gate to ask (the serial
+    per-block path, or a caller that passed none), so the notice simply omits the sentence.
+    """
+    describe = getattr(gate, "describe", None)
+    if describe is None:
+        return ""
+    try:
+        return f" This run currently has {describe()}."
+    except Exception:  # noqa: BLE001 -- a notice must never be able to break the wait it reports on
+        return ""
+
+
 def _maybe_warn_waiting(cluster: str, waited_s: float,
-                        first: float = None, cap: float = None, detail: str = "") -> None:
+                        first: float = None, cap: float = None, detail: str = "",
+                        gate=None) -> None:
     """Print a globally throttled per-cluster "still waiting" line; callers only report how long
     they have been waiting, plus the status message the coordinator last answered with.
 
@@ -77,7 +95,8 @@ def _maybe_warn_waiting(cluster: str, waited_s: float,
     told the cluster was out of capacity and probably needed scaling up):
       * `detail` says the account is being throttled -> say so, and say it clears by itself. The
         run is not broken and nothing needs fixing; it is a rate window, and the only lever the
-        user has is running less at once.
+        user has is running less at once -- so this one also reports how much is in flight right
+        now (`gate`, see _describe_load), which is the number that lever moves.
       * `detail` says anything else -> quote it and draw no conclusion; it is the coordinator's
         own account of why, and the SDK has no business paraphrasing it.
       * no `detail` (the coordinator simply returned no slot_id) -> nothing to quote, and "no slot
@@ -100,8 +119,8 @@ def _maybe_warn_waiting(cluster: str, waited_s: float,
         msg = (f"[reserve] your account is being rate-limited, so slots on the {cluster} cluster "
                f"are being held back; waited {int(waited_s)}s. The backend says: {said!r}. This "
                f"is a rate window, not a broken run and not missing capacity: it clears by "
-               f"itself and the wait keeps retrying until it does. To finish sooner, run fewer "
-               f"things at once rather than restarting.")
+               f"itself and the wait keeps retrying until it does.{_describe_load(gate)} To "
+               f"finish sooner, run fewer things at once rather than restarting.")
     elif detail:
         said = str(detail).replace("\n", " ")[:200]
         msg = (f"[reserve] still waiting for a slot on the {cluster} cluster, "

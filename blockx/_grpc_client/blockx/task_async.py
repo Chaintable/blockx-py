@@ -82,9 +82,14 @@ NULL_GATE = _NullGate()
 async def reserve_slot(task_id: str,
                        timeout: float = DEFAULT_RESERVE_TIMEOUT,
                        retry_interval: float = DEFAULT_RESERVE_RETRY_INTERVAL,
-                       cluster: str = CLUSTER_BLOCK):
+                       cluster: str = CLUSTER_BLOCK,
+                       gate=None):
     """Get (worker_addr, slot_id) from the coordinator; semantics identical to the sync
     reserve_worker_slot.
+
+    gate: the caller's SlotGate, used for reporting only -- the rate-limit notice quotes its
+          in-flight counts so "run fewer things at once" comes with the current number. The gate
+          is held *around* this call by submit_and_wait, not acquired in here.
 
     **Running out of slots is a [temporary] state** (empty slot_id or RESOURCE_EXHAUSTED, whether
     that is the cluster being full or the account's rate window) -> back off and retry forever,
@@ -131,7 +136,8 @@ async def reserve_slot(task_id: str,
             # Out of slots -> back off indefinitely, ignoring the deadline
             if waiting_since is None:
                 waiting_since = now
-            _maybe_warn_waiting(cluster, now - waiting_since, detail=transient_detail)
+            _maybe_warn_waiting(cluster, now - waiting_since, detail=transient_detail,
+                                gate=gate)
         else:
             # Non-transient error -> retry within timeout, then raise
             waiting_since = None
@@ -293,7 +299,7 @@ async def submit_and_wait(task_input,
     # stays honest.
     for round_no in range(SUBMIT_SLOT_ROUNDS):
         async with gate.reserving():
-            slot = await reserve_slot(task_input.task_id, cluster=cluster)
+            slot = await reserve_slot(task_input.task_id, cluster=cluster, gate=gate)
         try:
             async with gate.running():
                 return await run_on_slot(task_input, slot, poll_interval=poll_interval,
