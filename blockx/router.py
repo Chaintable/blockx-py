@@ -137,6 +137,8 @@ def _extract_vector_column(row: Optional[dict], *keys: str) -> Optional[list[flo
             return None
     else:
         return None
+    if not nums:
+        return None  # present but empty == not usable as a query vector
     try:
         return [float(x) for x in nums]
     except (TypeError, ValueError):
@@ -178,11 +180,30 @@ class _LruCache:
                 del self._data[oldest]
 
 
+_DEFAULT_FEATURE_VEC_LRU_CAP = 10000
+
+
+def _lru_capacity_from_env() -> int:
+    """Read ROUTER_FF_LRU_CAP, falling back to the default on anything unusable.
+
+    This runs at import time and ``blockx/__init__.py`` imports Router, so a malformed value
+    must never turn into an ``import blockx`` failure for everything else in the SDK.
+    """
+    raw = os.environ.get("ROUTER_FF_LRU_CAP")
+    if raw is None:
+        return _DEFAULT_FEATURE_VEC_LRU_CAP
+    try:
+        cap = int(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_FEATURE_VEC_LRU_CAP
+    return cap if cap > 0 else _DEFAULT_FEATURE_VEC_LRU_CAP
+
+
 # Bounded in-memory LRU for resolved feature vectors. Writes from the encode path (and LRU
 # hits) land here, so code_hashes whose feature_vector is NOT persisted to db still avoid
 # re-encoding on subsequent lookups. Capacity defaults to 10k code_hashes, overridable via
 # ROUTER_FF_LRU_CAP.
-_FEATURE_VEC_LRU = _LruCache(int(os.environ.get("ROUTER_FF_LRU_CAP", "10000")))
+_FEATURE_VEC_LRU = _LruCache(_lru_capacity_from_env())
 
 
 # ---------------------------------------------------------------------------
