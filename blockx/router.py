@@ -15,6 +15,9 @@ Only usable inside the BlockX executor runtime.
 from __future__ import annotations
 
 import json
+import os
+import threading
+from collections import OrderedDict
 from typing import Any, Optional
 
 from blockx.function import _in_executor_runtime
@@ -107,6 +110,100 @@ def _extract_list_column(row: Optional[dict], *keys: str) -> list[str]:
         if isinstance(obj, list):
             return [str(x) for x in obj]
     return []
+
+
+def _extract_vector_column(row: Optional[dict], *keys: str) -> Optional[list[float]]:
+    """Extract a pre-encoded feature vector from a row; accepts a LIST/DICT column of numbers
+    or a JSON-str fallback.
+
+    Returns ``None`` when the column is absent, empty, or not numeric so callers can fall
+    back to in-process encoding.
+    """
+    raw = _row_first(row, *keys)
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        nums = raw
+    elif isinstance(raw, tuple):
+        nums = list(raw)
+    elif isinstance(raw, str):
+        try:
+            obj = json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+        if isinstance(obj, list):
+            nums = obj
+        else:
+            return None
+    else:
+        return None
+    if not nums:
+        return None  # present but empty == not usable as a query vector
+    try:
+        return [float(x) for x in nums]
+    except (TypeError, ValueError):
+        return None
+
+
+class _LruCache:
+    """Thread-safe bounded LRU cache, keyed by code_hash -> list[float].
+
+    ``get`` refreshes recency on a hit and returns a copy so callers can't corrupt a cached
+    vector; ``put`` inserts and evicts the least-recently-used entry once capacity is
+    exceeded.
+    """
+
+    def __init__(self, capacity: int) -> None:
+        if capacity <= 0:
+            raise ValueError("_LruCache: capacity must be > 0")
+        self._cap = capacity
+        self._order: "OrderedDict[Any, None]" = OrderedDict()
+        self._data: dict[Any, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def get(self, key: Any) -> Optional[list[float]]:
+        with self._lock:
+            if key not in self._data:
+                return None
+            self._order.move_to_end(key)  # refresh recency
+            return list(self._data[key])  # copy, protect the cached vector
+
+    def put(self, key: Any, value: list[float]) -> None:
+        with self._lock:
+            if key in self._data:
+                self._order.move_to_end(key)
+            self._data[key] = value
+            self._order[key] = None
+            while len(self._order) > self._cap:
+                oldest = next(iter(self._order))
+                del self._order[oldest]
+                del self._data[oldest]
+
+
+_DEFAULT_FEATURE_VEC_LRU_CAP = 10000
+
+
+def _lru_capacity_from_env() -> int:
+    """Read ROUTER_FF_LRU_CAP, falling back to the default on anything unusable.
+
+    This runs at import time and ``blockx/__init__.py`` imports Router, so a malformed value
+    must never turn into an ``import blockx`` failure for everything else in the SDK.
+    """
+    raw = os.environ.get("ROUTER_FF_LRU_CAP")
+    if raw is None:
+        return _DEFAULT_FEATURE_VEC_LRU_CAP
+    try:
+        cap = int(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_FEATURE_VEC_LRU_CAP
+    return cap if cap > 0 else _DEFAULT_FEATURE_VEC_LRU_CAP
+
+
+# Bounded in-memory LRU for resolved feature vectors. Writes from the encode path (and LRU
+# hits) land here, so code_hashes whose feature_vector is NOT persisted to db still avoid
+# re-encoding on subsequent lookups. Capacity defaults to 10k code_hashes, overridable via
+# ROUTER_FF_LRU_CAP.
+_FEATURE_VEC_LRU = _LruCache(_lru_capacity_from_env())
 
 
 # ---------------------------------------------------------------------------
@@ -259,9 +356,12 @@ class Router:
              ``block_height``, filtered on ``original_id`` = ``feature_object["id"]``; the
              archive row ``id`` is a 32-byte hash, so it is keyed by ``original_id``, not the
              address);
-          2. blockdb ``contract.code_features`` -> ``opcode_counter`` / ``function_selectors`` /
-             ``event_selectors`` (by ``id`` = code_hash);
-          3. chaintable/router-aligned Encoder (MinHash k=128 + L2-normalised opcode counts)
+          2. blockdb ``contract.code_features`` -> run by ``id`` = code_hash; if the row
+             carries a pre-encoded ``feature_vector`` column it is returned directly (the
+             whole encode is skipped); otherwise the raw ``opcode_counter`` /
+             ``function_selectors`` / ``event_selectors`` are read and encoded in-process;
+          3. pre-encoded ``feature_vector`` fast path (when present), else the
+             chaintable/router-aligned Encoder (MinHash k=128 + L2-normalised opcode counts)
              into a 384-dimension float32-truncated vector.
 
         Even if ``feature_object`` carries a ``code_hash`` it is ignored: the code_hash is
@@ -304,17 +404,30 @@ class Router:
                     f"contract.code_features has no row for id={code_hash}"
                 )
 
-            # 3) encode
-            from blockx._encoder import Candidate
+            # 3) Resolve the query vector: db feature_vector -> mem LRU -> in-process encode.
+            #
+            #    note: get_row on code_features is always read above (db-first), so the db's
+            #    precomputed feature_vector is naturally available when present. Only when it
+            #    is absent do we fall through to the mem LRU, and only when that misses do we
+            #    encode in-process. Whatever we resolved is written back to the LRU so the
+            #    next lookup for this code_hash is served from memory (no re-read, no
+            #    re-encode -- the "db has no write-back" gap).
+            _vec = _extract_vector_column(feature_row, "feature_vector")
+            if _vec is None:
+                _vec = _FEATURE_VEC_LRU.get(code_hash)  # mem cache (refreshes recency)
+                if _vec is None:
+                    from blockx._encoder import Candidate
 
-            cand = Candidate(
-                id=code_hash,
-                opcode_counter=_extract_dict_column(feature_row, "opcode_counter"),
-                function_selectors=_extract_list_column(feature_row, "function_selectors"),
-                event_selectors=_extract_list_column(feature_row, "event_selectors"),
-            )
+                    cand = Candidate(
+                        id=code_hash,
+                        opcode_counter=_extract_dict_column(feature_row, "opcode_counter"),
+                        function_selectors=_extract_list_column(feature_row, "function_selectors"),
+                        event_selectors=_extract_list_column(feature_row, "event_selectors"),
+                    )
+                    _vec = _get_encoder().encode(cand)
+                _FEATURE_VEC_LRU.put(code_hash, _vec)  # write back (encode result or mem hit)
             return {
-                "vector": _get_encoder().encode(cand),
+                "vector": _vec,
                 "code_hash": code_hash,
             }
 
