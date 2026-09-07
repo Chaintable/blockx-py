@@ -76,8 +76,18 @@ def _retry_read(what, call):
     internal error into that code (including raw MySQL "table does not exist" text), so at worst
     a genuine error takes 7 more seconds to report the same thing, in exchange for surviving real
     blips.
+
+    `RESOURCE_EXHAUSTED` is retryable too, but not when it is the account's usage throttle
+    (`is_usage_throttled`): that allowance is a sliding window measured in minutes, so the
+    1s/2s/4s this loop can spend buys nothing -- it just fails the same way seven seconds later,
+    dressed up as a generic blip. Raise immediately instead, so the caller sees a clear
+    "you are being throttled" error rather than a pipeline that looks like it died from a random
+    backend hiccup. (Unlike `reserve_worker_slot`, which backs off indefinitely because the whole
+    call is meant to wait for a slot, `update()`'s read loop is not -- a throttled read should
+    surface, not be swallowed by a retry that cannot outlast the window.)
     """
     import grpc  # lazy import: only used to inspect status codes, and like blockdb-py it must not become an `import blockx` dependency
+    from blockx._grpc_client.blockx.task import is_usage_throttled
 
     retryable = {
         grpc.StatusCode.UNAVAILABLE,
@@ -92,7 +102,7 @@ def _retry_read(what, call):
         try:
             return call()
         except grpc.RpcError as e:  # noqa: PERF203
-            if left == 0 or e.code() not in retryable:
+            if left == 0 or e.code() not in retryable or is_usage_throttled(e):
                 raise
             detail = str(e.details() or "").replace("\n", " ")[:200]
             print(f"[pipeline] {what} failed ({e.code().name}: {detail})"
