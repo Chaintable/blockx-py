@@ -90,9 +90,11 @@ def _maybe_warn_waiting(cluster: str, waited_s: float,
     """Print a globally throttled per-cluster "still waiting" line; callers only report how long
     they have been waiting, plus the status message the coordinator last answered with.
 
-    Three wordings, because "waiting for a slot" has three different causes and telling the user
+    Four wordings, because "waiting for a slot" has four different causes and telling the user
     the wrong one costs them a debugging session (it already did once: a rate-limited run was
     told the cluster was out of capacity and probably needed scaling up):
+      * `detail` says the proxy is rate-limiting this instance -> say so; it is this run going too
+        fast at the coordinator, it clears in milliseconds, and the lever is running less at once.
       * `detail` says the account is being throttled -> say so, and say it clears by itself. The
         run is not broken and nothing needs fixing; it is a rate window, and the only lever the
         user has is running less at once -- so this one also reports how much is in flight right
@@ -114,7 +116,13 @@ def _maybe_warn_waiting(cluster: str, waited_s: float,
     if now < due:
         return
     _reserve_warn_state[cluster] = (now + interval, min(interval * 2, cap))
-    if detail and _THROTTLE_DETAIL_MARKER in str(detail).lower():
+    if detail and _RATE_LIMIT_DETAIL_MARKER in str(detail).lower():
+        msg = (f"[reserve] this instance is asking for slots faster than the proxy will pass them "
+               f"on (100 requests/s), so reserves on the {cluster} cluster are being paced; "
+               f"waited {int(waited_s)}s. Nothing is broken and no slot was lost -- the allowance "
+               f"refills every 10ms and the wait keeps retrying.{_describe_load(gate)} If this "
+               f"line keeps coming, run fewer things at once.")
+    elif detail and _THROTTLE_DETAIL_MARKER in str(detail).lower():
         said = str(detail).replace("\n", " ")[:200]
         msg = (f"[reserve] your account is being rate-limited, so slots on the {cluster} cluster "
                f"are being held back; waited {int(waited_s)}s. The backend says: {said!r}. This "
@@ -171,6 +179,28 @@ CLIENT_WAIT_CEILING = float(os.environ.get("BLOCKX_TASK_CLIENT_WAIT_CEILING", "3
 # Match on the throttle marker rather than on the slot one, so anything unrecognised (an older
 # backend, a reworded capacity message) keeps the previous queueing behaviour.
 _THROTTLE_DETAIL_MARKER = "throttled for "
+
+# A *third* thing a reserve can be rejected for, and the only one that is not RESOURCE_EXHAUSTED:
+# since emulator fb00476 the proxy also caps ReserveWorkerSlot at 100 requests/s per instance
+# (`rate.NewLimiter(100, 500)`, so 500 may go at once and then 100/s), answering
+# `FAILED_PRECONDITION: rate limit exceeded`. It is a **per-instance, per-second** cap that refills
+# in 10ms, unrelated to the account's paid rate window above -- this one is about how hard this one
+# notebook is hammering the coordinator right now.
+#
+# It queues like the other two: the rejection happens in the proxy before anything is reserved, so
+# nothing was taken and nothing leaked, and the allowance is back in milliseconds. What it must
+# **not** do is fall through to the generic error path, where FAILED_PRECONDITION means "this slot
+# is dead" (is_slot_lost) -- hence matching on the message, not the code.
+_RATE_LIMIT_DETAIL_MARKER = "rate limit exceeded"
+
+
+def is_rate_limited(err) -> bool:
+    """Whether *err* is the proxy's per-instance rate limit (see _RATE_LIMIT_DETAIL_MARKER),
+    rather than any of the other things FAILED_PRECONDITION carries."""
+    return (isinstance(err, grpc.RpcError)
+            and err.code() == grpc.StatusCode.FAILED_PRECONDITION
+            and _RATE_LIMIT_DETAIL_MARKER in (err.details() or "").lower())
+
 
 # Reserve retries indefinitely (nothing is held yet, see reserve_worker_slot). Submit cannot do
 # that: a slot is already held by then and it has a server-side TTL, so backing off forever would
@@ -279,8 +309,9 @@ def reserve_worker_slot(task_id: str,
 
     The account's rate limit arrives the same way (RESOURCE_EXHAUSTED, from the proxy) and is
     **also** temporary -- it is a sliding window, so the allowance returns on its own -- so it
-    takes the same indefinite backoff and never raises. The two only differ in what the waiting
-    notice says (see is_usage_throttled).
+    takes the same indefinite backoff and never raises. So does the proxy's per-instance
+    100 requests/s cap, which arrives as `FAILED_PRECONDITION: rate limit exceeded` and refills in
+    10ms (see is_rate_limited). The three only differ in what the waiting notice says.
 
     While waiting for a slot, a "still queueing" line goes to stderr (throttling rules in
     _maybe_warn_waiting) so that "infinite backoff" does not look like a hang.
@@ -308,9 +339,10 @@ def reserve_worker_slot(task_id: str,
                 return resp
             transient = True  # empty slot_id = no slot for the moment
         except grpc.RpcError as e:
-            if e.code() == grpc.StatusCode.RESOURCE_EXHAUSTED:
-                # Either the cluster is full or the account's rate window is; both come back on
-                # their own, so both queue. Only the notice's wording tells them apart.
+            if e.code() == grpc.StatusCode.RESOURCE_EXHAUSTED or is_rate_limited(e):
+                # The cluster is full, the account's rate window is, or the proxy is pacing this
+                # instance; all three come back on their own, so all three queue. Only the
+                # notice's wording tells them apart.
                 transient = True
                 transient_detail = e.details() or ""
             else:
@@ -342,9 +374,15 @@ def is_slot_lost(err) -> bool:
     blockx maps ErrInvalidSlot -- slotId not found, slot not in ALLOCATED state, slotId bound to
     a different taskId -- to FAILED_PRECONDITION. Resubmitting on the same slot can never
     succeed after that; only reserving a new one can.
+
+    The proxy's rate limit shares that code but means the opposite (the call never reached the
+    worker and the slot is untouched), so it is excluded. Today it cannot actually appear here --
+    the proxy limits ReserveWorkerSlot, not SubmitTask -- but "throw the slot away" is an
+    expensive thing to get wrong if that ever changes.
     """
     return (isinstance(err, grpc.RpcError)
-            and err.code() == grpc.StatusCode.FAILED_PRECONDITION)
+            and err.code() == grpc.StatusCode.FAILED_PRECONDITION
+            and not is_rate_limited(err))
 
 
 def submit_task(task_input, slot_id: str,
