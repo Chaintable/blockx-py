@@ -327,7 +327,7 @@ class Router:
             normal and skipped rather than raised.
         """
         encoded = self._encode(chain_id, feature_object)  # -> {"vector": [...], "code_hash": ...}
-        if not encoded["code_hash"]:
+        if encoded["code_hash"] is None:
             # Self-destructed contract: no code_hash to encode against. Treat as normal --
             # skip the lookup and return no matching functions rather than failing the task.
             return []
@@ -375,7 +375,7 @@ class Router:
 
         Returns a dict ``{"vector": <list[float]>, "code_hash": <str>}``; the consumer decides
         what to send on the wire. For a self-destructed contract (the archive row has an empty
-        ``code_hash``) returns ``{"vector": [], "code_hash": ""}`` -- the caller treats this as
+        ``code_hash``) returns ``{"vector": [], "code_hash": None}`` -- the caller treats this as
         a normal "skip" and returns no functions rather than erroring.
 
         Raises:
@@ -409,7 +409,7 @@ class Router:
                 # Never query contract.code_features with an empty id -- blockdb rejects a
                 # 0-byte HASH ("invalid HASH value length: got 0, want 32"). Signal "no
                 # result" so the caller skips the request instead of failing the task.
-                return {"vector": [], "code_hash": ""}
+                return {"vector": [], "code_hash": None}
 
             # 2) contract.code_features: id = code_hash -> opcode/selectors
             feature_row = _BlockdbTable("contract.code_features").get_row(code_hash)
