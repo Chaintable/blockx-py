@@ -323,8 +323,14 @@ class Router:
 
         Returns:
             list[str]: the matching function_ids in hit order (score >= ``_MIN_SCORE``).
+            ``[]`` for a self-destructed contract (no code_hash) -- that case is treated as
+            normal and skipped rather than raised.
         """
         encoded = self._encode(chain_id, feature_object)  # -> {"vector": [...], "code_hash": ...}
+        if not encoded["code_hash"]:
+            # Self-destructed contract: no code_hash to encode against. Treat as normal --
+            # skip the lookup and return no matching functions rather than failing the task.
+            return []
         # Today only the float-array vector is sent on the wire (the backend's
         # parseQueryParam expects a JSON float array). Future versions may send the whole
         # encoded dict, at which point the backend changes too.
@@ -368,7 +374,9 @@ class Router:
         always re-read from blockdb (by design).
 
         Returns a dict ``{"vector": <list[float]>, "code_hash": <str>}``; the consumer decides
-        what to send on the wire.
+        what to send on the wire. For a self-destructed contract (the archive row has an empty
+        ``code_hash``) returns ``{"vector": [], "code_hash": ""}`` -- the caller treats this as
+        a normal "skip" and returns no functions rather than erroring.
 
         Raises:
             LookupError: the blockdb row is missing (contract not registered, or no features).
@@ -390,12 +398,18 @@ class Router:
                 limit=1,
             )
             contract_row = archive_rows[0] if archive_rows else None
-            code_hash = _extract_code_hash(contract_row)
-            if code_hash is None:
+            if contract_row is None:
                 raise LookupError(
                     "contract.contract."
                     f"{chain_id}._archive has no row for original_id={contract_id}"
                 )
+            code_hash = _extract_code_hash(contract_row)
+            if not code_hash:
+                # Self-destructed contract: the archive row carries no usable code_hash.
+                # Never query contract.code_features with an empty id -- blockdb rejects a
+                # 0-byte HASH ("invalid HASH value length: got 0, want 32"). Signal "no
+                # result" so the caller skips the request instead of failing the task.
+                return {"vector": [], "code_hash": ""}
 
             # 2) contract.code_features: id = code_hash -> opcode/selectors
             feature_row = _BlockdbTable("contract.code_features").get_row(code_hash)
