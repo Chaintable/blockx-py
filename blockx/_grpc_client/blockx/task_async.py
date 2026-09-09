@@ -38,6 +38,7 @@ from blockx._grpc_client.blockx.task import (  # reuse the sync definitions, do 
     _maybe_warn_waiting,
     _to_proto_task_input,
     _worker_stub,
+    is_rate_limited,
     is_slot_lost,
 )
 
@@ -91,10 +92,10 @@ async def reserve_slot(task_id: str,
           in-flight counts so "run fewer things at once" comes with the current number. The gate
           is held *around* this call by submit_and_wait, not acquired in here.
 
-    **Running out of slots is a [temporary] state** (empty slot_id or RESOURCE_EXHAUSTED, whether
-    that is the cluster being full or the account's rate window) -> back off and retry forever,
-    unconstrained by `timeout`; only other errors (a coordinator actually in trouble) retry within
-    `timeout` and raise when it expires.
+    **Running out of slots is a [temporary] state** (empty slot_id, RESOURCE_EXHAUSTED -- the
+    cluster being full or the account's rate window -- or the proxy's per-instance rate limit)
+    -> back off and retry forever, unconstrained by `timeout`; only other errors (a coordinator
+    actually in trouble) retry within `timeout` and raise when it expires.
 
     The "still queueing" notice shares one per-cluster throttling state with the sync version
     (_maybe_warn_waiting) -- hundreds of coroutines wait on this path at once, and each shouting
@@ -119,9 +120,11 @@ async def reserve_slot(task_id: str,
                 return resp
             transient = True  # empty slot_id = no slot for the moment
         except grpc.RpcError as e:
-            if e.code() == grpc.StatusCode.RESOURCE_EXHAUSTED:
-                # Cluster full or account rate window full: both come back on their own, both
-                # queue; only the notice's wording differs (see the sync twin).
+            if e.code() == grpc.StatusCode.RESOURCE_EXHAUSTED or is_rate_limited(e):
+                # Cluster full, account rate window full, or the proxy pacing this instance: all
+                # come back on their own and all queue; only the notice's wording differs (see the
+                # sync twin). This path is the one that meets the per-instance cap in practice --
+                # it is what fans hundreds of coroutines at the coordinator at once.
                 transient = True
                 transient_detail = e.details() or ""
             else:
