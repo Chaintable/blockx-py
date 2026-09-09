@@ -50,7 +50,7 @@ def _require_executor_runtime() -> None:
 # ---------------------------------------------------------------------------
 # blockdb row decoding helpers
 # ---------------------------------------------------------------------------
-# The row returned by blockdb.Table.get_row(...) is a ``dict[str, Any]`` -- every column is
+# The row returned by blockdb.NormalTable.get(...) is a ``dict[str, Any]`` -- every column is
 # already the Python value restored per LogicalType (see ``restore_value`` in
 # blockdb-py/blockdb/_logical_type.py:96-148). DICT / LIST / OBJECT / JSON columns are the
 # Python objects produced by json.loads; STRING columns are plain str.
@@ -386,7 +386,7 @@ class Router:
         if self.type == "contract":
             contract_id = feature_object["id"]  # 0x contract address, blockdb original_id filter
             # Import blockdb lazily so `import blockx` does not hard-depend on blockdb-py
-            from blockdb import Table as _BlockdbTable
+            from blockdb import NormalTable as _BlockdbTable
 
             # 1) contract.contract.{chain_id}._archive: latest code_hash by original_id.
             #    The archive row id is a 32-byte hash while the address lives in original_id,
@@ -412,7 +412,7 @@ class Router:
                 return {"vector": [], "code_hash": None}
 
             # 2) contract.code_features: id = code_hash -> opcode/selectors
-            feature_row = _BlockdbTable("contract.code_features").get_row(code_hash)
+            feature_row = _BlockdbTable("contract.code_features").get(code_hash)
             if feature_row is None:
                 raise LookupError(
                     f"contract.code_features has no row for id={code_hash}"
