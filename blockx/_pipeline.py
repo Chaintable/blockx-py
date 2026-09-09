@@ -248,7 +248,7 @@ def _fetch_block_triples(chain, start, end):
     Measured (chain.block.op): the columns really are block_id/block_height/block_timestamp and
     can be scanned directly.
     """
-    from blockdb import Table  # lazy import: a runtime dependency on blockdb-py
+    from blockdb import NormalTable  # lazy import: a runtime dependency on blockdb-py
 
     table = f"chain.block.{chain}"
     sql = (
@@ -256,7 +256,7 @@ def _fetch_block_triples(chain, start, end):
         f"WHERE block_height >= {int(start)} AND block_height <= {int(end)}"
     )
     rows = _retry_read(f"scan [{int(start):,}, {int(end):,}] of {table}",
-                       lambda: Table(table).scan(sql))
+                       lambda: NormalTable(table).scan(sql))
     triples = [
         {
             "id": r.get("block_id"),
@@ -292,9 +292,12 @@ def _consensus_height(table_name) -> int:
 
     Needs blockdb-py >= v0.1.32 (the rpc's wrapper).
     """
-    from blockdb import BlockTable  # lazy import: a runtime dependency on blockdb-py
+    # blockdb-py split BlockTable into EventTable and StateTable. Either will do
+    # here: the consensus height is a property of the table's processing
+    # progress, and the rpc behind it does not care which of the two it is.
+    from blockdb import EventTable  # lazy import: a runtime dependency on blockdb-py
 
-    table = BlockTable(table_name)
+    table = EventTable(table_name)
     if not hasattr(table, "get_consensus_height"):
         raise RuntimeError(
             f"the installed blockdb-py cannot query a consensus height ({table_name}). "
@@ -320,11 +323,11 @@ def _covered_intervals(table_name):
     else already filled", which needs the full interval table -- so this one still reads `_height`
     directly, there being no rpc that hands out every interval.
     """
-    from blockdb import Table  # lazy import: a runtime dependency on blockdb-py
+    from blockdb import NormalTable  # lazy import: a runtime dependency on blockdb-py
 
     rows = _retry_read(
         f"read {table_name}._height (all processed intervals)",
-        lambda: Table(f"{table_name}._height").filter_rows(
+        lambda: NormalTable(f"{table_name}._height").filter_rows(
             filters="", order_by="block_height_start asc", limit=0))
     return sorted((int(r.get("block_height_start", 0)), int(r.get("block_height_end", 0)))
                   for r in rows)
