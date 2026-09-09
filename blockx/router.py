@@ -323,13 +323,23 @@ class Router:
 
         Returns:
             list[str]: the matching function_ids in hit order (score >= ``_MIN_SCORE``).
-            ``[]`` for a self-destructed contract (no code_hash) -- that case is treated as
-            normal and skipped rather than raised.
+            ``[]`` (no functions) is returned as a normal, non-erroring skip for either of
+            two cases signalled by ``_encode``:
+
+            - self-destructed contract: no ``code_hash`` (``_encode`` returns ``code_hash``
+              ``None``);
+            - featureless contract: no event/function selectors (``_encode`` returns
+              ``vector`` ``None``) -- it may still carry a real ``code_hash``, but there is
+              nothing to build a selector fingerprint from.
         """
         encoded = self._encode(chain_id, feature_object)  # -> {"vector": [...], "code_hash": ...}
         if encoded["code_hash"] is None:
             # Self-destructed contract: no code_hash to encode against. Treat as normal --
             # skip the lookup and return no matching functions rather than failing the task.
+            return []
+        if encoded["vector"] is None:
+            # No selectors -> no functions to match against. Treat as normal -- skip the
+            # lookup and return no matching functions rather than failing the task.
             return []
         # Today only the float-array vector is sent on the wire (the backend's
         # parseQueryParam expects a JSON float array). Future versions may send the whole
@@ -374,9 +384,17 @@ class Router:
         always re-read from blockdb (by design).
 
         Returns a dict ``{"vector": <list[float]>, "code_hash": <str>}``; the consumer decides
-        what to send on the wire. For a self-destructed contract (the archive row has an empty
-        ``code_hash``) returns ``{"vector": [], "code_hash": None}`` -- the caller treats this as
-        a normal "skip" and returns no functions rather than erroring.
+        what to send on the wire. Two "skip" cases return a signal the caller treats as a normal,
+        non-erroring no-match (no functions) rather than erroring:
+
+        - self-destructed contract: the archive row carries no usable ``code_hash`` (a 0-byte
+          HASH would be rejected by blockdb), so it returns ``{"vector": [], "code_hash": None}``;
+        - featureless contract: the ``code_features`` row has neither ``event_selectors`` nor
+          ``function_selectors`` (after column extraction). It still has a real ``code_hash``,
+          which is preserved, but there is nothing to build a selector fingerprint from, so it
+          returns ``{"vector": None, "code_hash": <real hash>}``. Note this guard only fires when
+          a vector would otherwise be encoded in-process -- a pre-encoded ``feature_vector``
+          column or a memoised LRU hit is still honoured.
 
         Raises:
             LookupError: the blockdb row is missing (contract not registered, or no features).
@@ -431,12 +449,16 @@ class Router:
                 _vec = _FEATURE_VEC_LRU.get(code_hash)  # mem cache (refreshes recency)
                 if _vec is None:
                     from blockx._encoder import Candidate
-
+                    opcode_counter = _extract_dict_column(feature_row, "opcode_counter")
+                    function_selectors = _extract_list_column(feature_row, "function_selectors")
+                    event_selectors = _extract_list_column(feature_row, "event_selectors")
+                    if not function_selectors and not event_selectors:
+                        return {"vector": None, "code_hash": code_hash}  # no selectors -> no functions
                     cand = Candidate(
                         id=code_hash,
-                        opcode_counter=_extract_dict_column(feature_row, "opcode_counter"),
-                        function_selectors=_extract_list_column(feature_row, "function_selectors"),
-                        event_selectors=_extract_list_column(feature_row, "event_selectors"),
+                        opcode_counter=opcode_counter,
+                        function_selectors=function_selectors,
+                        event_selectors=event_selectors,
                     )
                     _vec = _get_encoder().encode(cand)
                 _FEATURE_VEC_LRU.put(code_hash, _vec)  # write back (encode result or mem hit)
