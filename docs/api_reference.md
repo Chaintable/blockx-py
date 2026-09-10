@@ -511,7 +511,7 @@ for lo, hi, code, msg in result.failed_ranges:
     pipe.backfill(block_start=lo, block_end=hi)   # 重跑（写入幂等，重跑安全）
 ```
 
-### `Pipeline.update(*, l1_lookback_s=...)`
+### `Pipeline.update(*, l1_lookback_s=..., catch_up=True)`
 
 实时，**长驻不退出**。分两段且**单向**：
 
@@ -523,6 +523,22 @@ for lo, hi, code, msg in result.failed_ranges:
 - 实时段看到高度一跳一大截是正常的：bundle 写按设计不发订阅事件。
 - L1 / 时间表 target 没有高度进度，跳过补块直接进实时（`start_at = now - l1_lookback_s`，默认 20min）。
 - 全程自动打印状态：在补块还是实时、处理到哪个高度、闲着时在等谁。
+
+**`catch_up=False`：跳过【补块】直接进【实时】。**
+
+作业一起来就产新数据，不用先等逐块补完（补块是串行的，target 是新表时更要从头补起）。代价是
+接管点以下的高度全部留着不填，而且 **`update` 永远不会回来补**：
+
+```python
+pipe.update(catch_up=False)         # 实时立刻开跑
+pipe.backfill(block_start=..., block_end=...)   # 历史另起一个作业并行补，快得多
+```
+
+- ⚠ **补上之前 target 底部有洞，服务端就判它没有共识高度**（见 `_consensus_height`：只认从
+  `start_height` 起算的第一段连续区间），把它当 `depends` 的下游会一直等下去。
+- 该补哪一段，启动时会打出下界；上界要等【实时】真正接到第一个块才知道（订阅是按时间戳起
+  的，不是按高度），届时会打一行 `picked up at height N ... block_end=N-1`，照着填即可。
+- L1 / 时间表 target 本来就没有补块阶段，这个参数对它们没有任何影响。
 
 ---
 
