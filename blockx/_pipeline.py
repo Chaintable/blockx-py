@@ -749,7 +749,6 @@ class Pipeline:
         self.condition = condition
         self._chain_id = None      # cache for _chain(): a pipeline's chain never changes midway
         self._warned_low_target_start = False   # warn only once that the target's start is set too low
-        self._announced_pickup = False          # announce the realtime pickup height once, not on every resubscribe
 
     # ---- internals ----
     def _trigger_sources(self) -> list:
@@ -1158,61 +1157,6 @@ class Pipeline:
                 if time.monotonic() >= deadline:
                     break
 
-    def _skip_catch_up_notice(self, origin):
-        """catch_up=False: the header the fill phase would have printed, plus **what the caller
-        now owns**.
-
-        Skipping the fill phase is a legitimate choice -- realtime starts producing immediately
-        instead of waiting out a serial block-by-block fill, and a bulk `pipe.backfill` covers the
-        history alongside it -- but it has one consequence that stays invisible until a downstream
-        hangs: `_consensus_height` only counts the first contiguous interval **starting at
-        start_height**, so a hole at the bottom makes the target report no consensus at all, and
-        anything using it as a depends waits forever. Hence the exact range is printed, not a
-        vague warning.
-
-        Only the lower bound is known here. The upper one is whatever height realtime happens to
-        pick up, which depends on a timestamp-based subscription and is printed there
-        (`_subscribe_and_process`).
-        """
-        latest = self._ready_height()
-        holes = _missing_ranges(_covered_intervals(self.target_table), origin, latest)
-        print("=" * 56, flush=True)
-        print(f"[update] target = {self.target_table}", flush=True)
-        print(f"[update] source = {', '.join(self._source_names())}", flush=True)
-        if self.depends:
-            print(f"[update] depends = {', '.join(self.depends)} (strict dependency: heights where it is not ready are skipped)",
-                  flush=True)
-        print(f"[update] latest source consensus height = {latest:,}", flush=True)
-        if origin:
-            print(f"[update] start height = {origin:,} (anything lower does not exist by definition and is not filled)", flush=True)
-        print("[update] catch_up=False -> skipping [fill blocks], going straight to [realtime]",
-              flush=True)
-        if holes:
-            todo = sum(hi - lo + 1 for lo, hi in holes)
-            head = ", ".join(f"[{lo:,}, {hi:,}]" for lo, hi in holes[:3])
-            more = f" ... and {len(holes):,} ranges in total" if len(holes) > 3 else ""
-            print(f"[update] ⚠ the target still has holes below: {head}{more}, {todo:,} blocks in "
-                  f"total, and update will not fill them. Backfill them separately (it can run "
-                  f"right now, in parallel):", flush=True)
-            print(f"[update]     pipe.backfill(block_start={holes[0][0]}, block_end=<the pickup "
-                  f"height printed by [realtime] below, minus 1>)", flush=True)
-            # Where consensus lands is what downstreams actually feel, and it is decided by the
-            # *first* hole alone: the server stops counting there, no matter how much realtime
-            # writes above it.
-            if holes[0][0] <= origin:
-                stalled = (f"{self.target_table} reports **no consensus height at all** (its "
-                           f"coverage does not start at the start height {origin:,})")
-            else:
-                stalled = (f"{self.target_table}'s consensus height stays stuck at "
-                           f"{holes[0][0] - 1:,}, however far [realtime] gets above it")
-            print(f"[update] ⚠ until that is done {stalled} -- anything using this table as a "
-                  f"depends waits there forever.", flush=True)
-        else:
-            print("[update] the target has no holes within that height range, so nothing was "
-                  "skipped by catch_up=False", flush=True)
-        _print_submit_caveat(self.target_table)
-        print("=" * 56, flush=True)
-
     def _blocks(self, sub):
         """Turn a Subscribe into Blocks: a single trigger with no depends is consumed directly,
         otherwise it goes through Aligned."""
@@ -1355,17 +1299,6 @@ class Pipeline:
                     continue
                 run_one_block(triple, trigger_sources, make_handler, timeout=None)
                 n += 1
-                if not self._announced_pickup:
-                    # The first height realtime actually processes is the only exact anchor for
-                    # "how far does backfill have to reach": the subscription starts from a
-                    # **timestamp**, so the pickup height cannot be known before a block arrives
-                    # -- the upstream consensus height read at startup is not it (upstream may lag
-                    # the chain head by more than the look-back window). Printed once per update()
-                    # rather than on every resubscribe, since the answer never changes.
-                    self._announced_pickup = True
-                    print(f"[update][realtime] picked up at height {triple['height']:,}"
-                          f" -- update fills nothing below this; that range is backfill's job"
-                          f" (pipe.backfill(..., block_end={triple['height'] - 1}))", flush=True)
                 if tick.due():
                     print(f"[update][realtime] submitted up to height {triple['height']:,}"
                           f" ({n:,} blocks in this realtime run)", flush=True)
@@ -1378,7 +1311,7 @@ class Pipeline:
             sub.close()
             pump.join(timeout=PUMP_JOIN_S)
 
-    def update(self, *, l1_lookback_s=L1_LOOKBACK_S, catch_up=True):
+    def update(self, *, l1_lookback_s=L1_LOOKBACK_S):
         """Realtime plus a one-off block catch-up before it starts (see docs/pipeline-plan.md §3).
         **Long-running; it never exits on its own.**
 
@@ -1397,16 +1330,6 @@ class Pipeline:
 
         - L1 or time-table target: no height progress, so filling is skipped and realtime starts
           immediately (start_at = now - l1_lookback_s, 20min by default).
-        - catch_up=False: skip phase 1 and go straight to realtime, so a job can start producing
-          new data right away instead of waiting out a block-by-block fill (which is serial, and
-          for a fresh target starts from the very beginning). Every height below the point
-          realtime picks up then stays unfilled and **update never comes back for it**: fill it
-          with a separate `pipe.backfill(...)`, which is far faster and is designed to run at the
-          same time. Until that is done the target has a hole at the bottom, which the server
-          reads as "no consensus height" (see `_consensus_height`), so any downstream using it as
-          a depends waits forever -- the range to fill is printed at startup, and the exact upper
-          bound as soon as realtime picks up. An L1 or time-table target has no fill phase to
-          begin with, so the flag changes nothing there.
 
         Status is printed throughout: filling or realtime, which height was processed, and who we
         are waiting on while idle. Users need no print of their own.
@@ -1430,10 +1353,7 @@ class Pipeline:
         chain = self._chain()
         trigger_sources = self._trigger_sources()
         origin = self._origin_height()   # shared by the fill and realtime phases (`_start_height` is cached, so no extra RPCs)
-        if catch_up:
-            self._catch_up(chain, trigger_sources, make_handler)   # filled once, at startup only
-        else:
-            self._skip_catch_up_notice(origin)
+        self._catch_up(chain, trigger_sources, make_handler)   # filled once, at startup only
         while True:   # realtime forever after: resubscribe when the subscription side ends for good, never going back to filling
             if self._subscribe_and_process(make_handler, REALTIME_SEAM_LOOKBACK_S,
                                            origin=origin):
