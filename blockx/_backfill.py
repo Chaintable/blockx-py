@@ -30,6 +30,22 @@ from blockx._task import BLOCK_ONLY_HANDLERS, TaskBuilder, handler_proto_type
 
 DEFAULT_RETRY = 2
 
+# Failure codes that mean the task's **calls already ran**: the builder stage succeeded, so the
+# function was found, loaded and its arguments parsed, and what failed is user code raising on
+# some of the rows.
+#
+# The trial-run check (`abort_if_first_fails`) must not fire on these. It exists to catch a config
+# problem -- missing function, unwritable target, wrong arguments -- which shows up **before** the
+# calls, and which every remaining bundle would hit identically. Rows are the opposite: which ones
+# blow up depends on the data, every bundle carries different data, so the first bundle is not a
+# representative sample. Aborting on it throws away a run that would have filled every other
+# bundle and reported the bad ranges, and it does so **inconsistently**: the check only applies to
+# a range of more than one bundle, so the same failing data ran to completion yesterday on a
+# 1-bundle range and aborted today on a 5-bundle one, purely because the backlog had grown.
+#
+# A failing backfill should tell the user what failed, not exit with a traceback.
+CALLS_ALREADY_RAN = frozenset({"CALL_FAILED"})
+
 
 def _fmt_duration(seconds: float) -> str:
     """Seconds -> a compact duration like 1d2h3m4s."""
@@ -276,10 +292,11 @@ def run_bundle_ids(
     first = bundle_ids[0] if bundle_ids else None
 
     async def _one(n, gate):
-        # The first unit is a "trial run": if it fails the whole run aborts (abort_if_first_fails),
-        # so a single transient blip must not be mistaken for a config error -- even when the
-        # caller passed retry=0 (deferring failures to a final retry round) it still retries on
-        # the spot. map_submit runs the first item alone, and n == first is that item.
+        # The first unit is a "trial run": if it fails with a config-problem code the whole run
+        # aborts (abort_if_first_fails), so a single transient blip must not be mistaken for a
+        # config error -- even when the caller passed retry=0 (deferring failures to a final retry
+        # round) it still retries on the spot. map_submit runs the first item alone, and n == first
+        # is that item.
         r = max(retry, DEFAULT_RETRY) if (abort_if_first_fails and n == first) else retry
         return await _run_one(n, config, handler, r, timeout, gate)
 
@@ -289,7 +306,8 @@ def run_bundle_ids(
     with closing(runs):
         done = 0
         for bundle_id, ok, code, message, written in runs:
-            if not ok and done == 0 and abort_if_first_fails and len(bundle_ids) > 1:
+            if (not ok and done == 0 and abort_if_first_fails and len(bundle_ids) > 1
+                    and code not in CALLS_ALREADY_RAN):
                 # Failing on the very first one usually means a config problem (missing function /
                 # unwritable target / wrong arguments), and the next hundreds would hit the same
                 # wall. map_submit runs the first item alone before spreading the rest, so nothing
@@ -299,8 +317,19 @@ def run_bundle_ids(
                     + (f" -- {message}" if message else "")
                     + f". This usually means a config problem (missing function / unwritable "
                       f"target table / wrong arguments); the remaining {len(bundle_ids) - 1} were "
-                      f"not submitted. Fix it and rerun, or pass abort_if_first_fails=False to "
-                      f"skip this check."
+                      f"not submitted. Fix it and rerun -- "
+                      f"backfill_block_bundles(..., abort_if_first_fails=False) skips this check "
+                      f"(Pipeline.backfill always runs it)."
+                )
+            if not ok and done == 0 and abort_if_first_fails and code in CALLS_ALREADY_RAN:
+                # Said once, where the abort would have been: otherwise a reader who knows about
+                # the trial run wonders why it did not fire.
+                print(
+                    f"[backfill] the first bundle failed with {code} -- the function ran and "
+                    f"raised on some rows, which is not the config problem the trial-run check "
+                    f"looks for, so the run continues. Every failure is collected and reported "
+                    f"in the summary at the end.",
+                    flush=True,
                 )
             if ok:
                 summary.succeeded += 1
@@ -375,6 +404,9 @@ def backfill_block_bundles(
                   problem (missing function / unwritable target / wrong arguments), and letting
                   hundreds more hit the same wall (retrying each time) is pure waste. Pass False
                   to restore "collect failures and keep going".
+                  **Codes in CALLS_ALREADY_RAN never abort**, whatever this is set to: the calls
+                  having run rules out the config problem this is looking for, and which rows
+                  raise is data the next bundle does not share.
         timeout: how long a single task may run on the worker (seconds) ->
                   TaskInput.task_timeout_ms, enforced by the worker (killed at the deadline,
                   returning TIMED_OUT); None uses the worker default. Note this is not how long
