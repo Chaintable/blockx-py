@@ -18,7 +18,12 @@ from dataclasses import dataclass
 from typing import Optional
 
 from blockx._backfill import backfill_block_bundles, run_bundle_ids, _fmt_duration
-from blockx._block_backfill import DEFAULT_BLOCK_CONCURRENCY, run_blocks, run_one_block
+from blockx._block_backfill import (
+    DEFAULT_BLOCK_CONCURRENCY,
+    RETRY_BUDGET_S,
+    run_blocks,
+    run_one_block,
+)
 from blockx._bundle import BUNDLE_SIZE, bundle_height_range
 from blockx._call_config import BlockBundleCallConfigTemplate
 from blockx._handler import (
@@ -1092,7 +1097,9 @@ class Pipeline:
         update run at the same time without duplicating each other.
 
         Submission is **synchronous**: run_blocks returning means that batch really finished, and a
-        failure raises. The ranges filled during this round are additionally recorded in
+        failure raises -- but only after the same RETRY_BUDGET_S the realtime phase gets, because
+        a restarted long-running update re-enters catch-up right behind the chain head, where a
+        briefly-behind upstream is just as likely. The ranges filled during this round are additionally recorded in
         `self_done` and counted as covered: normally that matches the `_height` read back on the
         rescan (every processed block is registered), but if some block failed to register, going
         by `_height` alone would refill the same hole every round and spin in place (the old local
@@ -1143,7 +1150,13 @@ class Pipeline:
                         raise RuntimeError(
                             f"catch-up: chain.block.{chain} has no blocks in [{cursor + 1}, {top}]"
                             f" (source latest={latest}); a broken scan or missing upstream blocks")
-                    run_blocks(triples, trigger_sources, make_handler)  # synchronous; a failure raises and stops
+                    # budget_s: the same retry budget the realtime phase gets. Catch-up is not
+                    # the "old heights, upstream long settled" phase it looks like -- a
+                    # long-running update that restarts re-enters it right behind the chain
+                    # head, so it meets exactly the same briefly-behind upstream. Only the first
+                    # failing block spends the budget, since fail_fast stops the batch there.
+                    run_blocks(triples, trigger_sources, make_handler,
+                               budget_s=RETRY_BUDGET_S)  # synchronous; a failure raises and stops
                     done += top - cursor
                     if self_done and self_done[-1][1] >= cursor:   # merge with the previous range when they touch
                         self_done[-1] = (self_done[-1][0], top)
