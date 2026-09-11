@@ -8,9 +8,10 @@ that here:
     "finish the tail" or to run from 0 when nobody has backfilled);
   - concurrency defaults to 1 = **serial** (hard-coded; it went 10 -> 4 -> 1 over time because
     the per-block path misbehaves at higher concurrency), and a failed block is retried with
-    backoff -- the batch path for `retry` attempts, the realtime path for RETRY_BUDGET_S of wall
-    clock (see `_retry_delays`); batch submission shares the coroutine engine (_async_engine)
-    with the bundle backfill, but with concurrency 1 it effectively runs one block after another;
+    backoff -- for RETRY_BUDGET_S of wall clock on both of update's phases, by attempt count on
+    backfill's tail sweep (see `_retry_delays`); batch submission shares the coroutine engine
+    (_async_engine) with the bundle backfill, but with concurrency 1 it effectively runs one
+    block after another;
   - **fail-fast**: if a block still fails after retries, stop and raise `BlockBackfillError`
     (update does not skip -- it reports and stops).
 
@@ -80,12 +81,13 @@ def _retry_delays(retry, budget_s):
     **before** each attempt (0 for the first one).
 
     Two modes, picked by whether the caller passes a budget:
-      - budget_s falsy -> `retry` extra attempts, backing off in between (the batch / catch-up
-        path). Those heights are historical, their upstream settled long ago, so a failure is far
-        more likely to be a real error and dragging it out only delays the report.
       - budget_s set   -> keep going until that much wall clock has passed since the first
-        attempt (the realtime path). The point there is to outlast a slow upstream, so what
-        matters is elapsed time, not how many attempts fit inside it.
+        attempt. **Both of update's phases use this**: the point is to outlast an upstream that
+        is briefly behind, so what matters is elapsed time, not how many attempts fit inside it.
+      - budget_s falsy -> `retry` extra attempts, backing off in between. What is left on this
+        path is backfill's tail sweep, which deliberately does not retry much on the spot: it
+        collects the failures and re-runs the whole set later (see RETRY_ROUNDS in _pipeline),
+        because coming back in half a minute beats hammering a wall that has not moved.
 
     Both modes back off: the old schedule was `range(retry + 1)` with no sleep at all, which fired
     every attempt inside the same second and so could only ever survive a failure that had already
@@ -106,7 +108,7 @@ def _retry_delays(retry, budget_s):
         delay = min(delay * 2, RETRY_BACKOFF_MAX_S)
 
 
-def _log_retry(height, code, msg, elapsed, delay):
+def _log_retry(height, code, msg, elapsed, delay, budget_s, attempts_left):
     """One line per retry, but only once the waits get long enough to matter (RETRY_QUIET_S).
 
     A 15 minute budget with no output is indistinguishable from a hang, and the failure code has
@@ -114,13 +116,20 @@ def _log_retry(height, code, msg, elapsed, delay):
     looks exactly like a slow upstream for a quarter of an hour. The first couple of retries stay
     quiet on purpose: the common case, an upstream a few seconds behind, recovers inside them and
     should not print anything alarming.
+
+    **How it gives up has to match the mode actually running.** This line used to state the
+    budget unconditionally, so a caller on the attempt-count path read "giving up after 15
+    minutes" and then watched it give up seven seconds later -- the worst possible thing to print
+    into an incident, because it makes the wrong thing look like the broken thing.
     """
     if delay < RETRY_QUIET_S:
         return
     detail = f": {msg}" if msg else ""
+    giving_up = (f"giving up after {int(budget_s // 60)} minutes" if budget_s
+                 else f"{attempts_left} attempt{'' if attempts_left == 1 else 's'} left")
     print(f"[update] height {height:,} failed ({code}{detail}); retrying for "
           f"{_fmt_duration(elapsed)} so far, next attempt in {delay}s "
-          f"(giving up after {int(RETRY_BUDGET_S // 60)} minutes)", flush=True)
+          f"({giving_up})", flush=True)
 
 
 # The sync version serves the realtime per-block path (run_one_block), the async one serves
@@ -133,9 +142,10 @@ def _run_one_block(triple, trigger_sources, make_handler, retry, timeout, budget
     height = triple.get("height")
     last_code, last_msg = "UNKNOWN", ""
     t0 = time.monotonic()
-    for delay in _retry_delays(retry, budget_s):
+    for attempt, delay in enumerate(_retry_delays(retry, budget_s)):
         if delay:
-            _log_retry(height, last_code, last_msg, time.monotonic() - t0, delay)
+            _log_retry(height, last_code, last_msg, time.monotonic() - t0, delay,
+                       budget_s, retry + 1 - attempt)
             time.sleep(delay)
         try:
             task = _build_task(triple, trigger_sources, make_handler)
@@ -155,9 +165,10 @@ async def _run_one_block_async(triple, trigger_sources, make_handler, retry, tim
     height = triple.get("height")
     last_code, last_msg = "UNKNOWN", ""
     t0 = time.monotonic()
-    for delay in _retry_delays(retry, budget_s):
+    for attempt, delay in enumerate(_retry_delays(retry, budget_s)):
         if delay:
-            _log_retry(height, last_code, last_msg, time.monotonic() - t0, delay)
+            _log_retry(height, last_code, last_msg, time.monotonic() - t0, delay,
+                       budget_s, retry + 1 - attempt)
             await asyncio.sleep(delay)
         try:
             task = _build_task(triple, trigger_sources, make_handler)
@@ -176,7 +187,7 @@ async def _run_one_block_async(triple, trigger_sources, make_handler, retry, tim
 
 def run_blocks(triples, trigger_sources, make_handler, *,
                concurrency=DEFAULT_BLOCK_CONCURRENCY, retry=DEFAULT_BLOCK_RETRY,
-               timeout=None, fail_fast=True, abort_if_first_fails=False):
+               timeout=None, fail_fast=True, abort_if_first_fails=False, budget_s=None):
     """Submit a small batch of block tasks concurrently.
 
     Args:
@@ -188,10 +199,19 @@ def run_blocks(triples, trigger_sources, make_handler, *,
                          L1 target, where the L2 handler needs that block's `block` (writes are
                          anchored to the height).
         concurrency:     in-flight limit (default 1 = serial).
-        retry:           retries per block (default 3).
+        retry:           retries per block (default 3), used when budget_s is not given.
+        budget_s:        retry each block for this much wall clock instead of counting attempts
+                         (see `_retry_delays`). update's catch-up passes it: after a restart its
+                         range sits right behind the chain head, where a briefly-behind upstream
+                         is exactly as likely as it is in the realtime phase. Backfill's tail
+                         sweep leaves it None on purpose -- it retries by re-running the whole
+                         set later, not on the spot.
         fail_fast:       True (update) = as soon as one block still fails after retries, cancel
                          the rest and raise BlockBackfillError; False (backfill tail) = keep
                          going, collect the failures, return once everything ran.
+                         With budget_s set, only the **first** failing block burns the budget:
+                         fail_fast stops the batch right there, so the cost is one budget per
+                         run, not one per block.
 
     Returns:
         (done, failures, written): done = number of successful blocks; failures =
@@ -215,7 +235,8 @@ def run_blocks(triples, trigger_sources, make_handler, *,
         # retry=0 (which otherwise defers failures to a final retry round).
         r = (max(retry, DEFAULT_BLOCK_RETRY)
              if (abort_if_first_fails and t.get("height") == first_height) else retry)
-        return await _run_one_block_async(t, trigger_sources, make_handler, r, timeout, gate)
+        return await _run_one_block_async(t, trigger_sources, make_handler, r, timeout, gate,
+                                          budget_s)
 
     # concurrency=1 by default -> one block at a time (the block cluster is meant to be taken
     # slowly, see the module docstring); closing() makes sure a fail_fast raise cancels whatever
