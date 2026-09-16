@@ -14,6 +14,7 @@ import queue
 import threading
 import time
 import traceback
+from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
@@ -50,6 +51,7 @@ MAX_FAIL_LINES = 20                  # at most this many individual failure line
 # "retry twice on the spot", only the timing moved.
 RETRY_ROUNDS = 2                     # automatic retry rounds at the end
 RETRY_WAIT_S = 30                    # pause before each retry round (time for transient faults to clear)
+RECENT_HEIGHTS = 10000               # how many already-submitted heights the realtime phase remembers (see _RecentHeights)
 # Backoff retries for read-only RPCs (reading `_height` / querying meta / scanning triples), see `_retry_read`.
 READ_RETRY = 3                       # attempts beyond the first
 READ_RETRY_BASE_S = 1                # backoff base, doubling each time: 1s -> 2s -> 4s (7s extra at worst)
@@ -402,6 +404,26 @@ def _now_epoch_minus(seconds) -> int:
     return int(time.time()) - int(seconds)
 
 
+def _subscribe(subscribe_cls, tables, start_at, early_read):
+    """Open the subscription, asking for early-read events only when the caller wants them.
+
+    `early_read` is passed only when it is on, so an older blockdb-py -- whose `Subscribe` has no
+    such parameter -- keeps working untouched for everyone who did not opt in. Opting in against
+    one of those raises instead of quietly running as if it were off: the pipeline would be
+    perfectly correct, just without the latency it was asked for, and nobody would ever notice.
+    """
+    if not early_read:
+        return subscribe_cls(tables=tables, start_at=start_at)
+    import inspect  # lazy: only needed on the opt-in path
+    if "early_read" not in inspect.signature(subscribe_cls.__init__).parameters:
+        raise RuntimeError(
+            "Pipeline(early_read=True) needs a blockdb-py whose Subscribe takes early_read "
+            "(>= v0.1.36). The installed one does not: it drops the server's readable "
+            "announcements, so the pipeline would keep running at the old latency without "
+            "saying so. Upgrade blockdb-py, or drop early_read.")
+    return subscribe_cls(tables=tables, start_at=start_at, early_read=True)
+
+
 def _split_bundle_range(start, end):
     """Split [start, end] (inclusive heights) into [whole bundles + the partial block ranges at
     each end].
@@ -457,6 +479,36 @@ class _Ticker:
             self._last = now
             return True
         return False
+
+
+class _RecentHeights:
+    """The heights already submitted, over a bounded window.
+
+    Bounded rather than a plain set because the realtime phase is designed never to exit ("once
+    realtime, always realtime"), so an unbounded set grows for the whole life of the process --
+    around 80k heights a day at one block per second, forever. The window only has to outlive the
+    gap between a block's two announcements (milliseconds, or the replay window after a reconnect
+    at the very most), so RECENT_HEIGHTS is already generous.
+
+    In memory only: losing it on restart is fine and already the norm, because the realtime phase
+    resubscribes with an overlap window (REALTIME_SEAM_LOOKBACK_S) that deliberately replays
+    blocks, counting on submissions being idempotent.
+    """
+
+    def __init__(self, keep=RECENT_HEIGHTS):
+        self._keep = keep
+        self._order = deque()
+        self._seen = set()
+
+    def add(self, height) -> bool:
+        """Record a height, returning True the first time it is seen (i.e. "go ahead and process")."""
+        if height in self._seen:
+            return False
+        self._seen.add(height)
+        self._order.append(height)
+        if len(self._order) > self._keep:
+            self._seen.discard(self._order.popleft())
+        return True
 
 
 def _print_submit_caveat(target):
@@ -721,6 +773,9 @@ class Pipeline:
         condition:    optional, only meaningful when writing a plain L1 table, forwarded to
                       NormalTableWriteHandler (a block table and a time table have no conditional
                       update, and ignore it).
+        early_read:   opt in to submitting a block's task as soon as upstream announces it as
+                      readable, instead of waiting for it to be committed (a few hundred
+                      milliseconds earlier). **Off by default**; see "Early read" below.
 
     **The same table may appear in both triggers and depends** ("dual membership" below), e.g. when
     its new rows should trigger the function and the function also looks up its own already
@@ -741,9 +796,28 @@ class Pipeline:
     `Aligned._process` was `if loose / elif strict`, so a dual-membership table's events only took
     the loose branch, its consensus watermark stayed at 0 forever and the realtime phase emitted
     nothing (which looks like a silent hang).
+
+    **Early read (`early_read=True`)**
+    Upstream announces a block twice: readable first, committed a few hundred milliseconds later.
+    Off, only the committed announcement is seen and everything behaves as it always has. On, the
+    task is submitted at whichever arrives first, so the pipeline starts a few hundred milliseconds
+    sooner.
+
+    It is opt-in because the task runs the **whole** user function, not just a read of this block:
+    `depends` tables are still gated on consensus (Aligned's Check B only moves on committed
+    events), but a function that reads a table **not** declared in `depends` is racing upstream
+    already, and running earlier widens that window. So turn it on for pipelines whose function
+    only maps the rows of the block it was handed -- and if the function reads another table, put
+    that table in `depends`, which is what makes early read safe rather than merely lucky.
+
+    Where the time actually comes from: a pipeline whose depends are lagging gains nothing (Check B
+    still holds the height back), and a table that is both trigger and depends gains nothing either
+    (its own watermark still only moves on commit). The full gain lands on a single-trigger
+    pipeline with no depends.
     """
 
-    def __init__(self, triggers=None, target_table=None, depends=None, condition=None):
+    def __init__(self, triggers=None, target_table=None, depends=None, condition=None,
+                 early_read=False):
         if not triggers:
             raise ValueError("Pipeline needs at least one trigger")
         if not target_table:
@@ -752,6 +826,7 @@ class Pipeline:
         self.target_table = _table_name(target_table)
         self.depends = [_table_name(d) for d in (depends or [])]
         self.condition = condition
+        self.early_read = early_read
         self._chain_id = None      # cache for _chain(): a pipeline's chain never changes midway
         self._warned_low_target_start = False   # warn only once that the target's start is set too low
 
@@ -1177,10 +1252,25 @@ class Pipeline:
             from blockdb import Aligned  # lazy import
             aligned = Aligned(sub, loose_align=self._source_names(),
                               strict_align=self.depends)
+            # Aligned holds each height to one emission itself (`_yielded`), so the duplicate an
+            # early-read subscription produces never reaches the submit loop.
             yield from aligned.listen()
         else:
+            # The direct path has no such state, so it does the same job here: without it, early
+            # read would submit two worker tasks per block -- twice the slots and twice the compute
+            # for the same result. Heights only, because this path has exactly one trigger table.
+            #
+            # Unconditional rather than only under early_read, because it is safe either way and
+            # the flag is not the only source of a repeat: a reconnect inside this subscription
+            # replays events too. Nothing depends on a replay to retry a failed submission --
+            # `run_one_block` raises and takes the instance down, and catch-up fills the height
+            # after the restart. And the deliberate overlap window at the seam
+            # (REALTIME_SEAM_LOOKBACK_S) still replays, because that is a fresh subscription with a
+            # fresh window of its own.
+            seen = _RecentHeights()
             for _table_id, block in sub.listen():
-                yield block
+                if seen.add(block.height):
+                    yield block
 
     def _idle_status(self, idle_s):
         """Print a "who are we waiting on" line when the realtime phase has had nothing to process
@@ -1240,10 +1330,11 @@ class Pipeline:
         watched = self._upstream_names()   # deduplicated trigger + depends (a dual-membership table is subscribed once)
         print(f"[update][realtime] subscribing to {', '.join(watched)}"
               f" (from {int(lookback_s // 60)} minutes ago, an overlap window as an idempotency "
-              f"safety net), processing block by block... (a status line explaining who we are "
-              f"waiting on appears after {int(IDLE_CHECK_S // 60)} minutes without a block)",
+              f"safety net){', early read on' if self.early_read else ''}, processing block by "
+              f"block... (a status line explaining who we are waiting on appears after "
+              f"{int(IDLE_CHECK_S // 60)} minutes without a block)",
               flush=True)
-        sub = Subscribe(tables=watched, start_at=start_at)
+        sub = _subscribe(Subscribe, watched, start_at, self.early_read)
         if not hasattr(sub, "close"):
             # Older blockdb-py Subscribe: it returns as soon as the stream breaks (no reconnect)
             # and cannot be stopped from another thread. The realtime phase would then exit along

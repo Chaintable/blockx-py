@@ -470,13 +470,14 @@ pipe = Pipeline(
     target_table="token.token_transfer.op",
     # depends=["token.token.op"],        # 可选：函数里要点查、需高度对齐的严格依赖表
     # condition=("ts", "if_larger"),     # 可选：写 L1 普通表时的幂等条件
+    # early_read=True,                   # 可选：上游一"可读"就提交任务，不等落库
 )
 
 pipe.backfill(block_start=25_000_001, block_end=25_100_000)   # 历史回填
 # pipe.update()                                               # 实时，长驻不退出
 ```
 
-### `Pipeline(triggers, target_table, depends=None, condition=None)`
+### `Pipeline(triggers, target_table, depends=None, condition=None, early_read=False)`
 
 | 参数 | 说明 |
 |------|------|
@@ -484,9 +485,21 @@ pipe.backfill(block_start=25_000_001, block_end=25_100_000)   # 历史回填
 | `target_table` | 目标表名。**是 L2 块表、时间表还是 L1 普通表自动判定**（`_target_kind`），内部选对应 handler（`BlockTableWriteHandler` / `TimeTableWriteHandler` / `NormalTableWriteHandler`）。写时间表时函数要返回 `{id, time_at, value}` 点 |
 | `depends` | 严格依赖的上游表——不触发函数、也不当入参，但函数会在 worker 里点查它，**它没就绪的高度一律不处理**。实时段由 `Aligned` 的 `strict_align` 把关；回填 / 补块段和 trigger 源一起纳入高度门槛 |
 | `condition` | 只在写 L1 普通表时有意义，透传给 `NormalTableWriteHandler`（写块表 / 时间表都没有条件更新，忽略） |
+| `early_read` | 上游块一"可读"就提交任务，不等它落库，早几百毫秒。**默认关**，关着时行为跟以前完全一样。见下方说明 |
 
 > **两栖表**：同一张表可以既在 `triggers` 又在 `depends`（既要它的新行触发、又要在函数里点查它自己
 > 处理好的历史行）。两个位置职责不同，写一边不顶另一边。**要求 blockdb-py >= v0.1.23**。
+
+> **早读 `early_read=True`**：上游会先通知"这块可读了"、几百毫秒后再通知"落库了"，开了就按先到的
+> 那个提交任务。**要求 blockdb-py >= v0.1.36**，老版本会直接报错而不是静默按关着跑。
+>
+> 之所以默认关：提前跑的是**整个用户函数**，不只是读这一个块。`depends` 里的表仍然卡在共识高度上
+> （`Aligned` 的 Check B 只认落库事件），所以读它们是安全的；但函数要是读了**没写进 `depends`** 的表，
+> 它本来就在跟上游抢跑，提前几百毫秒只会让窗口更大。**函数读谁就把谁写进 `depends`**——这条是早读安全
+> 的前提，不是可选项。
+>
+> 收益落在哪：depends 落后的管线一点收益没有（Check B 照样拦着），既是 trigger 又是 depends 的表也
+> 没有（它自己的水位还是只认落库）。**完整收益只有单触发、无 depends 的管线拿得到**。
 
 ### `Pipeline.backfill(block_start, block_end=None, *, progress=None) → BackfillResult`
 
