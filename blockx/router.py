@@ -76,6 +76,11 @@ def _extract_code_hash(row: Optional[dict]) -> Optional[str]:
     return None if v is None else str(v)
 
 
+def _is_valid_code_hash(v) -> bool:
+    """Plausibility check: str + 32-char MD5 hex (code_hash comes from hash_md5().hexdigest())."""
+    return isinstance(v, str) and len(v) == 32
+
+
 def _extract_dict_column(row: Optional[dict], *keys: str) -> dict[str, int]:
     """Extract a dict column from a row; accepts a DICT column or a JSON str fallback."""
     raw = _row_first(row, *keys)
@@ -293,7 +298,10 @@ class Router:
                 table ``contract.contract.{chain_id}`` during encoding.
             feature_object: a contract record dict (with ``id`` = 0x contract address,
                 and typically ``code_hash``); the encoding reads the address from
-                ``feature_object["id"]`` and re-reads blockdb for the code_hash.
+                ``feature_object["id"]``. When it carries a valid ``code_hash`` (a
+                32-char MD5 hex string) that hash is used directly and the blockdb
+                archive re-read is skipped; otherwise the code_hash is re-read from
+                blockdb.
 
         Returns:
             list[str]: the matching function_ids whose score >= ``_MIN_SCORE`` (0.8),
@@ -368,10 +376,13 @@ class Router:
         Branches by ``self.type``; only ``contract`` is implemented today.
 
         ``contract`` read path:
-          1. blockdb ``contract.contract.{chain_id}._archive`` -> ``code_hash`` (latest row by
+          1. ``code_hash``: if ``feature_object`` carries a plausibly valid ``code_hash``
+             (a 32-char MD5 hex string, as produced by ``hash_md5().hexdigest()``), it is
+             used directly and the blockdb archive query is skipped. Otherwise the hash is
+             re-read from blockdb ``contract.contract.{chain_id}._archive`` (latest row by
              ``block_height``, filtered on ``original_id`` = ``feature_object["id"]``; the
-             archive row ``id`` is a 32-byte hash, so it is keyed by ``original_id``, not the
-             address);
+             archive row ``id`` is a 32-byte hash, so it is keyed by ``original_id``, not
+             the address);
           2. blockdb ``contract.code_features`` -> run by ``id`` = code_hash; if the row
              carries a pre-encoded ``feature_vector`` column it is returned directly (the
              whole encode is skipped); otherwise the raw ``opcode_counter`` /
@@ -380,8 +391,9 @@ class Router:
              chaintable/router-aligned Encoder (MinHash k=128 + L2-normalised opcode counts)
              into a 384-dimension float32-truncated vector.
 
-        Even if ``feature_object`` carries a ``code_hash`` it is ignored: the code_hash is
-        always re-read from blockdb (by design).
+        Note: "valid" is a format check only. A caller-provided code_hash that passes it is
+        used as-is even if ``contract.code_features`` lacks the row (that surfaces as
+        ``LookupError``, no archive fallback).
 
         Returns a dict ``{"vector": <list[float]>, "code_hash": <str>}``; the consumer decides
         what to send on the wire. Two "skip" cases return a signal the caller treats as a normal,
@@ -406,28 +418,32 @@ class Router:
             # Import blockdb lazily so `import blockx` does not hard-depend on blockdb-py
             from blockdb import NormalTable as _BlockdbTable
 
-            # 1) contract.contract.{chain_id}._archive: latest code_hash by original_id.
-            #    The archive row id is a 32-byte hash while the address lives in original_id,
-            #    so filter on original_id and take the highest block_height (mirrors blockdb's
-            #    L2 state-till semantics).
-            archive_rows = _BlockdbTable(f"contract.contract.{chain_id}._archive").filter_rows(
-                filters=f"original_id = '{contract_id}'",
-                order_by="block_height DESC",
-                limit=1,
-            )
-            contract_row = archive_rows[0] if archive_rows else None
-            if contract_row is None:
-                raise LookupError(
-                    "contract.contract."
-                    f"{chain_id}._archive has no row for original_id={contract_id}"
+            # 1) code_hash: prefer the caller-provided value when it is plausibly valid
+            #    (32-char MD5 hex); only fall back to a blockdb archive query otherwise.
+            code_hash = _extract_code_hash(feature_object)
+            if not _is_valid_code_hash(code_hash):
+                # contract.contract.{chain_id}._archive: latest code_hash by original_id.
+                #    The archive row id is a 32-byte hash while the address lives in original_id,
+                #    so filter on original_id and take the highest block_height (mirrors blockdb's
+                #    L2 state-till semantics).
+                archive_rows = _BlockdbTable(f"contract.contract.{chain_id}._archive").filter_rows(
+                    filters=f"original_id = '{contract_id}'",
+                    order_by="block_height DESC",
+                    limit=1,
                 )
-            code_hash = _extract_code_hash(contract_row)
-            if not code_hash:
-                # Self-destructed contract: the archive row carries no usable code_hash.
-                # Never query contract.code_features with an empty id -- blockdb rejects a
-                # 0-byte HASH ("invalid HASH value length: got 0, want 32"). Signal "no
-                # result" so the caller skips the request instead of failing the task.
-                return {"vector": [], "code_hash": None}
+                contract_row = archive_rows[0] if archive_rows else None
+                if contract_row is None:
+                    raise LookupError(
+                        "contract.contract."
+                        f"{chain_id}._archive has no row for original_id={contract_id}"
+                    )
+                code_hash = _extract_code_hash(contract_row)
+                if not code_hash:
+                    # Self-destructed contract: the archive row carries no usable code_hash.
+                    # Never query contract.code_features with an empty id -- blockdb rejects a
+                    # 0-byte HASH ("invalid HASH value length: got 0, want 32"). Signal "no
+                    # result" so the caller skips the request instead of failing the task.
+                    return {"vector": [], "code_hash": None}
 
             # 2) contract.code_features: id = code_hash -> opcode/selectors
             feature_row = _BlockdbTable("contract.code_features").get(code_hash)
