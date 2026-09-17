@@ -405,23 +405,28 @@ def _now_epoch_minus(seconds) -> int:
 
 
 def _subscribe(subscribe_cls, tables, start_at, early_read):
-    """Open the subscription, asking for early-read events only when the caller wants them.
+    """Open the subscription with early read set to what this pipeline asked for.
 
-    `early_read` is passed only when it is on, so an older blockdb-py -- whose `Subscribe` has no
-    such parameter -- keeps working untouched for everyone who did not opt in. Opting in against
-    one of those raises instead of quietly running as if it were off: the pipeline would be
-    perfectly correct, just without the latency it was asked for, and nobody would ever notice.
+    It is passed **explicitly either way** rather than left to the default. blockdb-py has early
+    read on by default, so omitting it for a pipeline that turned it off would hand back early
+    events anyway -- the pipeline would run the user's function before the block is durable
+    without anyone asking for it.
+
+    An older blockdb-py, whose `Subscribe` has no such parameter, can only do the committed
+    events. That is exactly what `early_read=False` wants, so it is served unchanged; asking for
+    early read against one raises instead of quietly running at the old latency, which nobody
+    would ever notice.
     """
-    if not early_read:
-        return subscribe_cls(tables=tables, start_at=start_at)
-    import inspect  # lazy: only needed on the opt-in path
-    if "early_read" not in inspect.signature(subscribe_cls.__init__).parameters:
+    import inspect  # lazy: only used to inspect a signature
+    if "early_read" in inspect.signature(subscribe_cls.__init__).parameters:
+        return subscribe_cls(tables=tables, start_at=start_at, early_read=early_read)
+    if early_read:
         raise RuntimeError(
             "Pipeline(early_read=True) needs a blockdb-py whose Subscribe takes early_read "
             "(>= v0.1.36). The installed one does not: it drops the server's readable "
             "announcements, so the pipeline would keep running at the old latency without "
-            "saying so. Upgrade blockdb-py, or drop early_read.")
-    return subscribe_cls(tables=tables, start_at=start_at, early_read=True)
+            "saying so. Upgrade blockdb-py, or pass early_read=False.")
+    return subscribe_cls(tables=tables, start_at=start_at)
 
 
 def _split_bundle_range(start, end):
@@ -773,9 +778,9 @@ class Pipeline:
         condition:    optional, only meaningful when writing a plain L1 table, forwarded to
                       NormalTableWriteHandler (a block table and a time table have no conditional
                       update, and ignore it).
-        early_read:   opt in to submitting a block's task as soon as upstream announces it as
-                      readable, instead of waiting for it to be committed (a few hundred
-                      milliseconds earlier). **Off by default**; see "Early read" below.
+        early_read:   submit a block's task as soon as upstream announces it as readable,
+                      instead of waiting for it to be committed (a few hundred milliseconds
+                      earlier). **On by default**; see "Early read" below for when to turn it off.
 
     **The same table may appear in both triggers and depends** ("dual membership" below), e.g. when
     its new rows should trigger the function and the function also looks up its own already
@@ -797,18 +802,21 @@ class Pipeline:
     the loose branch, its consensus watermark stayed at 0 forever and the realtime phase emitted
     nothing (which looks like a silent hang).
 
-    **Early read (`early_read=True`)**
+    **Early read**
     Upstream announces a block twice: readable first, committed a few hundred milliseconds later.
-    Off, only the committed announcement is seen and everything behaves as it always has. On, the
-    task is submitted at whichever arrives first, so the pipeline starts a few hundred milliseconds
-    sooner.
+    The task is submitted at whichever arrives first, so the pipeline starts that much sooner.
+    `early_read=False` goes back to waiting for the committed announcement.
 
-    It is opt-in because the task runs the **whole** user function, not just a read of this block:
-    `depends` tables are still gated on consensus (Aligned's Check B only moves on committed
-    events), but a function that reads a table **not** declared in `depends` is racing upstream
-    already, and running earlier widens that window. So turn it on for pipelines whose function
-    only maps the rows of the block it was handed -- and if the function reads another table, put
-    that table in `depends`, which is what makes early read safe rather than merely lucky.
+    What early read does **not** relax is the dependency gate: `depends` tables are still held to
+    their consensus height, which only the committed announcement moves (Aligned's Check B). So a
+    height is still only processed once every declared depends is committed at it, and reading
+    those inside the function is as safe as it ever was.
+
+    What it does widen is the window for a function reading a table it did **not** declare in
+    `depends`. Such a function is racing upstream already; running a few hundred milliseconds
+    earlier races a bit harder. The rule that makes this safe is the same one that was always
+    there: **whatever the function reads belongs in `depends`.** Turn early read off for a
+    pipeline you are not sure about.
 
     Where the time actually comes from: a pipeline whose depends are lagging gains nothing (Check B
     still holds the height back), and a table that is both trigger and depends gains nothing either
@@ -817,7 +825,7 @@ class Pipeline:
     """
 
     def __init__(self, triggers=None, target_table=None, depends=None, condition=None,
-                 early_read=False):
+                 early_read=True):
         if not triggers:
             raise ValueError("Pipeline needs at least one trigger")
         if not target_table:
