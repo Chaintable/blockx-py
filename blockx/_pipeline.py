@@ -1339,10 +1339,15 @@ class Pipeline:
                         print("[update][realtime] subscription ended -> resubscribing", flush=True)
                     time.sleep(REALTIME_RESTART_WAIT_S)   # do not spin and burn CPU
                     return False
+                # The subscription yields WorldStateReadyEvent, whose fields are named after the
+                # columns a block table's rows carry (block_id / block_height / block_timestamp).
+                # Reading the old id / height off it would not raise -- it would submit tasks with
+                # an empty block id and a height of 0, so every block would fail the `origin`
+                # check below and the realtime phase would quietly submit nothing.
                 triple = {
-                    "id": getattr(block, "id", ""),
-                    "height": getattr(block, "height", 0),
-                    "timestamp": getattr(block, "timestamp", ""),
+                    "id": block.block_id,
+                    "height": block.block_height,
+                    "timestamp": block.block_timestamp,
                 }
                 if origin and triple["height"] < origin:
                     skipped += 1
