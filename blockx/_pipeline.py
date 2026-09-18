@@ -336,7 +336,7 @@ def _covered_intervals(table_name):
 
     rows = _retry_read(
         f"read {table_name}._height (all processed intervals)",
-        lambda: NormalTable(f"{table_name}._height").filter_rows(
+        lambda: NormalTable(f"{table_name}._height").find(
             filters="", order_by="block_height_start asc", limit=0))
     return sorted((int(r.get("block_height_start", 0)), int(r.get("block_height_end", 0)))
                   for r in rows)
