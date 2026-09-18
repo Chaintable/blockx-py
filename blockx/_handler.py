@@ -3,8 +3,8 @@
 Four protocol names (one per entry in the blockx server-side registry):
     BlockTableWriteHandler   writes a block table (L2). The block cluster writes block by
                              block, the bundle cluster writes a whole bundle at a time; two
-                             implementations share the name, and whether the config carries
-                             `block` or `blockBundle` must follow the cluster.
+                             implementations share the name and the **same config**, because
+                             the anchor now comes from the task's call config.
     NormalTableWriteHandler  writes a normal table (L1); present in both clusters.
     TimeTableWriteHandler    writes a time table; present in both clusters with the same config.
     ReturnValueHandler       returns results to the client instead of writing a table; only
@@ -16,7 +16,7 @@ is read -- the same switch blockdb-py uses, so env=1 turns on the whole SDK chai
 
 import os
 
-from blockx._call_config import _block_to_dict, _json_dumps
+from blockx._call_config import _json_dumps
 
 
 def _env_debug() -> bool:
@@ -76,80 +76,33 @@ def _normalize_condition(condition):
 class BlockTableWriteHandler:
     """Maps to a task's resultHandler.type = "BlockTableWriteHandler".
 
-    Writes a [block table (L2)]. The same protocol name has two write implementations
-    across the clusters, **assembled server-side by worker deployment shape**
-    (blockx internal/worker/app/app.go newPluginRegistry), and the config shape must follow:
+    Writes a [block table (L2)]. The same protocol name has two write implementations across the
+    clusters, assembled server-side by worker deployment shape (blockx
+    internal/worker/app/app.go newPluginRegistry): the block cluster writes one block, the bundle
+    cluster writes a whole bundle.
 
-      - `block=<Block>`      -> per-block write on the block cluster
-        wire: {"targetTable": str, "block": {"id", "height", "timestamp"}}
-      - `block_bundle=<int>` -> bundle-batched write on the bundle cluster (BatchWrite job)
-        wire: {"targetTable": str, "blockBundle": {"number": n}}
+    wire: {"target": str}
 
-    Passing both raises at construction. Passing neither is the **template state**, which
-    backfill / pipeline instantiate per block or per bundle via `for_bundle(n)` / `for_block(blk)`;
-    submitting a template raises in to_dict() rather than emitting a config the server would
-    reject.
-
-    Warning: sending the wrong shape to a cluster is not rejected at submit time -- every call
-    runs first and only the writer stage reports "missing block" / "config missing blockBundle",
-    burning the compute for nothing. That is why `Task.submit` validates the shape against the
-    target cluster before sending the RPC (see _task.py).
+    **It carries no block or bundle of its own.** The writer reads the anchor off the same task's
+    call config -- `BlockCallConfig.blockId` or `BundleCallConfig.bundleId` -- so the two cannot
+    disagree, and which cluster the task belongs on is decided once, by the call config. Pairing
+    it with a `DirectCallConfig` leaves no anchor to read and is rejected before the task is sent.
     """
 
-    def __init__(self, targetTable=None, block=None, block_bundle=None, debug=None):
-        if block is not None and block_bundle is not None:
-            raise ValueError(
-                "BlockTableWriteHandler's block and block_bundle are mutually exclusive: "
-                "block=<Block> means per-block writes on the block cluster, block_bundle=<int> "
-                "means batched writes on the bundle cluster. Pass exactly one."
-            )
-        self.targetTable = getattr(targetTable, "name", targetTable) if targetTable else ""
-        self.block = block
-        self.block_bundle = block_bundle
+    def __init__(self, target=None, debug=None):
+        self.target = getattr(target, "name", target) if target else ""
         self.debug = _env_debug() if debug is None else bool(debug)
 
     def to_dict(self) -> dict:
-        if self.block is None and self.block_bundle is None:
-            raise ValueError(
-                "This BlockTableWriteHandler is still a template (neither block nor block_bundle "
-                "is set) and cannot be submitted: pass block=<Block> for realtime block-table "
-                "writes, block_bundle=<int> for backfill, or let backfill / Pipeline instantiate "
-                "it via for_bundle(n) / for_block(blk)."
-            )
-        d = {"targetTable": self.targetTable}
-        if self.block_bundle is not None:
-            d["blockBundle"] = {"number": self.block_bundle}
-        else:
-            d["block"] = _block_to_dict(self.block)
+        if not self.target:
+            raise ValueError("BlockTableWriteHandler needs a target table")
+        d = {"target": self.target}
         if self.debug:
             d["debug"] = True
         return d
 
     def to_proto_config(self) -> bytes:
         return _json_dumps(self.to_dict())
-
-    def for_bundle(self, number: int) -> "BlockTableWriteHandler":
-        """Instantiate for a bundle number (called per bundle by backfill)."""
-        if self.block is not None:
-            raise ValueError(
-                "This BlockTableWriteHandler is already bound to a single block, so for_bundle() "
-                "is not available: for backfill pass a template BlockTableWriteHandler(targetTable=...) "
-                "with no block."
-            )
-        return BlockTableWriteHandler(
-            targetTable=self.targetTable, block_bundle=number, debug=self.debug,
-        )
-
-    def for_block(self, block) -> "BlockTableWriteHandler":
-        """Instantiate for a single block (called per block by the realtime / catch-up paths)."""
-        if self.block_bundle is not None:
-            raise ValueError(
-                "This BlockTableWriteHandler is already bound to a block_bundle, so for_block() "
-                "is not available."
-            )
-        return BlockTableWriteHandler(
-            targetTable=self.targetTable, block=block, debug=self.debug,
-        )
 
     def to_proto_type(self) -> str:
         return "BlockTableWriteHandler"
@@ -187,7 +140,7 @@ class NormalTableWriteHandler:
     cluster uses BatchWrite.
 
     wire schema:
-        {"targetTable": str,
+        {"target": str,
          "condition"?: {"column": str, "policy": "UpdateIfSmaller"|"UpdateIfLarger"}}
 
     condition is optional:
@@ -202,21 +155,20 @@ class NormalTableWriteHandler:
         condition=("ts", "if_smaller")
         condition={"column": "ts", "policy": "UpdateIfLarger"}
 
-    L2 -> L1 backfill: this handler has nothing to do with bundles (its config carries no
-    number), so the same instance can be handed straight to backfill_block_bundles -- the
-    source is still read from L2 bundle by bundle, and every bundle's function results are
-    upserted into the same L1 table (concurrent bundle writes stay idempotent through id
-    overwrite + condition). backfill calls for_bundle(n) per bundle, which here returns self.
+    L2 -> L1 backfill: no handler carries a bundle identity any more, so the same instance is
+    handed to every bundle -- the source is still read from L2 bundle by bundle, and every
+    bundle's function results are upserted into the same L1 table (concurrent bundle writes stay
+    idempotent through id overwrite + condition).
     """
 
-    def __init__(self, targetTable=None, condition=None, debug=None):
-        self.targetTable = getattr(targetTable, "name", targetTable) if targetTable else ""
+    def __init__(self, target=None, condition=None, debug=None):
+        self.target = getattr(target, "name", target) if target else ""
         # Normalise and validate at construction so mistakes surface in the user's setup code
         self.condition = _normalize_condition(condition)
         self.debug = _env_debug() if debug is None else bool(debug)
 
     def to_dict(self) -> dict:
-        d = {"targetTable": self.targetTable}
+        d = {"target": self.target}
         if self.condition is not None:
             d["condition"] = dict(self.condition)
         if self.debug:
@@ -225,11 +177,6 @@ class NormalTableWriteHandler:
 
     def to_proto_config(self) -> bytes:
         return _json_dumps(self.to_dict())
-
-    def for_bundle(self, number: int) -> "NormalTableWriteHandler":
-        """Bundles are irrelevant here, so the same config is reused for every bundle; returns
-        self to satisfy backfill's handler.for_bundle(n) protocol (cf. BlockTableWriteHandler)."""
-        return self
 
     def to_proto_type(self) -> str:
         return "NormalTableWriteHandler"
@@ -248,7 +195,7 @@ class TimeTableWriteHandler:
     `time_upsert` job (its `job_id` comes back in `TaskResult.handler_result`).
 
     wire schema:
-        {"targetTable": str}
+        {"target": str}
 
     `condition` / `sync` / `writeMode` / `timeAt` are deliberately absent (blockx design doc
     "TimeTableWriteHandler 插件设计" §1.1): the time-table BatchWrite strategy has no conditional
@@ -281,23 +228,18 @@ class TimeTableWriteHandler:
     backfilled history loses resolution silently. Check `<table>._write` for the real outcome.
     """
 
-    def __init__(self, targetTable=None, debug=None):
-        self.targetTable = getattr(targetTable, "name", targetTable) if targetTable else ""
+    def __init__(self, target=None, debug=None):
+        self.target = getattr(target, "name", target) if target else ""
         self.debug = _env_debug() if debug is None else bool(debug)
 
     def to_dict(self) -> dict:
-        d = {"targetTable": self.targetTable}
+        d = {"target": self.target}
         if self.debug:
             d["debug"] = True
         return d
 
     def to_proto_config(self) -> bytes:
         return _json_dumps(self.to_dict())
-
-    def for_bundle(self, number: int) -> "TimeTableWriteHandler":
-        """The config carries no bundle identity, so every bundle reuses this instance; returns
-        self to satisfy backfill's handler.for_bundle(n) protocol (cf. NormalTableWriteHandler)."""
-        return self
 
     def to_proto_type(self) -> str:
         return "TimeTableWriteHandler"

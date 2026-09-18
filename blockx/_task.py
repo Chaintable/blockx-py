@@ -24,8 +24,9 @@ from typing import Optional, Any
 from blockx._grpc_client import blockx as _client
 
 from blockx._call_config import (
-    BlockTableCallConfig,
-    BlockBundleCallConfig,
+    BlockCallConfig,
+    BundleCallConfig,
+    DirectCallConfig,
 )
 
 
@@ -128,86 +129,49 @@ def handler_proto_type(handler) -> str:
 
 
 def _route_cluster(call_config, handler=None) -> str:
-    """Decide which backend cluster a task lands on (block / bundle) from its config type.
+    """Decide which backend cluster a task lands on (block / bundle).
 
-    blockx has two coordinators: block (the original cluster, realtime / single block) and
-    bundle (the backfill cluster, deployed separately); the proxy splits traffic by gRPC method
-    path (see CLUSTER_* in blockx/_grpc_client/blockx/task.py).
+    blockx has two coordinators: block (realtime, one block at a time) and bundle (backfill,
+    deployed separately); the proxy splits traffic by gRPC method path (see CLUSTER_* in
+    blockx/_grpc_client/blockx/task.py).
 
-    **The config decides**, and the handler only speaks up when the config cannot:
+    **The call config decides, on its own.** Now that a write handler carries no anchor there is
+    nothing left for it to break a tie with:
 
-      - handler in BLOCK_ONLY_HANDLERS       -> block
-        The bundle cluster's worker does not register ReturnValue, so landing there always
-        fails -- and not at submit time: every call runs first and only the writer stage reports
-        "plugin not registered", burning the compute for nothing. So any task that wants its
-        results handed back to the client goes to block, even with an InputsCallConfig.
-      - BlockTableCallConfig                 -> block (realtime / single block)
-      - BlockBundleCallConfig                -> bundle (only the bundle cluster can read
-                                                bundle-partitioned data)
-      - InputsCallConfig / unknown config    -> **either cluster works**, the config cannot
-        decide: both worker profiles register this builder. The tie-break is then the shape an
-        already bound BlockTableWriteHandler carries -- with block it wants per-block writes
-        (only the block cluster's implementation does that), with block_bundle or still as a
-        template it follows the backfill path to bundle. Other handlers (NormalTableWrite and
-        TimeTableWrite, registered on both sides with the same config, or no handler at all)
-        default to bundle.
-
-    The handler only breaks ties, it never overrides a choice the config already fixed; a shape
-    that does not match the final cluster is caught before submission by _check_handler_cluster.
+      - BlockCallConfig   -> block
+      - BundleCallConfig  -> bundle  (only that cluster can read bundle-partitioned data)
+      - DirectCallConfig  -> block   (the bundle worker registers no ReturnValue, so a task that
+                            wants its results handed back would fail there -- and not at submit
+                            time: every call runs first and only the writer stage reports "plugin
+                            not registered", burning the compute for nothing)
     """
-    if handler_proto_type(handler) in BLOCK_ONLY_HANDLERS:
-        return "block"
-    if isinstance(call_config, BlockTableCallConfig):
-        return "block"
-    if isinstance(call_config, BlockBundleCallConfig):
+    if isinstance(call_config, BundleCallConfig):
         return "bundle"
-    # Either cluster works for this config -- let the handler shape break the tie
-    if (handler_proto_type(handler) == _BLOCK_TABLE_WRITE_HANDLER
-            and getattr(handler, "block", None) is not None):
-        return "block"
-    return "bundle"
+    return "block"
 
 
-def _check_handler_cluster(handler, cluster) -> None:
-    """A BlockTableWriteHandler's config shape must match the target cluster; if it does not,
-    raise right here.
+def _check_handler_cluster(handler, cluster, call_config=None) -> None:
+    """Reject a handler/config pairing the worker would only reject after every call has run.
 
-    Since the blockx "plugin protocol rename", block writes and bundle writes share the single
-    protocol name BlockTableWriteHandler, and the server assembles the implementation by worker
-    deployment shape: the block cluster's wants a config with block, the bundle cluster's wants
-    blockBundle. The server does reject a mismatch, but only in the **writer stage** -- after
-    all several hundred thousand calls of a bundle have run, it reports missing block / missing
-    blockBundle just before the write. Hence this check before the RPC goes out.
+    `BlockTableWriteHandler` reads its anchor off the call config, so it needs one that has an
+    anchor to give. Paired with a `DirectCallConfig` there is none, and the worker finds that out
+    in the **writer stage** -- after all the calls of the task have executed. Catching it here
+    costs nothing and saves the compute.
 
-    Automatic routing never produces a contradictory combination (_route_cluster breaks ties by
-    shape whenever the config cannot decide), so this check really catches two cases: an
-    explicit cluster= overriding the automatic choice, and submitting an unfilled template
-    directly.
-
-    Only this one handler is checked: ReturnValue is pinned to block by BLOCK_ONLY_HANDLERS, and
-    NormalTableWrite / TimeTableWrite are registered on both clusters with the same config, so
-    they have no shapes to tell apart.
+    Only this handler is checked: ReturnValue is pinned to block by routing, and NormalTableWrite
+    / TimeTableWrite are registered on both clusters with the same config.
     """
     if handler is None or handler_proto_type(handler) != _BLOCK_TABLE_WRITE_HANDLER:
         return
-    has_bundle = getattr(handler, "block_bundle", None) is not None
-    has_block = getattr(handler, "block", None) is not None
-    if cluster == "bundle" and not has_bundle:
-        raise ValueError(
-            "This task targets the bundle cluster, but its BlockTableWriteHandler carries no "
-            "block_bundle"
-            + (" (it is bound to a single block)" if has_block else " (it is still an unfilled template)")
-            + ". The bundle cluster's write implementation writes a bundle at a time, so "
-            "block_bundle=<int> is required -- or hand the template to backfill / Pipeline to be "
-            "instantiated per bundle."
-        )
-    if cluster == "block" and not has_block:
-        raise ValueError(
-            "This task targets the block cluster, but its BlockTableWriteHandler carries no block"
-            + (" (it is bound to a block_bundle)" if has_bundle else " (it is still an unfilled template)")
-            + ". The block cluster's write implementation writes block by block, so block=<Block> "
-            "is required."
-        )
+    if isinstance(call_config, (BlockCallConfig, BundleCallConfig)):
+        return
+    raise ValueError(
+        "BlockTableWriteHandler takes the block or bundle it writes from the task's call config, "
+        f"but this task's config is {type(call_config).__name__}, which has no anchor to give. "
+        "Pair it with BlockCallConfig(block_id=...) or BundleCallConfig(bundle_id=...); "
+        "DirectCallConfig can only be paired with ReturnValueHandler / NormalTableWriteHandler / "
+        "TimeTableWriteHandler."
+    )
 
 
 class Task:
@@ -216,11 +180,11 @@ class Task:
         to_proto_config().
 
         Typical combinations:
-          - realtime:        BlockTableCallConfig + BlockTableWriteHandler(block=blk)
-          - one-off with a result: InputsCallConfig + ReturnValueHandler (goes to the block
+          - realtime:  BlockCallConfig(block_id=...) + BlockTableWriteHandler(target=...)
+          - backfill:  BundleCallConfig(bundle_id=n) + BlockTableWriteHandler(target=...)
+                       or NormalTableWriteHandler(target=...)
+          - one-off with a result: DirectCallConfig + ReturnValueHandler (goes to the block
             cluster, see _route_cluster)
-          - backfill:        BlockBundleCallConfig + BlockTableWriteHandler(block_bundle=n)
-            or NormalTableWriteHandler
         """
         # task_id is generated inside the SDK and never exposed; every build gets a fresh uuid.
         self.call_config = call_config
@@ -273,7 +237,7 @@ class Task:
         """
         target_cluster = (cluster if cluster is not None
                           else _route_cluster(self.call_config, self.handler))
-        _check_handler_cluster(self.handler, target_cluster)
+        _check_handler_cluster(self.handler, target_cluster, self.call_config)
         dto = self._to_dto()
         resp = _client.submit_and_wait(
             dto,
@@ -300,7 +264,7 @@ class Task:
         """
         target_cluster = (cluster if cluster is not None
                           else _route_cluster(self.call_config, self.handler))
-        _check_handler_cluster(self.handler, target_cluster)
+        _check_handler_cluster(self.handler, target_cluster, self.call_config)
         dto = self._to_dto()
         resp = await _client.submit_and_wait_async(
             dto, timeout=timeout, cluster=target_cluster, gate=gate,

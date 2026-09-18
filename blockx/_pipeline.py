@@ -1,7 +1,7 @@
 """Pipeline — the high-level wrapper (see docs/pipeline-plan.md).
 
 Users see only two verbs, with bundles / clusters / slots / watch hidden away:
-  - backfill(block_start, block_end=None): bulk historical backfill (fast bundles + exact
+  - backfill(start, end=None): bulk historical backfill (fast bundles + exact
                                            blocks at the two ends).
   - update(...):                           realtime plus its own block backfill (catch up first,
                                            then switch to a subscription once level).
@@ -26,7 +26,7 @@ from blockx._block_backfill import (
     run_one_block,
 )
 from blockx._bundle import BUNDLE_SIZE, bundle_height_range
-from blockx._call_config import BlockBundleCallConfigTemplate
+from blockx._call_config import BundleCallConfigTemplate
 from blockx._handler import (
     BlockTableWriteHandler,
     NormalTableWriteHandler,
@@ -36,8 +36,10 @@ from blockx._handler import (
 # -- update orchestration constants (see docs/pipeline-plan.md §1/§3; tunable after proxy measurements) --
 BATCH = 300                       # heights per catch-up batch (= scan batch = submission granularity)
 RESCAN_S = 60                     # how often to rescan the target `_height` while backfilling blocks (to see how far others got)
-REALTIME_SEAM_LOOKBACK_S = 5 * 60    # switching to realtime: small overlap window at the seam (idempotency safety net)
-L1_LOOKBACK_S = 20 * 60              # L1 target with no height progress -> default look-back
+# Look-back is a **number of blocks** now, not seconds: that is what Subscribe takes, and it is
+# resolved per table against that table's own chain, so one number means the same thing whatever
+# the block time is.
+DEFAULT_LOOKBACK = 100               # update()'s default, and the overlap window at the realtime seam
 PROGRESS_INTERVAL_S = 5              # update progress print interval (seconds): too dense floods, too sparse looks dead
 IDLE_CHECK_S = 3 * 60                # realtime phase: self-check after this long without a block (who are we waiting on / did we miss one)
 REALTIME_RESTART_WAIT_S = 10         # how long to wait before resubscribing after the realtime phase died (avoid spinning)
@@ -393,18 +395,7 @@ def _assert_table_exists(table_name, role):
         raise ValueError(f"{role} table does not exist: {table_name} (typo in the name, or not created yet?)")
 
 
-def _now_epoch_minus(seconds) -> int:
-    """The Unix epoch (seconds, int) `seconds` ago.
-
-    Subscribe's start_at is the server-side `created_at` cursor, and on the wire it is an **int64
-    epoch in seconds** (not an RFC3339 string -- only `block.timestamp` is a string). Passing a
-    string raises TypeError and gets silently swallowed by `Subscribe.listen()`'s
-    `except: continue`, looking like a hang. Used for the small overlap window.
-    """
-    return int(time.time()) - int(seconds)
-
-
-def _subscribe(subscribe_cls, tables, start_at, early_read):
+def _subscribe(subscribe_cls, tables, requires, lookback, early_read):
     """Open the subscription with early read set to what this pipeline asked for.
 
     It is passed **explicitly either way** rather than left to the default. blockdb-py has early
@@ -418,15 +409,14 @@ def _subscribe(subscribe_cls, tables, start_at, early_read):
     would ever notice.
     """
     import inspect  # lazy: only used to inspect a signature
-    if "early_read" in inspect.signature(subscribe_cls.__init__).parameters:
-        return subscribe_cls(tables=tables, start_at=start_at, early_read=early_read)
-    if early_read:
+    params = inspect.signature(subscribe_cls.__init__).parameters
+    if "requires" not in params or "lookback" not in params:
         raise RuntimeError(
-            "Pipeline(early_read=True) needs a blockdb-py whose Subscribe takes early_read "
-            "(>= v0.1.36). The installed one does not: it drops the server's readable "
-            "announcements, so the pipeline would keep running at the old latency without "
-            "saying so. Upgrade blockdb-py, or pass early_read=False.")
-    return subscribe_cls(tables=tables, start_at=start_at)
+            "Pipeline needs a blockdb-py whose Subscribe does the alignment itself "
+            "(Subscribe(tables=..., requires=..., lookback=...)). The installed one is older -- "
+            "it takes start_at and expects a separate Aligned. Upgrade blockdb-py.")
+    return subscribe_cls(tables=tables, requires=requires, lookback=lookback,
+                         early_read=early_read)
 
 
 def _split_bundle_range(start, end):
@@ -496,7 +486,7 @@ class _RecentHeights:
     at the very most), so RECENT_HEIGHTS is already generous.
 
     In memory only: losing it on restart is fine and already the norm, because the realtime phase
-    resubscribes with an overlap window (REALTIME_SEAM_LOOKBACK_S) that deliberately replays
+    resubscribes with an overlap window (`lookback` blocks) that deliberately replays
     blocks, counting on submissions being idempotent.
     """
 
@@ -532,7 +522,7 @@ def _print_submit_caveat(target):
     print(f"[update]   For real progress, open {target}'s _write table in the frontend.", flush=True)
 
 
-def _print_update_header(target, source_names, holes, latest, depends=None, origin=0):
+def _print_update_header(target, source_names, holes, latest, requires=None, origin=0):
     """Before update starts, lay out the [current height distribution] (especially the "we have to
     fill from the very beginning" trap).
 
@@ -546,8 +536,8 @@ def _print_update_header(target, source_names, holes, latest, depends=None, orig
     print("=" * 56, flush=True)
     print(f"[update] target = {target}", flush=True)
     print(f"[update] source = {', '.join(source_names)}", flush=True)
-    if depends:
-        print(f"[update] depends = {', '.join(depends)} (strict dependency: heights where it is not ready are skipped)",
+    if requires:
+        print(f"[update] requires = {', '.join(requires)} (strict dependency: heights where it is not ready are skipped)",
               flush=True)
     print(f"[update] latest source consensus height = {latest:,}", flush=True)
     if origin:
@@ -572,7 +562,7 @@ def _print_update_header(target, source_names, holes, latest, depends=None, orig
         print(f"[update] ⚠ {todo:,} blocks to fill; going block by block will take a very long "
               f"time. Consider running a separate pipe.backfill in bulk (much faster, and both "
               f"can run at once):", flush=True)
-        print(f"[update]     pipe.backfill(block_start={holes[0][0]}, block_end={latest})",
+        print(f"[update]     pipe.backfill(start={holes[0][0]}, end={latest})",
               flush=True)
     _print_submit_caveat(target)
     print("=" * 56, flush=True)
@@ -622,8 +612,8 @@ class BackfillResult:
     tail_done: int = 0                     # successful blocks in the head/tail block stage
     tail_failures: Optional[list] = None   # [(height, code, msg), ...]
     tail_written_rows: int = 0             # rows persisted by the head/tail block stage
-    block_start: Optional[int] = None      # the height range of this backfill (for the summary)
-    block_end: Optional[int] = None
+    start: Optional[int] = None      # the height range of this backfill (for the summary)
+    end: Optional[int] = None
     target_table: Optional[str] = None     # which table was written (the summary points here for real progress)
     retry_rounds: int = 0                  # how many automatic retry rounds ran at the end (0 = nothing failed)
     retry_recovered_blocks: int = 0        # how many blocks the retries recovered
@@ -683,9 +673,9 @@ class BackfillResult:
         point at `._height` / `._bundle` -- those are internal bookkeeping tables and not a
         recommended interface.
         """
-        span = (f"[{self.block_start:,}, {self.block_end:,}], "
-                f"{self.block_end - self.block_start + 1:,} blocks"
-                if self.block_start is not None and self.block_end is not None else "")
+        span = (f"[{self.start:,}, {self.end:,}], "
+                f"{self.end - self.start + 1:,} blocks"
+                if self.start is not None and self.end is not None else "")
         failed = self.failed_ranges
         n_failed_blocks = sum(hi - lo + 1 for lo, hi, _c, _m in failed)
 
@@ -714,67 +704,36 @@ class BackfillResult:
                              f" (full list in result.failed_ranges)")
             lines.append("  rerun the failed parts:")
             for lo, hi, _c, _m in failed[:MAX_FAIL_LINES]:
-                lines.append(f"    pipe.backfill(block_start={lo}, block_end={hi})")
+                lines.append(f"    pipe.backfill(start={lo}, end={hi})")
             if len(failed) > MAX_FAIL_LINES:
                 lines.append(f"    ...(see result.failed_ranges for the rest)")
         lines.append("  ⚠ \"submitted\" here means the task was dispatched and accepted by a worker, not that the data is in the table:")
         lines.append("    writing happens asynchronously in the background and becomes queryable a while after submission.")
-        tbl = self.target_table or "the target table"
+        tbl = self.target or "the target table"
         lines.append(f"    For real progress, open {tbl}'s _write table in the frontend.")
         lines.append("=" * 56)
         return "\n".join(lines)
 
 
 @dataclass
-class Trigger:
-    """One trigger source: when this table gets a new block, run this function over its rows
-    (plus an optional pre-filtering operator).
-
-    func accepts a callable / a Function / a functionId string; alternatively pass the source as a
-    string via code (one or the other, forwarded to the underlying _resolve_func).
-
-    params are the function's positional arguments, with `SOURCE_ROW` in the source row's place:
-
-        Trigger(table="chain.trace.op", func="token.trace_to_token_transfer",
-                params=["op", SOURCE_ROW])      # function signature fn(chain_id, record)
-
-    Which position the row takes is up to the function; just put SOURCE_ROW there. The old
-    spelling `f"${{{table name}}}"` still works (SOURCE_ROW is simply the version you do not have
-    to assemble by hand).
-    """
-
-    table: object
-    func: object = None
-    params: Optional[list] = None
-    operator: object = None
-    code: object = None
-
-    def _to_source(self) -> dict:
-        d = {"table": self.table, "params": list(self.params or [])}
-        if self.func is not None:
-            d["func"] = self.func
-        if self.code is not None:
-            d["code"] = self.code
-        if self.operator is not None:
-            d["operator"] = self.operator
-        return d
-
 
 class Pipeline:
     """One "source table -> function -> target table" derivation pipeline. See
     docs/pipeline-plan.md.
 
     Args:
-        triggers:     list[Trigger] (or equivalent dicts). At least one.
-        target_table: target table name (or a table object with .name). Its kind decides the write
-                      handler on its own (`_target_kind`): an L2 block table, a time table (whose
-                      function returns `{id, time_at, value}` points) or a plain L1 table.
-        depends:      strictly required upstream tables: they trigger nothing and are not passed
-                      as arguments, but the function looks rows up in them inside the worker, so
-                      heights where they are not ready are never processed. In the realtime phase
-                      Aligned's strict_align enforces this; in the backfill / fill-blocks phases
-                      they count towards the height threshold together with the trigger sources
-                      (see `_upstream_names`).
+        sources:  the source tables and what to run over their rows. Same shape as a call
+                  config's: `{"table_id":..., "func_id":..., "args_tmpl":[ROW], "operator":...}`.
+                  At least one.
+        target:   target table name (or a table object with .name). Its kind decides the write
+                  handler on its own (`_target_kind`): an L2 block table, a time table (whose
+                  function returns `{id, time_at, value}` points) or a plain L1 table.
+        requires: strictly required upstream tables: they trigger nothing and are not passed as
+                  arguments, but the function looks rows up in them inside the worker, so heights
+                  where they are not ready are never processed. In the realtime phase the
+                  subscription's own alignment enforces this; in the backfill / fill-blocks phases
+                  they count towards the height threshold together with the sources (see
+                  `_upstream_names`).
         condition:    optional, only meaningful when writing a plain L1 table, forwarded to
                       NormalTableWriteHandler (a block table and a time table have no conditional
                       update, and ignore it).
@@ -782,25 +741,20 @@ class Pipeline:
                       instead of waiting for it to be committed (a few hundred milliseconds
                       earlier). **On by default**; see "Early read" below for when to turn it off.
 
-    **The same table may appear in both triggers and depends** ("dual membership" below), e.g. when
-    its new rows should trigger the function and the function also looks up its own already
+    **The same table may appear in both sources and requires** ("dual membership" below), e.g.
+    when its new rows should trigger the function and the function also looks up its own already
     processed historical rows:
 
         Pipeline(
-            triggers=[Trigger(table="contract.contract_raw.eth", func=...),
-                      Trigger(table="chain.event.eth", func=...)],
-            depends=["contract.contract_raw.eth"],   # yes, the same table listed again
-            target_table="...")
+            sources=[{"table_id": "contract.contract_raw.eth", "func_id": ..., "args_tmpl": [ROW]},
+                     {"table_id": "chain.event.eth", "func_id": ..., "args_tmpl": [ROW]}],
+            requires=["contract.contract_raw.eth"],   # yes, the same table listed again
+            target="...")
 
-    The two places have different jobs and neither substitutes for the other: only as a trigger
-    does its new block produce candidate heights, take part in deciding "is every trigger table
-    complete at this height", and provide the yielded block; only as a depends is its `_height`
-    consensus checked and that height required to be fully processed.
-
-    Warning: dual membership requires **blockdb-py >= v0.1.23**. In earlier versions
-    `Aligned._process` was `if loose / elif strict`, so a dual-membership table's events only took
-    the loose branch, its consensus watermark stayed at 0 forever and the realtime phase emitted
-    nothing (which looks like a silent hang).
+    The two places have different jobs and neither substitutes for the other: only as a source
+    does its new block produce candidate heights, take part in deciding "is every source table
+    complete at this height", and provide the emitted block; only as a required table is its
+    `_height` consensus checked and that height required to be fully processed.
 
     **Early read**
     Upstream announces a block twice: readable first, committed a few hundred milliseconds later.
@@ -824,15 +778,25 @@ class Pipeline:
     pipeline with no depends.
     """
 
-    def __init__(self, triggers=None, target_table=None, depends=None, condition=None,
+    def __init__(self, sources=None, target=None, requires=None, condition=None,
                  early_read=True):
-        if not triggers:
-            raise ValueError("Pipeline needs at least one trigger")
-        if not target_table:
-            raise ValueError("Pipeline needs a target_table")
-        self.triggers = list(triggers)
-        self.target_table = _table_name(target_table)
-        self.depends = [_table_name(d) for d in (depends or [])]
+        """`sources` entries have the same shape as a call config's, so the two read alike:
+        `{"table_id":..., "func_id":..., "args_tmpl":[ROW], "operator":...}`.
+
+        `requires` names the tables that must have reached a height before it is processed. It
+        takes a single table (or id) or a list, same as Subscribe's.
+        """
+        if not sources:
+            raise ValueError("Pipeline needs at least one source")
+        if not target:
+            raise ValueError("Pipeline needs a target table")
+        self.sources = [dict(s) for s in sources]
+        self.target = _table_name(target)
+        if requires is None:
+            requires = []
+        elif isinstance(requires, str) or hasattr(requires, "name"):
+            requires = [requires]
+        self.requires = [_table_name(d) for d in requires]
         self.condition = condition
         self.early_read = early_read
         self._chain_id = None      # cache for _chain(): a pipeline's chain never changes midway
@@ -840,13 +804,10 @@ class Pipeline:
 
     # ---- internals ----
     def _trigger_sources(self) -> list:
-        return [
-            t._to_source() if isinstance(t, Trigger) else dict(t)
-            for t in self.triggers
-        ]
+        return [dict(s) for s in self.sources]
 
     def _source_names(self) -> list:
-        return [_table_name(s.get("table")) for s in self._trigger_sources()]
+        return [_table_name(s.get("table_id")) for s in self.sources]
 
     def _upstream_names(self) -> list:
         """All upstream tables that **must be ready** = trigger sources + depends (deduplicated,
@@ -867,7 +828,7 @@ class Pipeline:
         wastes an RPC.
         """
         names = []
-        for n in self._source_names() + self.depends:
+        for n in self._source_names() + self.requires:
             if n not in names:
                 names.append(n)
         return names
@@ -884,17 +845,16 @@ class Pipeline:
         time  -> a `TimeTableWriteHandler` (condition is not part of that protocol and ignored);
         normal -> a `NormalTableWriteHandler` (condition forwarded)."""
         if kind == "block":
-            return BlockTableWriteHandler(targetTable=self.target_table)
+            return BlockTableWriteHandler(target=self.target)
         if kind == "time":
-            return TimeTableWriteHandler(targetTable=self.target_table)
-        return NormalTableWriteHandler(
-            targetTable=self.target_table, condition=self.condition)
+            return TimeTableWriteHandler(target=self.target)
+        return NormalTableWriteHandler(target=self.target, condition=self.condition)
 
     # ---- verbs ----
-    def backfill(self, block_start, block_end=None, *, progress=None):
-        """Bulk historical backfill of [block_start, block_end] (inclusive, block heights).
+    def backfill(self, start, end=None, *, progress=None):
+        """Bulk historical backfill of [start, end] (inclusive, block heights).
 
-        - block_end omitted -> read the strict source consensus (min across sources, see
+        - end omitted -> read the strict source consensus (min across sources, see
           _source_latest_height).
         - **Exact to the height**: whole bundles run as bundle tasks (fast); the leftovers shorter
           than a bundle at the head/tail run as block tasks (slow but exact, never computing
@@ -911,7 +871,7 @@ class Pipeline:
           anything that already succeeded is never rerun.
         - **Progress and summary are printed automatically**: a split plan line at the start, ETA
           during the run, and a whole-run summary at the end -- users need no `print(result)`.
-        - **The range is validated before starting**: a block_end beyond the sources' contiguous
+        - **The range is validated before starting**: a end beyond the sources' contiguous
           (consensus) height raises ValueError and submits no task at all. Heights where upstream
           is not ready must not be backfilled, or the downstream table gets written empty and
           marked processed.
@@ -919,8 +879,8 @@ class Pipeline:
         Returns a BackfillResult (the bundle stage's BackfillSummary + the head/tail block stage's
         statistics) for callers that want to inspect ok / written_rows programmatically.
         """
-        if block_start < 0:
-            raise ValueError(f"block_start({block_start}) must not be negative")
+        if start < 0:
+            raise ValueError(f"start({start}) must not be negative")
         origin = self._origin_height()   # start height: anything below it does not exist by definition
         # One consensus query per table, shared by the default end and the range validation
         # (**depends included**, see _upstream_names)
@@ -931,25 +891,25 @@ class Pipeline:
             raise ValueError(
                 f"upstream has nothing to backfill yet: {slow} has not processed a single block"
                 f" (the start height is {origin:,}). Backfill once upstream has data.")
-        if block_end is None:
-            block_end = source_ready   # automatic mode: catch up to where every upstream is ready
-        if block_end < origin:
+        if end is None:
+            end = source_ready   # automatic mode: catch up to where every upstream is ready
+        if end < origin:
             raise ValueError(
-                f"the backfill range [{block_start:,}, {block_end:,}] lies entirely below the start "
+                f"the backfill range [{start:,}, {end:,}] lies entirely below the start "
                 f"height {origin:,}. "
                 f"Heights below the start height do not exist by definition (upstream has no data "
                 f"and the target cannot be written), so there is nothing to fill. "
-                f"Is block_end wrong?")
-        if block_start < origin:
+                f"Is end wrong?")
+        if start < origin:
             # Heights below the start do not exist; passing 0 is a natural shortcut, so it is
             # simply clamped -- but say so, otherwise the "N blocks in total" in the summary will
             # not match expectations and look like a gap.
-            print(f"[backfill] block_start={block_start:,} is below the start height {origin:,}, "
+            print(f"[backfill] start={start:,} is below the start height {origin:,}, "
                   f"raised to {origin:,} (lower heights do not exist by definition, so there is "
                   f"nothing to fill)", flush=True)
-            block_start = origin
-        if block_end < block_start:
-            raise ValueError(f"block_end({block_end}) < block_start({block_start})")
+            start = origin
+        if end < start:
+            raise ValueError(f"end({end}) < start({start})")
 
         # Before starting, check the range lies within upstream's **contiguous** data (the
         # consensus height, stopping at the first gap). Upstream is not actually ready above that:
@@ -958,28 +918,28 @@ class Pipeline:
         # those downstream heights get **written empty and marked as processed**, and cannot be
         # recovered once upstream data arrives. Worse, it reports "success, 0 rows", so a typo
         # (an extra digit, say) goes unnoticed. Better to raise before submitting a single task.
-        if block_end > source_ready:
+        if end > source_ready:
             slow = ", ".join(n for n, h in heights.items() if h == source_ready)
             raise ValueError(
                 f"the backfill range goes beyond what upstream has ready: {slow} has contiguous "
                 f"data only up to {source_ready:,}, while you asked to backfill up to "
-                f"{block_end:,} ({block_end - source_ready:,} blocks more). "
+                f"{end:,} ({end - source_ready:,} blocks more). "
                 f"Upstream is not ready at those heights (not synced yet, or there is a gap), and "
                 f"backfilling across them would write the downstream table empty and mark it "
                 f"processed, beyond recovery. "
-                f"Lower block_end to at most {source_ready:,}, or leave it out (to follow the "
+                f"Lower end to at most {source_ready:,}, or leave it out (to follow the "
                 f"latest automatically)."
             )
 
         # The target table must exist. _block_table_meta alone is not enough: it returns None both
         # for an L1 table and for "no such table", so a mistyped name would run as an L1 table and
         # then hit PLUGIN_FAILED on every block (as observed).
-        _assert_table_exists(self.target_table, "target ")
+        _assert_table_exists(self.target, "target ")
 
         t_all = time.monotonic()
         trigger_sources = self._trigger_sources()
-        kind = _target_kind(self.target_table)   # queried once, used by both stages
-        full_bundles, block_ranges = _split_bundle_range(block_start, block_end)
+        kind = _target_kind(self.target)   # queried once, used by both stages
+        full_bundles, block_ranges = _split_bundle_range(start, end)
 
         n_batched = (full_bundles[1] - full_bundles[0] + 1) * BUNDLE_SIZE if full_bundles else 0
         n_tail = sum(hi - lo + 1 for lo, hi in block_ranges)
@@ -990,13 +950,13 @@ class Pipeline:
         else:
             how = f"all {n_batched:,} blocks in bulk (fast)"
         origin_note = f", start height {origin:,}" if origin else ""
-        print(f"[backfill] {self.target_table} <- {', '.join(self._source_names())}"
+        print(f"[backfill] {self.target} <- {', '.join(self._source_names())}"
               f" (upstream ready up to {source_ready:,}{origin_note}) | "
-              f"heights [{block_start:,}, {block_end:,}], {block_end - block_start + 1:,} blocks: {how}",
+              f"heights [{start:,}, {end:,}], {end - start + 1:,} blocks: {how}",
               flush=True)
 
         # config / handler shared by both stages (the final retries reuse them to rerun the failures)
-        bundle_config = BlockBundleCallConfigTemplate(triggerSources=trigger_sources)
+        bundle_config = BundleCallConfigTemplate(sources=trigger_sources)
         bundle_handler = self._make_bundle_write_handler(kind)
         make_handler = self._block_handler_factory(kind)
 
@@ -1086,7 +1046,7 @@ class Pipeline:
         result = BackfillResult(
             bundle_summary=bundle_summary, tail_done=tail_done,
             tail_failures=tail_failures, tail_written_rows=tail_written,
-            block_start=block_start, block_end=block_end, target_table=self.target_table,
+            start=start, end=end, target_table=self.target,
             retry_rounds=retry_rounds, retry_recovered_blocks=retry_recovered,
             wall_seconds=time.monotonic() - t_all)
         print(result, flush=True)   # the summary prints itself; the return value is for programmatic callers
@@ -1134,7 +1094,7 @@ class Pipeline:
         (changing start_height requires an empty table, and the proxy does not route that RPC
         today).
         """
-        names = [self.target_table] + self._upstream_names()
+        names = [self.target] + self._upstream_names()
         try:
             names.append(f"chain.block.{self._chain()}")
         except RuntimeError:
@@ -1142,32 +1102,33 @@ class Pipeline:
         origin = max(_start_height(n) for n in names)
 
         if origin and not self._warned_low_target_start:
-            target_start = _start_height(self.target_table)   # just queried above, served from cache
+            target_start = _start_height(self.target)   # just queried above, served from cache
             # An L1 target has no `_height` and no notion of consensus, so no warning
-            if origin > target_start and _block_table_meta(self.target_table) is not None:
+            if origin > target_start and _block_table_meta(self.target) is not None:
                 self._warned_low_target_start = True
-                print(f"[pipeline] ⚠ the start height of {self.target_table} is {target_start:,}, "
+                print(f"[pipeline] ⚠ the start height of {self.target} is {target_start:,}, "
                       f"but this pipeline can only process from {origin:,} (upstream starts "
                       f"higher). [{target_start:,}, {origin - 1:,}] will never hold data, and when "
                       f"the server computes consensus it will see a hole at the start of this "
                       f"table and decide it has no consensus -- a downstream using it as a "
-                      f"depends would wait forever. The right fix is to set {self.target_table}'s "
+                      f"depends would wait forever. The right fix is to set {self.target}'s "
                       f"start_height to {origin:,} as well (only possible while the table is "
                       f"still empty).", flush=True)
         return origin
 
     def _block_handler_factory(self, kind):
-        """Return make_handler(block) -- a block-table target writes the block it carries; a time
-        table and a plain L1 table have no block identity in their config, so every block reuses
-        the same shape (condition forwarded for the L1 one only)."""
+        """Return make_handler(block).
+
+        No handler carries a block any more -- the writer reads it off the call config -- so the
+        factory ignores its argument and every block reuses the same shape. It stays a factory
+        because the call sites are written around one, and because `condition` still has to be
+        forwarded for the L1 target only."""
         if kind == "block":
-            return lambda blk: BlockTableWriteHandler(
-                targetTable=self.target_table, block=blk)
+            return lambda blk: BlockTableWriteHandler(target=self.target)
         if kind == "time":
-            return lambda blk: TimeTableWriteHandler(targetTable=self.target_table)
+            return lambda blk: TimeTableWriteHandler(target=self.target)
         cond = self.condition
-        return lambda blk: NormalTableWriteHandler(
-            targetTable=self.target_table, condition=cond)
+        return lambda blk: NormalTableWriteHandler(target=self.target, condition=cond)
 
     def _catch_up(self, chain, trigger_sources, make_handler):
         """Block backfill catch-up -- the [hole-driven] model (see docs/pipeline-plan.md §2/§3).
@@ -1203,11 +1164,11 @@ class Pipeline:
         while True:
             latest = self._ready_height()   # how far upstream (depends included) got; it keeps rising, so reread every round
             # When latest < origin, `_missing_ranges` naturally returns nothing (the range is empty), no special case needed
-            holes = _missing_ranges(_covered_intervals(self.target_table) + self_done,
+            holes = _missing_ranges(_covered_intervals(self.target) + self_done,
                                     origin, latest)
             if not header:                       # only on the first round (holes already account for what others filled)
-                _print_update_header(self.target_table, self._source_names(), holes, latest,
-                                     depends=self.depends, origin=origin)
+                _print_update_header(self.target, self._source_names(), holes, latest,
+                                     requires=self.requires, origin=origin)
                 header = True
             if latest < origin:
                 # Upstream has not even processed the start block -> there is no height to fill,
@@ -1254,31 +1215,13 @@ class Pipeline:
                     break
 
     def _blocks(self, sub):
-        """Turn a Subscribe into Blocks: a single trigger with no depends is consumed directly,
-        otherwise it goes through Aligned."""
-        if len(self._source_names()) > 1 or self.depends:
-            from blockdb import Aligned  # lazy import
-            aligned = Aligned(sub, loose_align=self._source_names(),
-                              strict_align=self.depends)
-            # Aligned holds each height to one emission itself (`_yielded`), so the duplicate an
-            # early-read subscription produces never reaches the submit loop.
-            yield from aligned.listen()
-        else:
-            # The direct path has no such state, so it does the same job here: without it, early
-            # read would submit two worker tasks per block -- twice the slots and twice the compute
-            # for the same result. Heights only, because this path has exactly one trigger table.
-            #
-            # Unconditional rather than only under early_read, because it is safe either way and
-            # the flag is not the only source of a repeat: a reconnect inside this subscription
-            # replays events too. Nothing depends on a replay to retry a failed submission --
-            # `run_one_block` raises and takes the instance down, and catch-up fills the height
-            # after the restart. And the deliberate overlap window at the seam
-            # (REALTIME_SEAM_LOOKBACK_S) still replays, because that is a fresh subscription with a
-            # fresh window of its own.
-            seen = _RecentHeights()
-            for _table_id, block in sub.listen():
-                if seen.add(block.height):
-                    yield block
+        """The aligned block stream.
+
+        Alignment, per-height deduplication and the early-read asymmetry all live inside
+        `Subscribe` now, so there is nothing left to do here: a height arrives once, only after
+        every source has it and every `requires` is caught up at it.
+        """
+        return sub.listen()
 
     def _idle_status(self, idle_s):
         """Print a "who are we waiting on" line when the realtime phase has had nothing to process
@@ -1305,9 +1248,9 @@ class Pipeline:
         print(f"[update][realtime] no new block to process in the last {mins} minutes (normal, "
               f"waiting for the next subscription event). Upstream consensus heights: {parts}", flush=True)
 
-    def _subscribe_and_process(self, make_handler, lookback_s, *, max_blocks=None, origin=0):
-        """Open the subscription (start_at = now - lookback) and submit one block task per block
-        that arrives.
+    def _subscribe_and_process(self, make_handler, lookback, *, max_blocks=None, origin=0):
+        """Open the subscription (replaying `lookback` blocks first) and submit one block task per
+        block that arrives.
 
         Blocks below `origin` (the start height) are dropped: those heights do not exist by
         definition and every submission would be rejected by the server (QueryRejected). Normally
@@ -1334,15 +1277,15 @@ class Pipeline:
         """
         from blockdb import Subscribe  # lazy import
 
-        start_at = _now_epoch_minus(lookback_s)
-        watched = self._upstream_names()   # deduplicated trigger + depends (a dual-membership table is subscribed once)
+        sources = self._source_names()
+        watched = self._upstream_names()   # sources + requires, deduplicated (a dual-membership table is subscribed once)
         print(f"[update][realtime] subscribing to {', '.join(watched)}"
-              f" (from {int(lookback_s // 60)} minutes ago, an overlap window as an idempotency "
+              f" (replaying the last {lookback} blocks first, an overlap window as an idempotency "
               f"safety net){', early read on' if self.early_read else ''}, processing block by "
               f"block... (a status line explaining who we are waiting on appears after "
               f"{int(IDLE_CHECK_S // 60)} minutes without a block)",
               flush=True)
-        sub = _subscribe(Subscribe, watched, start_at, self.early_read)
+        sub = _subscribe(Subscribe, sources, self.requires, lookback, self.early_read)
         if not hasattr(sub, "close"):
             # Older blockdb-py Subscribe: it returns as soon as the stream breaks (no reconnect)
             # and cannot be stopped from another thread. The realtime phase would then exit along
@@ -1423,7 +1366,7 @@ class Pipeline:
             sub.close()
             pump.join(timeout=PUMP_JOIN_S)
 
-    def update(self, *, l1_lookback_s=L1_LOOKBACK_S):
+    def update(self, lookback=DEFAULT_LOOKBACK):
         """Realtime plus a one-off block catch-up before it starts (see docs/pipeline-plan.md §3).
         **Long-running; it never exits on its own.**
 
@@ -1440,25 +1383,30 @@ class Pipeline:
         with one `pipe.backfill(...)`. If the realtime phase turned back to fill holes, it would
         crawl block by block while missing new events and fall further behind.
 
+        `lookback` is how many blocks to replay before tailing live -- an overlap window that
+        makes a restart idempotent rather than a way to catch up (writes are idempotent, so
+        re-processing the overlap is free). It is a **block count**, resolved by the server against
+        each table's own chain.
+
         - L1 or time-table target: no height progress, so filling is skipped and realtime starts
-          immediately (start_at = now - l1_lookback_s, 20min by default).
+          immediately.
 
         Status is printed throughout: filling or realtime, which height was processed, and who we
         are waiting on while idle. Users need no print of their own.
         """
-        kind = _target_kind(self.target_table)
+        kind = _target_kind(self.target)
         make_handler = self._block_handler_factory(kind)
 
         if kind != "block":
             what = "a time table" if kind == "time" else "a plain L1 table"
             print("=" * 56, flush=True)
-            print(f"[update] target = {self.target_table} ({what}, no block height progress)", flush=True)
+            print(f"[update] target = {self.target} ({what}, no block height progress)", flush=True)
             print(f"[update] source = {', '.join(self._source_names())}", flush=True)
             print("[update] no height to resume from -> skipping [fill blocks], going straight to [realtime]", flush=True)
-            _print_submit_caveat(self.target_table)
+            _print_submit_caveat(self.target)
             print("=" * 56, flush=True)
             while True:   # L1: a long-running subscription; resubscribe when the subscription side ends for good (no heights, so no holes to fill)
-                if self._subscribe_and_process(make_handler, l1_lookback_s):
+                if self._subscribe_and_process(make_handler, lookback):
                     return   # only max_blocks (tests) reaches this
                 print("[update] resubscribing...", flush=True)
 
@@ -1467,8 +1415,7 @@ class Pipeline:
         origin = self._origin_height()   # shared by the fill and realtime phases (`_start_height` is cached, so no extra RPCs)
         self._catch_up(chain, trigger_sources, make_handler)   # filled once, at startup only
         while True:   # realtime forever after: resubscribe when the subscription side ends for good, never going back to filling
-            if self._subscribe_and_process(make_handler, REALTIME_SEAM_LOOKBACK_S,
-                                           origin=origin):
+            if self._subscribe_and_process(make_handler, lookback, origin=origin):
                 return   # only max_blocks (tests) reaches this; in production realtime never "ends normally"
             print("[update] resubscribing... (fill the heights left behind with pipe.backfill; the realtime phase does not look back)",
                   flush=True)

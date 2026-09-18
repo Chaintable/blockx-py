@@ -1,19 +1,14 @@
 """Function — the Function service is not ready yet, so for now the code is inlined into the
 task and shipped along for execution.
 
-An entry in triggerSources prefers functionId (metadata already stored in the remote function
-service) and falls back to the inline code.sourceCode when that is empty. See the task JSON
-examples in docs/blockx-grpc-tutorial.md.
+**The block and bundle call configs take a registered `func_id` only** -- their builders do not
+accept inline code. `DirectCallConfig` still does, which is where a Function goes:
 
-Usage (v1.0 first cut):
     fn = Function(source_code='''
 def _(record, code_hash):
     ...
 ''')
-    BlockTableCallConfig(
-        block=blk,
-        triggerSources=[{"table": "...", "func": fn, "params": [...]}],
-    )
+    DirectCallConfig(func_id=fn, args_list=[[record, code_hash]])
 
 Once the function service exists, mode='remote' will be added:
     Function(name='trace_to_contract', mode='remote') -- functionId assigned by the service.
