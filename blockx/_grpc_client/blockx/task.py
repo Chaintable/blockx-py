@@ -74,12 +74,18 @@ def _describe_load(gate) -> str:
     see how many that currently is -- the number is theirs to lower, unlike a full cluster. Reads
     _async_engine.SlotGate's per-stage counters; empty when there is no gate to ask (the serial
     per-block path, or a caller that passed none), so the notice simply omits the sentence.
+
+    The lever is a single number -- "how many at once" -- so the sentence leads with the total in
+    flight and keeps the per-stage split behind it. The three stage counts on their own never
+    actually spell out the concurrency the user is being asked to lower.
     """
     describe = getattr(gate, "describe", None)
     if describe is None:
         return ""
     try:
-        return f" This run currently has {describe()}."
+        in_flight = sum(int(getattr(gate, name, 0) or 0)
+                        for name in ("n_waiting", "n_reserving", "n_running"))
+        return f" This run currently has {in_flight} in flight ({describe()})."
     except Exception:  # noqa: BLE001 -- a notice must never be able to break the wait it reports on
         return ""
 
@@ -116,6 +122,7 @@ def _maybe_warn_waiting(cluster: str, waited_s: float,
     if now < due:
         return
     _reserve_warn_state[cluster] = (now + interval, min(interval * 2, cap))
+    stream = sys.stderr
     if detail and _RATE_LIMIT_DETAIL_MARKER in str(detail).lower():
         msg = (f"[reserve] this instance is asking for slots faster than the proxy will pass them "
                f"on (100 requests/s), so reserves on the {cluster} cluster are being paced; "
@@ -129,6 +136,11 @@ def _maybe_warn_waiting(cluster: str, waited_s: float,
                f"is a rate window, not a broken run and not missing capacity: it clears by "
                f"itself and the wait keeps retrying until it does.{_describe_load(gate)} To "
                f"finish sooner, run fewer things at once rather than restarting.")
+        # ...and because it is a rate window rather than a fault, it goes to stdout. The notebook
+        # front end colours by stream, not by content (stderr = red = "error"), and this line
+        # already has to insist it is not a broken run -- printing it in red argues the opposite
+        # and sends users looking for a failure that is not there.
+        stream = sys.stdout
     elif detail:
         said = str(detail).replace("\n", " ")[:200]
         msg = (f"[reserve] still waiting for a slot on the {cluster} cluster, "
@@ -139,7 +151,7 @@ def _maybe_warn_waiting(cluster: str, waited_s: float,
                f"waited {int(waited_s)}s. This is normal queueing, not an error, and it keeps "
                f"retrying; if nothing moves for a long time the backend capacity is probably "
                f"saturated and needs scaling up.")
-    print(msg, file=sys.stderr)
+    print(msg, file=stream, flush=True)
 
 
 # submit's timeout is now "how long the task may run on the worker" (seconds) ->
@@ -313,7 +325,7 @@ def reserve_worker_slot(task_id: str,
     100 requests/s cap, which arrives as `FAILED_PRECONDITION: rate limit exceeded` and refills in
     10ms (see is_rate_limited). The three only differ in what the waiting notice says.
 
-    While waiting for a slot, a "still queueing" line goes to stderr (throttling rules in
+    While waiting for a slot, a "still queueing" line is printed (throttling rules in
     _maybe_warn_waiting) so that "infinite backoff" does not look like a hang.
 
     cluster: CLUSTER_BLOCK uses CoordinatorService, CLUSTER_BUNDLE uses
