@@ -60,8 +60,11 @@ def _build_task(triple, trigger_sources, make_handler):
 
     The cluster is derived automatically by Task.submit* from the config type
     (BlockCallConfig -> block cluster).
+
+    `triple` is {id, height, timestamp} -- BlockCallConfig.block_id takes the id string,
+    not the triple itself.
     """
-    config = BlockCallConfig(block_id=triple, sources=trigger_sources)
+    config = BlockCallConfig(block_id=triple["id"], sources=trigger_sources)
     return TaskBuilder.build(call_config=config, handler=make_handler(triple))
 
 

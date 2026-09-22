@@ -89,18 +89,6 @@ def _json_dumps(d) -> bytes:
     return json.dumps(d, ensure_ascii=False, default=_json_default).encode("utf-8")
 
 
-def _block_to_dict(block) -> dict:
-    if block is None:
-        return {}
-    if isinstance(block, dict):
-        return dict(block)
-    return {
-        "id": getattr(block, "id", ""),
-        "height": getattr(block, "height", 0),
-        "timestamp": getattr(block, "timestamp", ""),
-    }
-
-
 def _callable_to_source(func) -> str:
     """Take a Python callable's source and append an `_ = <name>` alias line.
 
@@ -188,7 +176,14 @@ class BlockCallConfig:
     """
 
     def __init__(self, block_id=None, sources=None):
-        self.block_id = getattr(block_id, "id", block_id) or ""
+        if block_id is not None and not isinstance(block_id, str):
+            raise TypeError(
+                "block_id takes the block id string (e.g. a WorldStateReadyEvent's "
+                f".block_id), not a {type(block_id).__name__}. The old Block object "
+                "this used to accept -- and silently pull .id off of -- is gone; a "
+                "caller that still has {id, height, timestamp} needs its ['id']."
+            )
+        self.block_id = block_id or ""
         self.sources = list(sources or [])
 
     def to_dict(self) -> dict:
