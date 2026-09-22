@@ -709,7 +709,7 @@ class BackfillResult:
                 lines.append(f"    ...(see result.failed_ranges for the rest)")
         lines.append("  ⚠ \"submitted\" here means the task was dispatched and accepted by a worker, not that the data is in the table:")
         lines.append("    writing happens asynchronously in the background and becomes queryable a while after submission.")
-        tbl = self.target or "the target table"
+        tbl = self.target_table or "the target table"
         lines.append(f"    For real progress, open {tbl}'s _write table in the frontend.")
         lines.append("=" * 56)
         return "\n".join(lines)
