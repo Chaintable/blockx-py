@@ -5,12 +5,13 @@ ChainTable blockX Python SDK —— 任务层。
 ## 包
 
 - `blockx/` —— 用户 API：
-  - 上层封装（推荐）：`Pipeline` / `Trigger` / `SOURCE_ROW` / `BackfillResult`
-  - CallConfig：`BlockTableCallConfig`（实时）/ `InputsCallConfig`（批处理、dry-run）/
-    `BlockBundleCallConfig(Template)`（回填）
-  - ResultHandler：`BlockTableWriteHandler`（写 L2，`block=` 实时 / `block_bundle=` 回填）/
-    `NormalTableWriteHandler`（写 L1）/ `TimeTableWriteHandler`（写时间表）/
-    `ReturnValueHandler`（不落库）
+  - 上层封装（推荐）：`Pipeline` / `ROW` / `BackfillResult`
+  - CallConfig：`BlockCallConfig`（单块，实时）/ `BundleCallConfig(Template)`（整包，回填）/
+    `DirectCallConfig`（直接给参数列表，批处理、dry-run）
+  - ResultHandler：`BlockTableWriteHandler`（写 L2）/ `NormalTableWriteHandler`（写 L1）/
+    `TimeTableWriteHandler`（写时间表）/ `ReturnValueHandler`（不落库）。
+    **都只填 `target=`**——写哪个块 / 哪个 bundle 由同一个 task 的 CallConfig 决定，
+    handler 不再自带一份，两边也就不可能对不上
   - 其它：`TaskBuilder` / `Task` / `TaskResult` / `Function` / `function.call`（子调用）/
     `backfill_block_bundles` / `BackfillSummary` / `bundle_height_range`
 - `blockx/_grpc_client/` —— 内部 gRPC 客户端（Coordinator + Worker），用户一般不直接 import
@@ -56,20 +57,27 @@ export PROXY_SOCKET_PATH=/tmp/chaintable-proxy.sock
 §1.0 一条「源表 → 函数 → 目标表」的管道（**推荐**，`Pipeline` 把下面 §1.1 那套全包了）：
 
 ```python
-from blockx import Pipeline, Trigger, SOURCE_ROW
+from blockx import Pipeline, ROW
 
 pipe = Pipeline(
-    triggers=[Trigger(table="chain.trace.op", func=trace_to_token_transfer,
-                      params=[SOURCE_ROW, "op"])],
-    target_table="token.token_transfer.op",
-    # depends=[...],                  # 可选：函数里要点查、需高度对齐的严格依赖表
+    sources=[{
+        "table_id":  "chain.trace.op",
+        "func_id":   "token.trace_to_token_transfer",   # 已注册的 function id
+        "args_tmpl": [ROW, "op"],                       # ROW 放源行的位置
+    }],
+    target="token.token_transfer.op",
+    # requires=[...],                 # 可选：函数里要点查、需高度对齐的严格依赖表
     # condition=("ts", "if_larger"),  # 可选：写 L1 普通表时的幂等条件
     # early_read=False,               # 默认开：上游一"可读"就提交任务，不等落库，早几百毫秒
 )
 
-pipe.backfill(block_start=25_000_001, block_end=25_100_000)   # 历史回填（整段 bundle + 首尾逐块）
-# pipe.update()                                               # 实时，长驻不退出
+pipe.backfill(start=25_000_001, end=25_100_000)   # 历史回填（整段 bundle + 首尾逐块）
+# pipe.update(lookback=100)                       # 实时，长驻不退出；lookback 是区块数
 ```
+
+`sources` 的条目跟 CallConfig 的完全同形，所以两层读起来是一套东西。
+**`func_id` 只收已注册的 function id**——block / bundle 两条 builder 不认内联代码；
+想临时试点东西用 `DirectCallConfig`，它保留了内联那条路。
 
 目标是 L2 块表还是 L1 普通表自动判定，bundle 换算 / 集群路由 / 抢 slot / 多表对齐都不用管。
 细节见 [`docs/api_reference.md`](docs/api_reference.md#pipeline--trigger--source_row--上层封装推荐)。
@@ -77,7 +85,7 @@ pipe.backfill(block_start=25_000_001, block_end=25_100_000)   # 历史回填（�
 §1.1 手搭：单源表 → 单目标表（实时订阅 + 任务下发）：
 
 ```python
-from blockx import BlockTableCallConfig, BlockTableWriteHandler, TaskBuilder
+from blockx import ROW, BlockCallConfig, BlockTableWriteHandler, TaskBuilder
 from blockdb import BlockTable
 from blockdb import Subscribe   # L2 Subscribe
 
@@ -101,19 +109,19 @@ def trace_to_token_transfer(record, chain_id):
     )
 
 
-trace_table = BlockTable('chain.trace.eth')
-sub = Subscribe(tables=[trace_table])
+trace_table = EventTable('chain.trace.eth')
+sub = Subscribe(tables=trace_table)
 
-for table_id, block in sub.listen():
-    call_config = BlockTableCallConfig(
-        block=block,
-        triggerSources=[dict(
-            table=trace_table,
-            func=trace_to_token_transfer,
-            params=[f"${{{trace_table.name}}}", "eth"],
-        )],
+for block in sub.listen():
+    call_config = BlockCallConfig(
+        block_id=block.id,
+        sources=[{
+            "table_id":  trace_table,
+            "func_id":   "token.trace_to_token_transfer",
+            "args_tmpl": [ROW, "eth"],
+        }],
     )
-    handler = BlockTableWriteHandler(targetTable='token.token_transfer.eth', block=block)
+    handler = BlockTableWriteHandler(target='token.token_transfer.eth')
     task = TaskBuilder.build(call_config=call_config, handler=handler)
 
     result = task.submit()
@@ -129,13 +137,13 @@ for table_id, block in sub.listen():
 
 `BlockTableWriteHandler` 只能写 block table（L2）。当 trigger 是 block table、但目标是一张
 **普通表**时，换用 `NormalTableWriteHandler`——把函数返回的 dict 异步批量 upsert 进 L1 表。
-它不需要 `block`（L1 写入没有区块上下文），只填 `targetTable`：
+它只填 `target=`（handler 一律不带锚点）：
 
 ```python
-from blockx import BlockTableCallConfig, NormalTableWriteHandler, TaskBuilder
+from blockx import BlockCallConfig, NormalTableWriteHandler, TaskBuilder
 
 # 普通 upsert：按主键 id 覆盖
-handler = NormalTableWriteHandler(targetTable='token.token_transfer.eth')
+handler = NormalTableWriteHandler(target='token.token_transfer.eth')
 ```
 
 **可选的条件更新（`condition`）**——只有新值在某列上比库里现存值更小 / 更大才覆盖，
@@ -144,7 +152,7 @@ handler = NormalTableWriteHandler(targetTable='token.token_transfer.eth')
 ```python
 # 只保留更早的 first_seen_at：晚到的更大时间戳不会覆盖
 handler = NormalTableWriteHandler(
-    targetTable='token.token_transfer.eth',
+    target='token.token_transfer.eth',
     condition=('first_seen_at', 'UpdateIfSmaller'),   # 或 'UpdateIfLarger'
 )
 ```
@@ -157,13 +165,13 @@ handler = NormalTableWriteHandler(
 §1.3 写入【时间表】：`TimeTableWriteHandler`
 
 目标是一张**时间表**（某个 id 的值沿物理时间变化，blockdb-py 的 `TimeTable`）时用它。
-config 只有 `targetTable`，两边集群都注册、形状一样——block 集群走一次实时 `UpsertTimeRows`，
+config 只有 `target`，两边集群都注册、形状一样——block 集群走一次实时 `UpsertTimeRows`，
 bundle 集群走一个 BatchWrite `time_upsert` job，调用方不用管：
 
 ```python
 from blockx import TimeTableWriteHandler
 
-handler = TimeTableWriteHandler(targetTable='chaintabledev.price_token')
+handler = TimeTableWriteHandler(target='chaintabledev.price_token')
 ```
 
 契约在**函数返回值**上，服务端写之前统一校验：
@@ -186,13 +194,14 @@ def price_at(block):
   抓函数体并自动 `_ = <name>` 别名给 worker（worker 入口约定为 `_`）。函数体内**不能引用模块全局名**，常量/辅助变量请直接内联，用到的模块要在函数体内重新 `import`。Function service 未上线前 `Function(mode='remote')` 不可用。
 - **函数只管算，不管写**：返回 `dict` / `list[dict]`（`None` = 丢弃该行），由 ResultHandler 统一落库，别在函数里自己写表。
 - **数据列类型还原**：worker 当前把 `FLOAT` 等数值列以 `str` 传给函数，做比较 / 算术前需自行 `float()`。
-- **两套集群**：`BlockTableCallConfig` 走 block 集群，`InputsCallConfig` / `BlockBundleCallConfig` 走
-  bundle 集群。两边都注册了 `BlockTableWriteHandler` / `NormalTableWriteHandler` /
-  `TimeTableWriteHandler`，但
-  **`BlockTableWriteHandler` 同名两套实现**——block 集群那套逐块写、只认 `block=`，bundle 集群
-  那套按 bundle 批量写、只认 `block_bundle=`，形状发错集群服务端要等所有 call 算完才在写入阶段
-  拒（SDK 已在提交前拦一道，见 `_check_handler_cluster`）。`ReturnValueHandler` 只有 block 集群有，
-  会被自动路由过去；`backfill_block_bundles` 传它则当场 `ValueError`。
+- **两套集群，由 CallConfig 单独决定**：`BlockCallConfig` / `DirectCallConfig` 走 block 集群，
+  `BundleCallConfig` 走 bundle 集群。`BlockTableWriteHandler` 仍是同名两套实现（block 集群逐块写、
+  bundle 集群按 bundle 批量写），但**两边 config 一样**——写哪个块 / 哪个 bundle 从同一个 task 的
+  CallConfig 上读，所以 handler 不再需要跟集群对形状。
+  唯一还会配错的组合是 `BlockTableWriteHandler` + `DirectCallConfig`：没有锚点可读，服务端要等所有
+  call 算完才在写入阶段拒，SDK 已在提交前拦一道（见 `_check_handler_cluster`）。
+  `ReturnValueHandler` 只有 block 集群有，会被自动路由过去；`backfill_block_bundles` 传它则当场
+  `ValueError`。
 - **"成功" ≠ 已落表**：`task_result.success` 只代表 worker 受理并跑完了，写库是后台异步的。
   真实落库进度看目标表的 `_write` 表。
 - **`task_id` 内部生成**：每次 `TaskBuilder.build` 都拿到全新的 uuid。需要 trace 时从 `task.task_id` 读。

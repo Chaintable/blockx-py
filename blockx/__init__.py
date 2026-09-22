@@ -15,11 +15,11 @@ except PackageNotFoundError:  # running from a source tree with no install (not 
     __version__ = "0+unknown"
 
 from blockx._call_config import (
-    SOURCE_ROW,
-    BlockTableCallConfig,
-    InputsCallConfig,
-    BlockBundleCallConfig,
-    BlockBundleCallConfigTemplate,
+    ROW,
+    BlockCallConfig,
+    BundleCallConfig,
+    BundleCallConfigTemplate,
+    DirectCallConfig,
 )
 from blockx._handler import (
     BlockTableWriteHandler,
@@ -31,7 +31,7 @@ from blockx._task import TaskBuilder, Task, TaskResult
 from blockx.function import Function
 from blockx._backfill import backfill_block_bundles, BackfillSummary
 from blockx._bundle import bundle_height_range
-from blockx._pipeline import Pipeline, Trigger, BackfillResult
+from blockx._pipeline import Pipeline, BackfillResult
 from blockx.localtest import LocalTestService
 # Router is a testing-phase capability, deliberately kept out of __all__: BLOCKX_EXPORTS
 # mirrors blockx.__all__, so adding it here means updating the five audit tables in the
@@ -41,11 +41,11 @@ from blockx.router import Router
 
 __all__ = [
     "__version__",
-    "SOURCE_ROW",
-    "BlockTableCallConfig",
-    "InputsCallConfig",
-    "BlockBundleCallConfig",
-    "BlockBundleCallConfigTemplate",
+    "ROW",
+    "BlockCallConfig",
+    "BundleCallConfig",
+    "DirectCallConfig",
+    "BundleCallConfigTemplate",
     "BlockTableWriteHandler",
     "ReturnValueHandler",
     "NormalTableWriteHandler",
@@ -58,7 +58,6 @@ __all__ = [
     "BackfillSummary",
     "bundle_height_range",
     "Pipeline",
-    "Trigger",
     "BackfillResult",
     "LocalTestService",
 ]

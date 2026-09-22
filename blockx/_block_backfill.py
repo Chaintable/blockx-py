@@ -3,7 +3,7 @@
 
 Parallel to _backfill.py (bundle granularity, reading the trigger table's S3 copy), except
 that here:
-  - one `BlockTableCallConfig` task is submitted per height, and the worker reads the source
+  - one `BlockCallConfig` task is submitted per height, and the worker reads the source
     data **online** from blockdb at that height (slow, but independent of the S3 copy; used to
     "finish the tail" or to run from 0 when nobody has backfilled);
   - concurrency defaults to 1 = **serial** (hard-coded; it went 10 -> 4 -> 1 over time because
@@ -25,7 +25,7 @@ from contextlib import closing
 
 from blockx._async_engine import map_submit
 from blockx._backfill import _fmt_duration, _written_rows
-from blockx._call_config import BlockTableCallConfig
+from blockx._call_config import BlockCallConfig
 from blockx._task import TaskBuilder
 
 DEFAULT_BLOCK_CONCURRENCY = 1
@@ -59,9 +59,9 @@ def _build_task(triple, trigger_sources, make_handler):
     """Rebuild the Task on every attempt (fresh task_id) so retries never reuse an id.
 
     The cluster is derived automatically by Task.submit* from the config type
-    (BlockTableCallConfig -> block cluster).
+    (BlockCallConfig -> block cluster).
     """
-    config = BlockTableCallConfig(block=triple, triggerSources=trigger_sources)
+    config = BlockCallConfig(block_id=triple, sources=trigger_sources)
     return TaskBuilder.build(call_config=config, handler=make_handler(triple))
 
 

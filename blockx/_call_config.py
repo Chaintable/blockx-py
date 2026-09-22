@@ -1,29 +1,26 @@
-"""BlockTableCallConfig — maps to a task's functionCallConfig.config.
+"""Call configs — a task's functionCallConfig.type / .config.
 
-triggerSources schema (v1.0, matching the task JSON examples in docs/blockx-grpc-tutorial.md):
-    [{
-        table:  BlockTable | str,        # table name (serialised as .name)
-        func:   Function | str | None,   # business function; Function = inline code, str = functionId, None = empty
-        functionId: str,                 # or pass functionId directly and skip func
-        code:   str | None,              # passing source_code directly also works
-        params: list,                    # positional args; put SOURCE_ROW where the source row goes
-        operator: str | dict,            # condition AST emitted by filter() (untested in v1, may be empty)
-    }, ...]
+Three shapes, one per way of naming what to run over:
 
-Serialised form (to_dict):
+    BlockCallConfig(block_id, sources)    one block   -> the block cluster
+    BundleCallConfig(bundle_id, sources)  one bundle  -> the bundle cluster
+    DirectCallConfig(func_id, args_list)  no chain data at all, just argument lists
+
+A `sources` entry:
+
     {
-        "block": {"id", "height", "timestamp"},
-        "triggerSources": [
-            {
-                "table":      str,
-                "functionId": str,
-                "code":       {"sourceCode": str},
-                "params":     [...],
-            }, ...
-        ]
+        "table_id":  BlockTable | str,   # the source table (a table object contributes .name)
+        "func_id":   str,                # a **registered** function id
+        "args_tmpl": list,               # positional args; put ROW where the source row goes
+        "operator":  Operator | dict,    # optional filter / dedup plan from blockdb.operator
     }
 
-to_proto_type() returns "BlockTableCallConfig" (the functionCallConfig.type of the task JSON).
+**The scan configs take a registered `func_id` only** -- inline source code is not accepted by
+the worker's block/bundle builders. `DirectCallConfig` still takes a callable or source text,
+which is what makes it the one to reach for when trying something out.
+
+The anchor lives here and nowhere else: a write handler reads the block id / bundle id off the
+task's call config rather than carrying its own copy, so the two can no longer disagree.
 """
 
 import datetime as _dt
@@ -34,41 +31,40 @@ import textwrap
 from blockx.function import Function
 
 
-class _SourceRow(str):
-    """Type of `SOURCE_ROW`: a string that serialises to `${source table name}` (see
-    _expand_source_row)."""
+class _Row(str):
+    """Type of `ROW`: a string that serialises to `${source table name}` (see _expand_row)."""
 
     __slots__ = ()
 
     def __repr__(self):
-        return "SOURCE_ROW"
+        return "ROW"
 
 
-# Source-row placeholder: put it in params to say "pass the source table's row here".
-# On the wire it is spelled `${source table name}`, but a trigger has exactly one source table,
-# so the name is redundant -- users would have to write `f"${{{table}}}"` (three braces, courtesy
-# of f-strings) and a typo in the table name would not even raise. Hence the constant:
-#     params=[chain_id, SOURCE_ROW]
+# Source-row placeholder: put it in args_tmpl to say "pass the source table's row here".
+# On the wire it is spelled `${source table name}`, but a source has exactly one table, so the
+# name is redundant -- users would have to write `f"${{{table}}}"` (three braces, courtesy of
+# f-strings) and a typo in the table name would not even raise. Hence the constant:
+#     args_tmpl=[chain_id, ROW]
 # The position is up to the user (existing functions put the row first or second); the SDK only
 # substitutes, it never reorders.
-# The old hand-written `"${chain.trace.eth}"` spelling still works and produces identical wire output.
-SOURCE_ROW = _SourceRow("${__source_row__}")
+# The hand-written `"${chain.trace.eth}"` spelling still works and produces identical wire output.
+ROW = _Row("${__source_row__}")
 
 
-def _expand_source_row(value, table_name):
-    """Replace SOURCE_ROW in params with `${source table name}` (recurses into list/tuple/dict,
+def _expand_row(value, table_name):
+    """Replace ROW in args_tmpl with `${source table name}` (recurses into list/tuple/dict,
     which is rarely needed)."""
-    if isinstance(value, _SourceRow):
+    if isinstance(value, _Row):
         if not table_name:
-            raise ValueError("SOURCE_ROW is expanded into ${source table name} using the "
-                             "trigger's table, but this trigger has no table")
+            raise ValueError("ROW is expanded into ${source table name} using the source's "
+                             "table, but this source has no table_id")
         return "${%s}" % table_name
     if isinstance(value, list):
-        return [_expand_source_row(v, table_name) for v in value]
+        return [_expand_row(v, table_name) for v in value]
     if isinstance(value, tuple):
-        return tuple(_expand_source_row(v, table_name) for v in value)
+        return tuple(_expand_row(v, table_name) for v in value)
     if isinstance(value, dict):
-        return {k: _expand_source_row(v, table_name) for k, v in value.items()}
+        return {k: _expand_row(v, table_name) for k, v in value.items()}
     return value
 
 
@@ -120,36 +116,57 @@ def _callable_to_source(func) -> str:
     return src
 
 
-def _resolve_func(t: dict) -> dict:
-    """Extract functionId / code from a trigger entry; sources are func / functionId / code."""
-    func = t.get("func")
-    if isinstance(func, Function):
-        return func.to_trigger_dict()
-    if isinstance(func, str):
-        return {"functionId": func}
-    if callable(func):
-        return {"functionId": "", "code": {"sourceCode": _callable_to_source(func)}}
+def _resolve_func_id(source: dict) -> str:
+    """A source's registered function id.
 
-    function_id = t.get("functionId", "") or ""
-    code = t.get("code")
-    if isinstance(code, dict):
-        source_code = code.get("sourceCode", "")
-    else:
-        source_code = code or ""
+    Inline code is deliberately not accepted here: the worker's block and bundle scan builders
+    take a registered id and nothing else, and a task carrying source code is rejected before any
+    call runs. `DirectCallConfig` is the one that still takes a callable or source text.
+    """
+    func_id = source.get("func_id")
+    if isinstance(func_id, Function) or callable(func_id):
+        raise TypeError(
+            "func_id takes a **registered** function id (a string); this source got "
+            f"{type(func_id).__name__}. The block and bundle builders do not accept inline code -- "
+            "publish the function first, or use DirectCallConfig, which does.")
+    if not func_id:
+        raise ValueError("every source needs a func_id (a registered function id)")
+    return str(func_id)
 
-    out = {"functionId": function_id}
-    if source_code:
-        out["code"] = {"sourceCode": source_code}
-    return out
+
+def _source_to_dict(source: dict) -> dict:
+    """One `sources` entry -> its wire form.
+
+    Both scan builders read the same four keys, so block and bundle share this.
+    """
+    table = source.get("table_id")
+    table_name = getattr(table, "name", table) if table is not None else ""
+    if not table_name:
+        raise ValueError("every source needs a table_id")
+
+    entry = {
+        "table_id": table_name,
+        "func_id": _resolve_func_id(source),
+    }
+    args_tmpl = source.get("args_tmpl")
+    if args_tmpl:
+        entry["args_tmpl"] = _expand_row(list(args_tmpl), table_name)
+    op = _normalize_operator(source.get("operator"))
+    if op is not None:
+        entry["operator"] = op
+    for passthrough in ("bundleBucket", "forceResultCache"):
+        if source.get(passthrough):
+            entry[passthrough] = source[passthrough]
+    return entry
 
 
 def _normalize_operator(op):
     """Normalise the operator field so a JSON string from filter() is not json.dumps'd twice.
 
     Three spellings are accepted and produce the same result (a nested object on the wire):
-      - the JSON string emitted by filter()   -> parsed back into a dict with json.loads
-      - an already parsed / hand-written dict  -> passed through (existing usage keeps working)
-      - an object with to_dict() (e.g. Operator) -> to_dict() is called
+      - an object with to_dict() (what blockdb.operator's filter / dedup return)
+      - an already parsed / hand-written dict
+      - a JSON string
     """
     if not op:
         return None
@@ -160,152 +177,100 @@ def _normalize_operator(op):
     return op
 
 
-def _trigger_to_dict(t: dict) -> dict:
-    table = t.get("table")
-    table_name = getattr(table, "name", table) if table is not None else ""
-    entry = {"table": table_name}
-    entry.update(_resolve_func(t))
-    if "code" not in entry:  # the server's parser needs a code field; add an empty source too
-        entry["code"] = {"sourceCode": ""}
-    entry["params"] = _expand_source_row(list(t.get("params") or []), table_name)
-    op = _normalize_operator(t.get("operator"))
-    if op is not None:
-        entry["operator"] = op
-    return entry
+def _sources_to_dict(sources) -> list:
+    return [_source_to_dict(dict(s)) for s in sources]
 
 
-class BlockTableCallConfig:
-    def __init__(self, block=None, triggerSources=None):
-        self.block = block
-        self.triggerSources = list(triggerSources or [])
+class BlockCallConfig:
+    """One block's worth of work: read each source table at `block_id`, call its function per row.
+
+    wire: type `BlockCallConfig`, config `{"blockId": str, "sources": [...]}`
+    """
+
+    def __init__(self, block_id=None, sources=None):
+        self.block_id = getattr(block_id, "id", block_id) or ""
+        self.sources = list(sources or [])
 
     def to_dict(self) -> dict:
-        return {
-            "block": _block_to_dict(self.block),
-            "triggerSources": [_trigger_to_dict(t) for t in self.triggerSources],
-        }
+        return {"blockId": self.block_id, "sources": _sources_to_dict(self.sources)}
 
     def to_proto_config(self) -> bytes:
         return _json_dumps(self.to_dict())
 
     def to_proto_type(self) -> str:
-        return "BlockTableCallConfig"
+        return "BlockCallConfig"
 
 
-class InputsCallConfig:
-    """Maps to a task's functionCallConfig.type = "InputsCallConfig".
+class BundleCallConfig:
+    """One bundle's worth of work (a thousand blocks), read from the source tables' parquet.
 
-    For backfill / offline batch runs: pass func plus a callList where each row is one set of
-    positional args.
+    Each source reports only its **table identity**: the worker takes (table_id, bundle_id) and
+    resolves that bundle's data files itself. The SDK never touches S3.
 
-    wire schema (confirmed by the server team, see docs/init_run.md):
-        {"function": "",                                    # empty functionId means use sourceCode
-         "code": {"sourceCode": "def _(...):\n    ..."},    # the entry function is named _
-         "callList": [[arg1, arg2, ...], ...]}
+    wire: type `BundleCallConfig`, config `{"bundleId": int, "sources": [...]}`
     """
 
-    def __init__(self, func=None, callList=None):
-        self.func = func
-        self.callList = list(callList or [])
+    def __init__(self, bundle_id=None, sources=None):
+        self.bundle_id = bundle_id
+        self.sources = list(sources or [])
 
     def to_dict(self) -> dict:
-        # _resolve_func returns {"functionId": ..., "code": {"sourceCode": ...}}
-        # while the wire field here is "function", so rename it once
-        entry = _resolve_func({"func": self.func})
-        function_id = entry.get("functionId", "")
-        code = entry.get("code") or {"sourceCode": ""}
+        return {"bundleId": self.bundle_id, "sources": _sources_to_dict(self.sources)}
+
+    def to_proto_config(self) -> bytes:
+        return _json_dumps(self.to_dict())
+
+    def to_proto_type(self) -> str:
+        return "BundleCallConfig"
+
+
+class BundleCallConfigTemplate:
+    """A BundleCallConfig with the sources filled in but no bundle id yet.
+
+    Backfill instantiates one per bundle through `for_bundle(n)`; purely local, no IO.
+    """
+
+    def __init__(self, sources=None):
+        self.sources = list(sources or [])
+
+    def for_bundle(self, bundle_id: int) -> BundleCallConfig:
+        return BundleCallConfig(bundle_id=bundle_id, sources=list(self.sources))
+
+
+class DirectCallConfig:
+    """Call one function over argument lists, with no chain data involved.
+
+    Each entry of `args_list` is one call's positional arguments. `func_id` takes a registered id,
+    and **unlike the scan configs also a callable or source text** -- the worker's direct builder
+    keeps its inline path, which is what makes this the one for trying something out.
+
+    wire: type `DirectCallConfig`, config `{"function": str, "code"?: {...}, "callList": [[...]]}`
+    (the payload keys are the server's existing ones; only the type name was renamed.)
+    """
+
+    def __init__(self, func_id=None, args_list=None):
+        self.func_id = func_id
+        self.args_list = list(args_list or [])
+
+    def to_dict(self) -> dict:
+        function_id, code = "", {"sourceCode": ""}
+        f = self.func_id
+        if isinstance(f, Function):
+            resolved = f.to_trigger_dict()
+            function_id = resolved.get("functionId", "")
+            code = resolved.get("code") or code
+        elif callable(f):
+            code = {"sourceCode": _callable_to_source(f)}
+        elif f:
+            function_id = str(f)
         return {
             "function": function_id,
             "code": code,
-            "callList": list(self.callList),
+            "callList": [list(args) for args in self.args_list],
         }
 
     def to_proto_config(self) -> bytes:
         return _json_dumps(self.to_dict())
 
     def to_proto_type(self) -> str:
-        return "InputsCallConfig"
-
-
-def _bundle_trigger_to_dict(t: dict) -> dict:
-    """Bundle trigger source -> wire dict.
-
-    Input entry:
-        {table, func/functionId/code, params, operator?}
-    Output wire form (matching blockx's BundleScanBuilderDecl):
-        {"tableId": "chain.trace.eth",
-         "function": <functionId>, "code"?: {"sourceCode": ...},
-         "param": [...], "operator"?: {...}}
-
-    - tableId is only the **source table identity**: the backend takes (tableId,
-      blockBundle.number) and resolves that bundle's data files itself. The SDK never touches
-      S3 -- it used to resolve full parquet paths via iceberg and stuff them into bundleBucket,
-      and that whole path (SDK-side iceberg / pre-resolution / spark pre-filtering) is retired.
-    - func resolution reuses _resolve_func; the wire keys are the singular function/param (the
-      same functionId->function rename InputsCallConfig does).
-    """
-    table = t.get("table")
-    table_name = getattr(table, "name", table) if table is not None else ""
-    entry = {"tableId": table_name}
-
-    resolved = _resolve_func(t)
-    entry["function"] = resolved.get("functionId", "")
-    if "code" in resolved:
-        entry["code"] = resolved["code"]
-
-    entry["param"] = _expand_source_row(
-        list(t.get("params") or t.get("param") or []), table_name)
-
-    op = _normalize_operator(t.get("operator"))
-    if op is not None:
-        entry["operator"] = op
-    return entry
-
-
-class BlockBundleCallConfig:
-    """Maps to a task's functionCallConfig.type = "BlockBundleCallConfig".
-
-    Bundle-granularity batch compute: every triggerSource reports only the **source table name**
-    (tableId), and the blockx backend locates that bundle's data files by (tableId,
-    blockBundle.number) and runs the function.
-
-    wire schema:
-        {"blockBundle": {"number": n},
-         "triggerSources": [{"tableId", "function"/"code", "param", "operator"?}, ...]}
-    """
-
-    def __init__(self, number=None, triggerSources=None):
-        self.number = number
-        self.triggerSources = list(triggerSources or [])
-
-    def to_dict(self) -> dict:
-        return {
-            "blockBundle": {"number": self.number},
-            "triggerSources": [_bundle_trigger_to_dict(t) for t in self.triggerSources],
-        }
-
-    def to_proto_config(self) -> bytes:
-        return _json_dumps(self.to_dict())
-
-    def to_proto_type(self) -> str:
-        return "BlockBundleCallConfig"
-
-
-class BlockBundleCallConfigTemplate:
-    """A BlockBundleCallConfig template without a number.
-
-    The user fills in triggerSources (source table / function / param / operator?), and
-    backfill_block_bundles calls for_bundle(n) per bundle to instantiate a config with a number.
-    """
-
-    def __init__(self, triggerSources=None):
-        self.triggerSources = list(triggerSources or [])
-
-    def for_bundle(self, number: int) -> BlockBundleCallConfig:
-        """Instantiate a config carrying a number -- purely local, no IO at all.
-
-        (This used to ask a resolver for each trigger table's parquet paths in that bundle;
-        now the backend resolves them from tableId + number, so that step is gone.)
-        """
-        return BlockBundleCallConfig(
-            number=number, triggerSources=list(self.triggerSources))
+        return "DirectCallConfig"

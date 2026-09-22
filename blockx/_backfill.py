@@ -3,8 +3,8 @@
 P0 scope: the trigger table is a block table and the target table is a block table.
 
 Strategy (see the SDK design notes under docs/block_bundle/):
-  1. instantiate a BlockBundleCallConfig plus a write handler per bundle via
-     template.for_bundle(n);
+  1. instantiate a BundleCallConfig per bundle via template.for_bundle(n) (the write handler
+     carries no bundle of its own -- the worker reads it off the call config);
   2. submit one coroutine per bundle concurrently (see blockx/_async_engine.py), retrying a
      failed bundle twice by default; how much concurrency there is depends on whether the
      backend still hands out slots, and the client sets no ceiling;
@@ -188,7 +188,7 @@ async def _run_one(bundle_id, config, handler, retry, timeout, gate):
     """Submit a single bundle, retrying at most `retry` times. Returns
     (bundle_id, ok, code, msg, written).
 
-    config.for_bundle(n) only fills a bundle number into the template (pure memory, no IO), so the
+    config.for_bundle(n) only fills a bundle id into the template (pure memory, no IO), so the
     whole coroutine makes exactly one network round trip: submitting the task. Every attempt
     rebuilds the Task (fresh task_id) so retries never reuse an id.
     """
@@ -197,11 +197,10 @@ async def _run_one(bundle_id, config, handler, retry, timeout, gate):
     call_config = config.for_bundle(bundle_id)
     for _ in range(retry + 1):
         try:
-            result_handler = handler.for_bundle(bundle_id)
-            task = TaskBuilder.build(call_config=call_config, handler=result_handler)
-            # The cluster is derived automatically by Task.submit_async from the config/handler
-            # type (BlockBundleCallConfig -> bundle cluster); cluster is not passed explicitly,
-            # see _route_cluster in blockx/_task.py.
+            task = TaskBuilder.build(call_config=call_config, handler=handler)
+            # The cluster is derived automatically by Task.submit_async from the config type
+            # (BundleCallConfig -> bundle cluster); cluster is not passed explicitly, see
+            # _route_cluster in blockx/_task.py.
             result = await task.submit_async(timeout=timeout, gate=gate)
             if bool(result.task_result.success):
                 return (bundle_id, True, None, "", _written_rows(result))
@@ -239,13 +238,6 @@ def _check_handler(handler):
             "(BlockTableWriteHandler / NormalTableWriteHandler / TimeTableWriteHandler) instead; "
             "if you only want the results back in the client, do not use backfill at all -- "
             "submit a single task with TaskBuilder.build(...).submit()."
-        )
-    if getattr(handler, "block", None) is not None:
-        raise ValueError(
-            "The BlockTableWriteHandler passed to backfill is already bound to a single block, but "
-            "the bundle cluster writes a bundle at a time and only accepts blockBundle. Pass a "
-            "template without block: BlockTableWriteHandler(targetTable=...), and backfill will "
-            "call for_bundle(n) per bundle."
         )
 
 
@@ -380,11 +372,11 @@ def backfill_block_bundles(
 
     Args:
         start_bundle_id / end_bundle_id: the bundle range, inclusive on both ends.
-        config:  a BlockBundleCallConfigTemplate (no number), instantiated per bundle with
+        config:  a BundleCallConfigTemplate (no bundle id), instantiated per bundle with
                  for_bundle(n).
         handler: for block-table writes pass a BlockTableWriteHandler template (without
-                  block_bundle), instantiated per bundle with for_bundle(n); for normal-table
-                  writes pass a NormalTableWriteHandler (whose for_bundle returns itself).
+                  bundle identity of its own -- the worker takes it from the call config); for
+                  normal-table writes pass a NormalTableWriteHandler.
         concurrency: [DEPRECATED, to be removed] in-flight task ceiling. **Default None = no
                   ceiling**: one coroutine per bundle (no threads), and failing to reserve a slot
                   (full / RESOURCE_EXHAUSTED) backs off **indefinitely** instead of failing -- so

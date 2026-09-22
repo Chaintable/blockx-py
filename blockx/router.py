@@ -426,7 +426,7 @@ class Router:
                 #    The archive row id is a 32-byte hash while the address lives in original_id,
                 #    so filter on original_id and take the highest block_height (mirrors blockdb's
                 #    L2 state-till semantics).
-                archive_rows = _BlockdbTable(f"contract.contract.{chain_id}._archive").filter_rows(
+                archive_rows = _BlockdbTable(f"contract.contract.{chain_id}._archive").find(
                     filters=f"original_id = '{contract_id}'",
                     order_by="block_height DESC",
                     limit=1,
