@@ -715,8 +715,6 @@ class BackfillResult:
         return "\n".join(lines)
 
 
-@dataclass
-
 class Pipeline:
     """One "source table -> function -> target table" derivation pipeline. See
     docs/pipeline-plan.md.
