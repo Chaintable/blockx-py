@@ -10,6 +10,7 @@ blockdb-py is imported lazily: at runtime the Pipeline reads `_height`, opens su
 queries meta, all of which need blockdb-py, but `import blockx` must not hard-depend on it.
 """
 
+import os
 import queue
 import threading
 import time
@@ -57,13 +58,44 @@ RECENT_HEIGHTS = 10000               # how many already-submitted heights the re
 # Backoff retries for read-only RPCs (reading `_height` / querying meta / scanning triples), see `_retry_read`.
 READ_RETRY = 3                       # attempts beyond the first
 READ_RETRY_BASE_S = 1                # backoff base, doubling each time: 1s -> 2s -> 4s (7s extra at worst)
+# Being rate-limited is not a blip and gets its own, far more patient policy (see `_retry_read`):
+# it is an allowance that refills on a schedule of its own, so the only question is how long to
+# wait. Minutes, therefore -- sized like blockdb-py's write-queue backpressure, and for the same
+# reason: the caller here is a long-running pipeline, for which waiting out a rate window is always
+# cheaper than dying and starting its catch-up over.
+READ_THROTTLE_WAIT_S = float(os.environ.get("BLOCKX_READ_THROTTLE_WAIT_S", "600"))  # 0 = wait forever
+READ_THROTTLE_BASE_S = 2             # first pause, doubling up to the cap
+READ_THROTTLE_MAX_S = 30             # a window measured in minutes is not worth polling per second
+READ_THROTTLE_NOTICE_S = 60          # at most one "still waiting" line per this many seconds
 
 
 def _table_name(t) -> str:
     return getattr(t, "name", t) if t is not None else ""
 
 
-def _retry_read(what, call):
+def _read_throttle_notice(what, err, waited_s, paced) -> str:
+    """The "we are waiting, nothing is wrong" line for a rate-limited read (see `_retry_read`).
+
+    Printed to **stdout**, like the reserve path's account-limit notice and for the same reason:
+    the notebook front end colours by stream, not by content (stderr renders red as "error"), and a
+    line whose whole job is to say the run is healthy must not argue the opposite.
+    """
+    detail = str(err.details() or "").replace("\n", " ")[:200]
+    budget = (f"giving up after {int(READ_THROTTLE_WAIT_S)}s" if READ_THROTTLE_WAIT_S
+              else "waiting for as long as it takes (BLOCKX_READ_THROTTLE_WAIT_S=0)")
+    if paced:
+        cause = (f"the proxy is pacing this instance's requests ({detail}). The call was turned "
+                 f"away before it reached blockDB, so nothing was read and nothing was lost, and "
+                 f"the allowance refills in milliseconds")
+    else:
+        cause = (f"the account's read allowance is used up for the moment ({detail}). It is a "
+                 f"rate window shared by everything this account is running, not a broken run: it "
+                 f"refills on its own and this waits for it instead of failing the pipeline")
+    return (f"[pipeline] {what}: {cause}. Waited {int(waited_s)}s so far, {budget}. To finish "
+            f"sooner, run fewer things at once rather than restarting.")
+
+
+def _retry_read(what, call, *, wait_out_throttle=True):
     """Run a **read-only** backend call, retrying with backoff on a blip and only raising once
     the attempts run out.
 
@@ -85,8 +117,32 @@ def _retry_read(what, call):
     internal error into that code (including raw MySQL "table does not exist" text), so at worst
     a genuine error takes 7 more seconds to report the same thing, in exchange for surviving real
     blips.
+
+    **Being rate-limited is not a blip and is waited out on its own, much longer budget.** Two
+    rejections mean "you are going too fast", and neither is a fault: the account's rate window
+    (`RESOURCE_EXHAUSTED: throttled for read operation on service blockdb_scan`, a sliding window
+    shared by everything the account runs, minutes to refill) and the proxy's per-instance limiter
+    (`FAILED_PRECONDITION: rate limit exceeded`, refills in milliseconds). Both are decided before
+    the read reaches blockDB, so retrying is free, and both come back on their own -- there is
+    nothing for the caller to decide except how long to wait. Three attempts inside 7 seconds is
+    not a wait for either; catch-up's very first scan hitting the window would take the process
+    down with a traceback, the perpetual scheduler would restart it into the same window, and that
+    restart loop is exactly what this avoids (prod, 2026-09-23: instance 01a0cbd6 died in 9s on
+    its first scan, having 41,699 blocks to fill).
+
+    That patience is deliberately **this layer's** and not blockdb-py's. A user calling
+    `NormalTable.scan` directly gets the rejection raised at once, as they should -- it is their
+    call and their decision -- whereas `Pipeline` owns its own reads, so waiting is the pipeline's
+    business and not something the user should have to see, let alone handle.
+
+    `wait_out_throttle=False` opts out for reads whose value expires: the idle self-check only
+    prints a status line, so blocking the realtime loop in it for minutes would cost more than the
+    line is worth.
     """
     import grpc  # lazy import: only used to inspect status codes, and like blockdb-py it must not become an `import blockx` dependency
+    # The throttle markers live in the reserve path, which matches the same two rejections; one
+    # definition for the SDK, so a reworded backend message cannot be handled in one place only.
+    from blockx._grpc_client.blockx.task import is_rate_limited, is_usage_throttled
 
     retryable = {
         grpc.StatusCode.UNAVAILABLE,
@@ -97,15 +153,39 @@ def _retry_read(what, call):
         grpc.StatusCode.UNKNOWN,
     }
     delay = READ_RETRY_BASE_S
-    for left in range(READ_RETRY, -1, -1):
+    left = READ_RETRY
+    throttled_since = None     # when the current run of rate-limit rejections started
+    throttle_delay = READ_THROTTLE_BASE_S
+    notice_due = 0.0
+    while True:
         try:
             return call()
         except grpc.RpcError as e:  # noqa: PERF203
+            paced = is_rate_limited(e)
+            if wait_out_throttle and (paced or is_usage_throttled(e)):
+                # Waiting out a rate window spends no attempts: `left` is the budget for things
+                # that look like faults, and this is not one of them.
+                now = time.monotonic()
+                if throttled_since is None:
+                    throttled_since = now
+                waited = now - throttled_since
+                remaining = (READ_THROTTLE_WAIT_S - waited) if READ_THROTTLE_WAIT_S else None
+                if remaining is not None and remaining <= 0:
+                    # Outlived the budget: no longer "a window about to refill", so report it
+                    # rather than hang. The original error is raised, untouched.
+                    raise
+                if now >= notice_due:
+                    notice_due = now + READ_THROTTLE_NOTICE_S
+                    print(_read_throttle_notice(what, e, waited, paced), flush=True)
+                time.sleep(throttle_delay if remaining is None else min(throttle_delay, remaining))
+                throttle_delay = min(throttle_delay * 2, READ_THROTTLE_MAX_S)
+                continue
             if left == 0 or e.code() not in retryable:
                 raise
             detail = str(e.details() or "").replace("\n", " ")[:200]
             print(f"[pipeline] {what} failed ({e.code().name}: {detail})"
                   f" -- retrying in {delay}s, {left} attempts left", flush=True)
+            left -= 1
             time.sleep(delay)
             delay *= 2
 
@@ -137,10 +217,14 @@ def _source_latest_height(source_names) -> int:
     return min(_consensus_height(name) for name in source_names)
 
 
-def _upstream_heights(names) -> dict:
+def _upstream_heights(names, *, wait_out_throttle=True) -> dict:
     """Per-upstream consensus heights `{table name: height}` (one RPC per table; the caller takes
-    the min and reports who is lagging)."""
-    return {name: _consensus_height(name) for name in names}
+    the min and reports who is lagging).
+
+    `wait_out_throttle=False` is for the callers that only want to print the numbers (see
+    `_retry_read`); the ones deciding a range keep the patient default.
+    """
+    return {name: _consensus_height(name, wait_out_throttle=wait_out_throttle) for name in names}
 
 
 def _block_table_meta(table_name):
@@ -278,7 +362,7 @@ def _fetch_block_triples(chain, start, end):
     return triples
 
 
-def _consensus_height(table_name) -> int:
+def _consensus_height(table_name, *, wait_out_throttle=True) -> int:
     """The table's processed [consensus height], asked of blockdb's `GetConsensusHeight` rpc.
 
     The server reads `<table>._height` itself: the right end of the first contiguous interval,
@@ -313,7 +397,8 @@ def _consensus_height(table_name) -> int:
             "The pipeline needs BlockTable.get_consensus_height (blockdb-py >= v0.1.32). "
             "Please upgrade blockdb-py and rerun.")
     con = _retry_read(f"read the consensus height of {table_name}",
-                      table.get_consensus_height)
+                      table.get_consensus_height,
+                      wait_out_throttle=wait_out_throttle)
     if con == 0:
         return _start_height(table_name) - 1
     return int(con)
@@ -1236,7 +1321,10 @@ class Pipeline:
         how far each upstream and the target got, so it is obvious at a glance who is not moving.
         """
         try:
-            heights = _upstream_heights(self._upstream_names())
+            # wait_out_throttle=False: a status line is worth a few seconds, not the minutes a
+            # rate window can take. Being rate-limited simply skips one line (the realtime loop
+            # goes on submitting either way) instead of stalling the loop that prints it.
+            heights = _upstream_heights(self._upstream_names(), wait_out_throttle=False)
         except Exception as e:   # noqa: BLE001 -- a failing log must not take the pipeline down
             print(f"[update][realtime] the idle self-check failed ({type(e).__name__}: {e}), still waiting for new blocks",
                   flush=True)

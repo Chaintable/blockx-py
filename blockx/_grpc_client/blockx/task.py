@@ -233,7 +233,10 @@ def is_usage_throttled(err) -> bool:
     (see _THROTTLE_DETAIL_MARKER). Everything else, including a RESOURCE_EXHAUSTED whose message
     is not recognised, is treated as capacity.
 
-    Used for **wording only** -- both cases wait, see the comment on _THROTTLE_DETAIL_MARKER.
+    Used for **wording only** here -- both cases wait, see the comment on _THROTTLE_DETAIL_MARKER.
+    Elsewhere it does decide: `_pipeline._retry_read` has two policies to choose between (seconds
+    for a blip, minutes for a rate window), and this is what tells them apart. Both callers match
+    the same marker, so a reworded backend message is one fix, not two.
     """
     return (isinstance(err, grpc.RpcError)
             and err.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
