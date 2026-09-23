@@ -6,8 +6,10 @@ that here:
   - one `BlockCallConfig` task is submitted per height, and the worker reads the source
     data **online** from blockdb at that height (slow, but independent of the S3 copy; used to
     "finish the tail" or to run from 0 when nobody has backfilled);
-  - concurrency defaults to 1 = **serial** (hard-coded; it went 10 -> 4 -> 1 over time because
-    the per-block path misbehaves at higher concurrency), and a failed block is retried with
+  - concurrency defaults to 1 = **serial** (it went 10 -> 4 -> 1 over time because the
+    worker's writes filled blockdb's async write queue). update passes a `BlockPacer` instead,
+    which keeps a slow chain at 1 and opens up only as far as a fast chain needs (see
+    _block_pacer); backfill's tail stays serial. A failed block is retried with
     backoff -- for RETRY_BUDGET_S of wall clock on both of update's phases, by attempt count on
     backfill's tail sweep (see `_retry_delays`); batch submission shares the coroutine engine
     (_async_engine) with the bundle backfill, but with concurrency 1 it effectively runs one
@@ -162,9 +164,26 @@ def _run_one_block(triple, trigger_sources, make_handler, retry, timeout, budget
     return (height, False, last_code, last_msg, 0)
 
 
+async def _attempt_async(triple, trigger_sources, make_handler, timeout, gate):
+    """One submission of one block -> (ok, code, msg, written); any exception counts as a failure."""
+    try:
+        task = _build_task(triple, trigger_sources, make_handler)
+        return _judge(await task.submit_async(timeout=timeout, gate=gate))
+    except asyncio.CancelledError:   # a whole-run abort must not be retried as "this block failed"
+        raise
+    except Exception as e:  # noqa: BLE001 -- any exception counts as a failure, keep retrying
+        return (False, f"EXC:{type(e).__name__}", str(e), 0)
+
+
 async def _run_one_block_async(triple, trigger_sources, make_handler, retry, timeout, gate,
-                               budget_s=None):
-    """Async flavour of _run_one_block (used by batched submission, one coroutine per block)."""
+                               budget_s=None, pacer=None):
+    """Async flavour of _run_one_block (used by batched submission, one coroutine per block).
+
+    `pacer` (a BlockPacer): each **attempt** holds one of its in-flight places and reports its
+    wall time and outcome back, so the limit follows the measured latency and backs off on a full
+    write queue. The backoff sleep between attempts happens outside the place -- a block waiting
+    to retry must not keep another block from running.
+    """
     height = triple.get("height")
     last_code, last_msg = "UNKNOWN", ""
     t0 = time.monotonic()
@@ -173,24 +192,25 @@ async def _run_one_block_async(triple, trigger_sources, make_handler, retry, tim
             _log_retry(height, last_code, last_msg, time.monotonic() - t0, delay,
                        budget_s, retry + 1 - attempt)
             await asyncio.sleep(delay)
-        try:
-            task = _build_task(triple, trigger_sources, make_handler)
-            ok, code, msg, written = _judge(
-                await task.submit_async(timeout=timeout, gate=gate))
-            if ok:
-                return (height, True, None, "", written)
-            last_code, last_msg = code, msg
-        except asyncio.CancelledError:   # a whole-run abort must not be retried as "this block failed"
-            raise
-        except Exception as e:  # noqa: BLE001 -- any exception counts as a failure, keep retrying
-            last_code = f"EXC:{type(e).__name__}"
-            last_msg = str(e)
+        if pacer is None:
+            ok, code, msg, written = await _attempt_async(
+                triple, trigger_sources, make_handler, timeout, gate)
+        else:
+            async with pacer.slot():
+                started = time.monotonic()
+                ok, code, msg, written = await _attempt_async(
+                    triple, trigger_sources, make_handler, timeout, gate)
+            pacer.record(time.monotonic() - started, ok, msg)
+        if ok:
+            return (height, True, None, "", written)
+        last_code, last_msg = code, msg
     return (height, False, last_code, last_msg, 0)
 
 
 def run_blocks(triples, trigger_sources, make_handler, *,
                concurrency=DEFAULT_BLOCK_CONCURRENCY, retry=DEFAULT_BLOCK_RETRY,
-               timeout=None, fail_fast=True, abort_if_first_fails=False, budget_s=None):
+               timeout=None, fail_fast=True, abort_if_first_fails=False, budget_s=None,
+               pacer=None):
     """Submit a small batch of block tasks concurrently.
 
     Args:
@@ -201,7 +221,9 @@ def run_blocks(triples, trigger_sources, make_handler, *,
         make_handler:    make_handler(triple) -> ResultHandler; different handlers for an L2 or
                          L1 target, where the L2 handler needs that block's `block` (writes are
                          anchored to the height).
-        concurrency:     in-flight limit (default 1 = serial).
+        concurrency:     in-flight limit (default 1 = serial). Ignored when `pacer` is given.
+        pacer:           a BlockPacer deciding the in-flight limit as the batch runs (update's
+                         catch-up passes one; backfill's tail does not and stays serial).
         retry:           retries per block (default 3), used when budget_s is not given.
         budget_s:        retry each block for this much wall clock instead of counting attempts
                          (see `_retry_delays`). update's catch-up passes it: after a restart its
@@ -239,12 +261,15 @@ def run_blocks(triples, trigger_sources, make_handler, *,
         r = (max(retry, DEFAULT_BLOCK_RETRY)
              if (abort_if_first_fails and t.get("height") == first_height) else retry)
         return await _run_one_block_async(t, trigger_sources, make_handler, r, timeout, gate,
-                                          budget_s)
+                                          budget_s, pacer)
 
     # concurrency=1 by default -> one block at a time (the block cluster is meant to be taken
-    # slowly, see the module docstring); closing() makes sure a fail_fast raise cancels whatever
-    # has not finished yet (see _async_engine.map_submit)
-    runs = map_submit(triples, _one, concurrency=concurrency, label="block")
+    # slowly, see the module docstring). With a pacer, map_submit only caps how many coroutines
+    # exist (at the pacer's ceiling) and the pacer decides how many of them actually run.
+    # closing() makes sure a fail_fast raise cancels whatever has not finished yet (see
+    # _async_engine.map_submit)
+    window = pacer.max_concurrency if pacer is not None else concurrency
+    runs = map_submit(triples, _one, concurrency=window, label="block")
     with closing(runs):
         for height, ok, code, msg, written in runs:
             if not ok and abort_if_first_fails and done == 0 and not failures and len(triples) > 1:

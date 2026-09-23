@@ -225,3 +225,8 @@ class BlockPacer:
     @property
     def in_flight(self) -> int:
         return self._in_flight
+
+    @property
+    def max_concurrency(self) -> int:
+        """The hard ceiling -- what a caller sizes its own window of live coroutines by."""
+        return self._max

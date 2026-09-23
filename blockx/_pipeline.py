@@ -10,6 +10,7 @@ blockdb-py is imported lazily: at runtime the Pipeline reads `_height`, opens su
 queries meta, all of which need blockdb-py, but `import blockx` must not hard-depend on it.
 """
 
+import concurrent.futures
 import os
 import queue
 import threading
@@ -19,13 +20,16 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
+from blockx._async_engine import SlotGate, _LoopThread
 from blockx._backfill import backfill_block_bundles, run_bundle_ids, _fmt_duration
 from blockx._block_backfill import (
-    DEFAULT_BLOCK_CONCURRENCY,
+    DEFAULT_BLOCK_RETRY,
     RETRY_BUDGET_S,
+    BlockBackfillError,
+    _run_one_block_async,
     run_blocks,
-    run_one_block,
 )
+from blockx._block_pacer import BlockPacer, block_interval_from_triples
 from blockx._bundle import BUNDLE_SIZE, bundle_height_range
 from blockx._call_config import BundleCallConfigTemplate
 from blockx._handler import (
@@ -43,6 +47,10 @@ RESCAN_S = 60                     # how often to rescan the target `_height` whi
 DEFAULT_LOOKBACK = 100               # update()'s default, and the overlap window at the realtime seam
 PROGRESS_INTERVAL_S = 5              # update progress print interval (seconds): too dense floods, too sparse looks dead
 IDLE_CHECK_S = 3 * 60                # realtime phase: self-check after this long without a block (who are we waiting on / did we miss one)
+REALTIME_POLL_S = 1                  # realtime phase: how often the main thread looks at finished block tasks while no block arrives
+INTERVAL_SAMPLE_BLOCKS = 200         # how many recent chain.block heights the block-interval probe spans (see BlockPacer)
+BACKFILL_HINT_S = 30 * 60            # fill blocks: expected to take longer than this to catch up -> suggest a bundle backfill (and keep filling)
+BACKFILL_HINT_AFTER_S = 30           # ... judged only after this long, so the speed is measured rather than guessed
 REALTIME_RESTART_WAIT_S = 10         # how long to wait before resubscribing after the realtime phase died (avoid spinning)
 PUMP_JOIN_S = 10                     # ceiling on waiting for the block-reader thread to wind down when leaving realtime
 _STREAM_END = object()               # sentinel in the queue: the block-reader thread finished
@@ -639,22 +647,16 @@ def _print_update_header(target, source_names, holes, latest, requires=None, ori
     print(f"[update] fill starts at {holes[0][0]:,}"
           f" (= the first height not covered by the target's `_height` from start height {origin:,};"
           f" fully covered ranges are skipped)", flush=True)
-    pace = ("one block at a time, in order" if DEFAULT_BLOCK_CONCURRENCY <= 1
-            else f"one block at a time, at most {DEFAULT_BLOCK_CONCURRENCY} in parallel")
-    print(f"[update] starting with the [fill blocks] phase ({pace}, slow), rescanning `_height` "
-          f"every {RESCAN_S}s (blocks someone else backfilled are skipped automatically), then "
-          f"switching to [realtime]", flush=True)
-    if todo > BUNDLE_SIZE:
-        print(f"[update] ⚠ {todo:,} blocks to fill; going block by block will take a very long "
-              f"time. Consider running a separate pipe.backfill in bulk (much faster, and both "
-              f"can run at once):", flush=True)
-        print(f"[update]     pipe.backfill(start={holes[0][0]}, end={latest})",
-              flush=True)
+    print(f"[update] starting with the [fill blocks] phase (block by block; how many run at once "
+          f"follows the chain -- one at a time on a slow chain, more on a fast one), rescanning "
+          f"`_height` every {RESCAN_S}s (blocks someone else backfilled are skipped automatically), "
+          f"then switching to [realtime]. If catching up looks like it will take long, a line "
+          f"below suggests a bundle backfill.", flush=True)
     _print_submit_caveat(target)
     print("=" * 56, flush=True)
 
 
-def _print_catch_up_progress(cursor, done, total, t0):
+def _print_catch_up_progress(cursor, done, total, t0, pace=None):
     """catch-up progress: how far submission got, how much is left this round, rate + ETA (called
     through _Ticker's throttling).
 
@@ -671,7 +673,23 @@ def _print_catch_up_progress(cursor, done, total, t0):
                  f" | elapsed {_fmt_duration(elapsed)}"
                  f" | ETA {_fmt_duration(max(0, total - done) / rate)}"
                  f" | ~{rate:.1f} block/s")
+    if pace:
+        line += f" | {pace}"
     print(line, flush=True)
+
+
+def _print_backfill_hint(remaining, speed, interval_s, lo, hi):
+    """Catching up block by block looks slow: suggest a bundle backfill for the range, and say
+    that update keeps going regardless (see docs/pipeline-plan.md §9)."""
+    net = speed - 1 / interval_s
+    how_long = (f"about {_fmt_duration(remaining / net)} to catch up" if net > 0
+                else "not gaining on the chain at all")
+    print(f"[update][fill] ⚠ {remaining:,} blocks still to fill: at ~{speed:.1f} block/s against a "
+          f"block every {interval_s:.1f}s, that is {how_long}. A bundle backfill is much faster "
+          f"-- run it in another notebook:", flush=True)
+    print(f"[update][fill]     pipe.backfill(start={lo}, end={hi})", flush=True)
+    print("[update][fill]   update keeps filling meanwhile, and skips whatever the backfill has "
+          "written at its next `_height` rescan.", flush=True)
 
 
 def _print_tail_progress(done, total, start):
@@ -1209,6 +1227,30 @@ class Pipeline:
                       f"still empty).", flush=True)
         return origin
 
+    def _block_interval(self):
+        """Seconds per block on this pipeline's chain, from the last INTERVAL_SAMPLE_BLOCKS
+        heights of `chain.block.<chain>` (None when it cannot tell). The probe behind BlockPacer;
+        it raises for a source that is not a block table, which the pacer treats as "unknown"
+        and so stays at one block at a time.
+
+        Sampled below the **highest** height `_height` records, not below the consensus height:
+        a `chain.block` with an old hole has its consensus stuck at that hole (chain.block.monad:
+        18,211,000 against a head past 107,000,000), and the block time back then says nothing
+        about the chain today."""
+        chain = self._chain()
+        covered = _covered_intervals(f"chain.block.{chain}")
+        top = covered[-1][1] if covered else 0
+        if top <= 0:
+            return None
+        return block_interval_from_triples(
+            _fetch_block_triples(chain, max(0, top - INTERVAL_SAMPLE_BLOCKS), top))
+
+    def _make_pacer(self):
+        """One BlockPacer per update run, shared by its fill-blocks and realtime phases."""
+        pacer = BlockPacer(self._block_interval)
+        pacer.refresh_interval()
+        return pacer
+
     def _block_handler_factory(self, kind):
         """Return make_handler(block).
 
@@ -1223,7 +1265,7 @@ class Pipeline:
         cond = self.condition
         return lambda blk: NormalTableWriteHandler(target=self.target, condition=cond)
 
-    def _catch_up(self, chain, trigger_sources, make_handler):
+    def _catch_up(self, chain, trigger_sources, make_handler, pacer=None):
         """Block backfill catch-up -- the [hole-driven] model (see docs/pipeline-plan.md §2/§3).
 
         Each round: read all of the target's `_height` intervals -> compute the holes **not yet
@@ -1247,6 +1289,13 @@ class Pipeline:
         Progress is printed automatically: the current height distribution first (holes to fill /
         source latest / amount pending), then a cursor + ETA line every PROGRESS_INTERVAL_S
         seconds, and one closing line once level.
+
+        `pacer` (a BlockPacer) decides how many blocks run at once: one at a time on a slow chain,
+        about twice the block rate on a fast one. None keeps the old strictly serial behaviour.
+        With a pacer, once the speed has been measured for BACKFILL_HINT_AFTER_S, a catch-up that
+        would take longer than BACKFILL_HINT_S prints a one-off suggestion to run a bundle
+        backfill -- and **carries on filling**: the user may or may not act on it, and either way
+        the target must not be left with a hole.
         """
         t0 = time.monotonic()
         tick = _Ticker()
@@ -1254,6 +1303,7 @@ class Pipeline:
         done = 0                                 # how many blocks this catch-up actually filled
         self_done = []                           # ranges filled during this round (anti-spin, see the docstring)
         origin = self._origin_height()           # start height: holes are only looked for above it (queried once, never changes)
+        hinted = False                           # the backfill suggestion is printed once per run
         while True:
             latest = self._ready_height()   # how far upstream (depends included) got; it keeps rising, so reread every round
             # When latest < origin, `_missing_ranges` naturally returns nothing (the range is empty), no special case needed
@@ -1276,6 +1326,7 @@ class Pipeline:
                       f"`_height` actually records, not by a local cursor) -> switching to [realtime]", flush=True)
                 return
             todo = sum(hi - lo + 1 for lo, hi in holes)
+            round_done = 0                       # filled during this round, against `todo`
             deadline = time.monotonic() + RESCAN_S
             for lo, hi in holes:
                 cursor = lo - 1                  # holes are inclusive, so start filling at lo
@@ -1292,20 +1343,46 @@ class Pipeline:
                     # long-running update that restarts re-enters it right behind the chain
                     # head, so it meets exactly the same briefly-behind upstream. Only the first
                     # failing block spends the budget, since fail_fast stops the batch there.
+                    if pacer is not None:
+                        pacer.refresh_interval()     # cheap: only re-probes every INTERVAL_REFRESH_S
                     run_blocks(triples, trigger_sources, make_handler,
-                               budget_s=RETRY_BUDGET_S)  # synchronous; a failure raises and stops
+                               budget_s=RETRY_BUDGET_S,  # synchronous; a failure raises and stops
+                               pacer=pacer)
                     done += top - cursor
+                    round_done += top - cursor
+                    if not hinted and pacer is not None:
+                        hinted = self._maybe_hint_backfill(
+                            pacer, done, t0, todo - round_done, top + 1, holes[-1][1])
                     if self_done and self_done[-1][1] >= cursor:   # merge with the previous range when they touch
                         self_done[-1] = (self_done[-1][0], top)
                     else:
                         self_done.append((cursor + 1, top))
                     cursor = top
                     if tick.due():
-                        _print_catch_up_progress(cursor, done, todo, t0)
+                        _print_catch_up_progress(cursor, done, todo, t0,
+                                                 pace=pacer.describe() if pacer else None)
                     if time.monotonic() >= deadline:
                         break                    # time is up -> back to the top and rescan (someone may have filled a lot)
                 if time.monotonic() >= deadline:
                     break
+
+    @staticmethod
+    def _maybe_hint_backfill(pacer, done, t0, remaining, lo, hi):
+        """Print the bundle-backfill suggestion if catching up looks too slow; True once printed.
+
+        Judged on the **measured** speed (blocks filled so far / time spent), and only after
+        BACKFILL_HINT_AFTER_S so the first few blocks do not decide it. Without a block interval
+        there is nothing to compare against, so nothing is said.
+        """
+        elapsed = time.monotonic() - t0
+        if remaining <= 0 or not pacer.interval_s or elapsed < BACKFILL_HINT_AFTER_S or done <= 0:
+            return False
+        speed = done / elapsed
+        net = speed - 1 / pacer.interval_s
+        if net > 0 and remaining / net <= BACKFILL_HINT_S:
+            return False
+        _print_backfill_hint(remaining, speed, pacer.interval_s, lo, hi)
+        return True
 
     def _blocks(self, sub):
         """The aligned block stream.
@@ -1344,7 +1421,8 @@ class Pipeline:
         print(f"[update][realtime] no new block to process in the last {mins} minutes (normal, "
               f"waiting for the next subscription event). Upstream consensus heights: {parts}", flush=True)
 
-    def _subscribe_and_process(self, make_handler, lookback, *, max_blocks=None, origin=0):
+    def _subscribe_and_process(self, make_handler, lookback, *, max_blocks=None, origin=0,
+                               pacer=None):
         """Open the subscription (replaying `lookback` blocks first) and submit one block task per
         block that arrives.
 
@@ -1367,9 +1445,17 @@ class Pipeline:
 
         Why a thread reads the blocks: with the main thread doing `for block in stream` directly,
         no blocks means blocking forever with not a single status line, indistinguishable from a
-        hang. Instead a background thread pushes into a queue and the main thread does
-        `get(timeout=IDLE_CHECK_S)`, printing a "who are we waiting on" line on each idle round
-        (see _idle_status).
+        hang. Instead a background thread pushes into a queue and the main thread polls it,
+        printing a "who are we waiting on" line after every IDLE_CHECK_S without a block (see
+        _idle_status).
+
+        **How many blocks run at once** is `pacer`'s call (a BlockPacer; None = one at a time):
+        one on a slow chain, where a block takes far less than the block interval, and about
+        twice the block rate on a fast one, where running them one after another would fall
+        further behind forever. The main thread hands each block to the event loop and moves on;
+        the tasks may finish out of order, which `_height` does not mind. A block that still fails
+        after RETRY_BUDGET_S raises BlockBackfillError exactly as before (the caller dies and the
+        restart's catch-up fills that height); the others still running are cancelled with it.
         """
         from blockdb import Subscribe  # lazy import
         try:
@@ -1399,6 +1485,11 @@ class Pipeline:
                 "treated as completion and the whole realtime pipeline exits without recovering. "
                 "Please upgrade blockdb-py and rerun.")
         trigger_sources = self._trigger_sources()
+        if pacer is None:
+            pacer = BlockPacer(None)   # no block interval -> one block at a time
+        engine = _LoopThread.get()
+        gate = SlotGate()
+        running = set()               # concurrent futures of the block tasks handed to the loop
         # Unbounded on purpose: with a bounded queue, a pump thread stuck in put() could not be
         # shut down when the main thread leaves.
         # Realtime blocks arrive one at a time and cannot pile up.
@@ -1418,17 +1509,36 @@ class Pipeline:
 
         pump = threading.Thread(target=_pump, name="blockx-subscribe", daemon=True)
         pump.start()
+
+        def _reap(wait=False):
+            """Collect finished block tasks; a height that still failed after its retry budget
+            raises, as the synchronous path used to. `wait` = first wait for all of them."""
+            if wait and running:
+                concurrent.futures.wait(list(running))
+            for fut in [f for f in running if f.done()]:
+                running.discard(fut)
+                height, ok, code, msg, _written = fut.result()
+                if not ok:
+                    raise BlockBackfillError(height, code, msg)
+
         n = 0
         skipped = 0          # blocks dropped for being below the start height
         tick = _Ticker()
+        last_block = time.monotonic()    # for the idle self-check
         try:
             while True:
+                _reap()
                 try:
-                    block = inbox.get(timeout=IDLE_CHECK_S)
+                    block = inbox.get(timeout=REALTIME_POLL_S)
                 except queue.Empty:
-                    self._idle_status(IDLE_CHECK_S)   # prints one status line, takes no action
+                    idle = time.monotonic() - last_block
+                    if idle >= IDLE_CHECK_S and not running:
+                        self._idle_status(idle)   # prints one status line, takes no action
+                        last_block = time.monotonic()
                     continue
+                last_block = time.monotonic()
                 if block is _STREAM_END:
+                    _reap(wait=True)   # let what was already handed over finish (or raise) first
                     # Subscribe reconnects on its own, so only two things reach here: the
                     # aligning/processing thread raised, or the subscription was closed. Neither
                     # should take the whole pipeline down; leave resubscribing to the caller.
@@ -1460,14 +1570,20 @@ class Pipeline:
                               f"{skipped:,} blocks skipped so far",
                               flush=True)
                     continue
-                run_one_block(triple, trigger_sources, make_handler, timeout=None)
+                pacer.refresh_interval()   # cheap: only re-probes every INTERVAL_REFRESH_S
+                running.add(engine.spawn(_run_one_block_async(
+                    triple, trigger_sources, make_handler, DEFAULT_BLOCK_RETRY, None, gate,
+                    RETRY_BUDGET_S, pacer)))
                 n += 1
                 if tick.due():
                     print(f"[update][realtime] submitted up to height {triple['height']:,}"
-                          f" ({n:,} blocks in this realtime run)", flush=True)
+                          f" ({n:,} blocks in this realtime run; {pacer.describe()})", flush=True)
                 if max_blocks is not None and n >= max_blocks:
+                    _reap(wait=True)
                     return True
         finally:
+            for fut in running:   # only non-empty when leaving on an error: nothing is left half-owned
+                fut.cancel()
             # Closing the subscription goes through sub.close() (cancelling the gRPC stream across
             # threads); the generator must not be closed, because it is running in the pump thread
             # and closing it from the main thread hits "generator already executing".
@@ -1480,7 +1596,9 @@ class Pipeline:
 
         Two phases, **one-way**:
         1. [fill blocks] runs only at startup, bringing the target up to the upstream consensus
-           (block by block, with block tasks);
+           (block by block, with block tasks; faster than the chain produces blocks, see
+           BlockPacer -- and if that still looks slow it suggests a bundle backfill while carrying
+           on);
         2. [realtime] switches to Subscribe once level and **stays realtime, never returning to
            filling**. A broken stream is reconnected; with no blocks it waits; each event that
            passes alignment processes one height, **even when it jumps far above the previous one**
@@ -1513,17 +1631,19 @@ class Pipeline:
             print("[update] no height to resume from -> skipping [fill blocks], going straight to [realtime]", flush=True)
             _print_submit_caveat(self.target)
             print("=" * 56, flush=True)
+            pacer = self._make_pacer()
             while True:   # L1: a long-running subscription; resubscribe when the subscription side ends for good (no heights, so no holes to fill)
-                if self._subscribe_and_process(make_handler, lookback):
+                if self._subscribe_and_process(make_handler, lookback, pacer=pacer):
                     return   # only max_blocks (tests) reaches this
                 print("[update] resubscribing...", flush=True)
 
         chain = self._chain()
         trigger_sources = self._trigger_sources()
         origin = self._origin_height()   # shared by the fill and realtime phases (`_start_height` is cached, so no extra RPCs)
-        self._catch_up(chain, trigger_sources, make_handler)   # filled once, at startup only
+        pacer = self._make_pacer()       # one for both phases: the block interval and task latency carry over
+        self._catch_up(chain, trigger_sources, make_handler, pacer)   # filled once, at startup only
         while True:   # realtime forever after: resubscribe when the subscription side ends for good, never going back to filling
-            if self._subscribe_and_process(make_handler, lookback, origin=origin):
+            if self._subscribe_and_process(make_handler, lookback, origin=origin, pacer=pacer):
                 return   # only max_blocks (tests) reaches this; in production realtime never "ends normally"
             print("[update] resubscribing... (fill the heights left behind with pipe.backfill; the realtime phase does not look back)",
                   flush=True)
