@@ -68,7 +68,7 @@ pipe = Pipeline(
     target="token.token_transfer.op",
     # requires=[...],                 # 可选：函数里要点查、需高度对齐的严格依赖表
     # condition=("ts", "if_larger"),  # 可选：写 L1 普通表时的幂等条件
-    # early_read=False,               # 默认开：上游一"可读"就提交任务，不等落库，早几百毫秒
+    # readiness=Committed,            # 默认 RowsReady：上游一"可读"就提交任务，不等落库，早几百毫秒（from blockdb import Committed）
 )
 
 pipe.backfill(start=25_000_001, end=25_100_000)   # 历史回填（整段 bundle + 首尾逐块）

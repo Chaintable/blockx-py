@@ -480,18 +480,15 @@ def _assert_table_exists(table_name, role):
         raise ValueError(f"{role} table does not exist: {table_name} (typo in the name, or not created yet?)")
 
 
-def _subscribe(subscribe_cls, tables, requires, lookback, early_read):
-    """Open the subscription with early read set to what this pipeline asked for.
+def _subscribe(subscribe_cls, tables, requires, lookback, readiness):
+    """Open the subscription with the readiness this pipeline asked for.
 
-    It is passed **explicitly either way** rather than left to the default. blockdb-py has early
-    read on by default, so omitting it for a pipeline that turned it off would hand back early
-    events anyway -- the pipeline would run the user's function before the block is durable
-    without anyone asking for it.
+    It is passed **explicitly either way** rather than left to the default, so the pipeline runs
+    the user's function on exactly the announcement it was told to, whatever blockdb-py's own
+    default is.
 
-    An older blockdb-py, whose `Subscribe` has no such parameter, can only do the committed
-    events. That is exactly what `early_read=False` wants, so it is served unchanged; asking for
-    early read against one raises instead of quietly running at the old latency, which nobody
-    would ever notice.
+    An older blockdb-py, whose `Subscribe` still spells it `early_read` (or has neither), raises
+    instead: `readiness` is a hard rename, and blockdb-py has to be upgraded together with blockx-py.
     """
     import inspect  # lazy: only used to inspect a signature
     params = inspect.signature(subscribe_cls.__init__).parameters
@@ -500,8 +497,12 @@ def _subscribe(subscribe_cls, tables, requires, lookback, early_read):
             "Pipeline needs a blockdb-py whose Subscribe does the alignment itself "
             "(Subscribe(tables=..., requires=..., lookback=...)). The installed one is older -- "
             "it takes start_at and expects a separate Aligned. Upgrade blockdb-py.")
+    if "readiness" not in params:
+        raise RuntimeError(
+            "Pipeline needs a blockdb-py whose Subscribe takes readiness=Committed/RowsReady. The "
+            "installed one is older (early_read=...). Upgrade blockdb-py.")
     return subscribe_cls(tables=tables, requires=requires, lookback=lookback,
-                         early_read=early_read)
+                         readiness=readiness)
 
 
 def _split_bundle_range(start, end):
@@ -820,9 +821,10 @@ class Pipeline:
         condition:    optional, only meaningful when writing a plain L1 table, forwarded to
                       NormalTableWriteHandler (a block table and a time table have no conditional
                       update, and ignore it).
-        early_read:   submit a block's task as soon as upstream announces it as readable,
-                      instead of waiting for it to be committed (a few hundred milliseconds
-                      earlier). **On by default**; see "Early read" below for when to turn it off.
+        readiness:    `RowsReady` (the default, `from blockdb import RowsReady`) submits a block's
+                      task as soon as upstream announces its rows as readable, instead of waiting
+                      for it to be committed (a few hundred milliseconds earlier). `Committed`
+                      waits for the commit; see "Readiness" below for when to pick it.
 
     **The same table may appear in both sources and requires** ("dual membership" below), e.g.
     when its new rows should trigger the function and the function also looks up its own already
@@ -839,12 +841,12 @@ class Pipeline:
     complete at this height", and provide the emitted block; only as a required table is its
     `_height` consensus checked and that height required to be fully processed.
 
-    **Early read**
+    **Readiness**
     Upstream announces a block twice: readable first, committed a few hundred milliseconds later.
-    The task is submitted at whichever arrives first, so the pipeline starts that much sooner.
-    `early_read=False` goes back to waiting for the committed announcement.
+    With `RowsReady` the task is submitted at whichever arrives first, so the pipeline starts that
+    much sooner. `readiness=Committed` goes back to waiting for the committed announcement.
 
-    What early read does **not** relax is the dependency gate: `depends` tables are still held to
+    What `RowsReady` does **not** relax is the dependency gate: `depends` tables are still held to
     their consensus height, which only the committed announcement moves (Aligned's Check B). So a
     height is still only processed once every declared depends is committed at it, and reading
     those inside the function is as safe as it ever was.
@@ -852,8 +854,8 @@ class Pipeline:
     What it does widen is the window for a function reading a table it did **not** declare in
     `depends`. Such a function is racing upstream already; running a few hundred milliseconds
     earlier races a bit harder. The rule that makes this safe is the same one that was always
-    there: **whatever the function reads belongs in `depends`.** Turn early read off for a
-    pipeline you are not sure about.
+    there: **whatever the function reads belongs in `depends`.** Use `Committed` for a pipeline you
+    are not sure about.
 
     Where the time actually comes from: a pipeline whose depends are lagging gains nothing (Check B
     still holds the height back), and a table that is both trigger and depends gains nothing either
@@ -862,12 +864,15 @@ class Pipeline:
     """
 
     def __init__(self, sources=None, target=None, requires=None, condition=None,
-                 early_read=True):
+                 readiness=None):
         """`sources` entries have the same shape as a call config's, so the two read alike:
         `{"table_id":..., "func_id":..., "args_tmpl":[ROW], "operator":...}`.
 
         `requires` names the tables that must have reached a height before it is processed. It
         takes a single table (or id) or a list, same as Subscribe's.
+
+        `readiness` left as None means `RowsReady`; it is only resolved when subscribing, because
+        blockdb-py (where the enum lives) is imported lazily.
         """
         if not sources:
             raise ValueError("Pipeline needs at least one source")
@@ -881,7 +886,12 @@ class Pipeline:
             requires = [requires]
         self.requires = [_table_name(d) for d in requires]
         self.condition = condition
-        self.early_read = early_read
+        if readiness is not None:
+            from blockdb import Readiness  # lazy import
+            if not isinstance(readiness, Readiness):
+                raise TypeError(f"readiness must be Committed or RowsReady (from blockdb import ...), "
+                                f"got {readiness!r}")
+        self.readiness = readiness
         self._chain_id = None      # cache for _chain(): a pipeline's chain never changes midway
         self._warned_low_target_start = False   # warn only once that the target's start is set too low
 
@@ -1362,16 +1372,23 @@ class Pipeline:
         (see _idle_status).
         """
         from blockdb import Subscribe  # lazy import
+        try:
+            from blockdb import Committed, RowsReady
+        except ImportError:
+            raise RuntimeError(
+                "Pipeline needs a blockdb-py whose Subscribe takes readiness=Committed/RowsReady. "
+                "The installed one is older (early_read=...). Upgrade blockdb-py.") from None
 
+        readiness = RowsReady if self.readiness is None else self.readiness
         sources = self._source_names()
         watched = self._upstream_names()   # sources + requires, deduplicated (a dual-membership table is subscribed once)
         print(f"[update][realtime] subscribing to {', '.join(watched)}"
               f" (replaying the last {lookback} blocks first, an overlap window as an idempotency "
-              f"safety net){', early read on' if self.early_read else ''}, processing block by "
+              f"safety net){', early read on' if readiness is not Committed else ''}, processing block by "
               f"block... (a status line explaining who we are waiting on appears after "
               f"{int(IDLE_CHECK_S // 60)} minutes without a block)",
               flush=True)
-        sub = _subscribe(Subscribe, sources, self.requires, lookback, self.early_read)
+        sub = _subscribe(Subscribe, sources, self.requires, lookback, readiness)
         if not hasattr(sub, "close"):
             # Older blockdb-py Subscribe: it returns as soon as the stream breaks (no reconnect)
             # and cannot be stopped from another thread. The realtime phase would then exit along
