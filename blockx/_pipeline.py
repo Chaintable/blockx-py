@@ -11,6 +11,7 @@ queries meta, all of which need blockdb-py, but `import blockx` must not hard-de
 """
 
 import concurrent.futures
+import math
 import os
 import queue
 import threading
@@ -51,6 +52,13 @@ REALTIME_POLL_S = 1                  # realtime phase: how often the main thread
 INTERVAL_SAMPLE_BLOCKS = 200         # how many recent chain.block heights the block-interval probe spans (see BlockPacer)
 BACKFILL_HINT_S = 30 * 60            # fill blocks: expected to take longer than this to catch up -> suggest a bundle backfill (and keep filling)
 BACKFILL_HINT_AFTER_S = 30           # ... judged only after this long, so the speed is measured rather than guessed
+# Realtime phase: slow hole repair on the side (see _HoleRepair, docs/pipeline-plan.md §9)
+REPAIR_SCAN_S = 5 * 60               # how often the target's `_height` is rescanned for holes
+REPAIR_SETTLE_S = 60                 # heights younger than this are not holes yet: `_height` registers ~20s after the write
+REPAIR_SETTLE_FALLBACK_BLOCKS = 100  # ... the same margin in blocks while the block interval is unknown
+REPAIR_MAX_S = 30 * 60               # a hole taking longer than this one block at a time is left to a bundle backfill
+REPAIR_GIVE_UP_SCANS = 3             # a height that failed this many scans in a row is reported and no longer retried
+REPAIR_RENOTICE_SCANS = 3            # the big-hole notice repeats after this many scans without the holes shrinking
 REALTIME_RESTART_WAIT_S = 10         # how long to wait before resubscribing after the realtime phase died (avoid spinning)
 PUMP_JOIN_S = 10                     # ceiling on waiting for the block-reader thread to wind down when leaving realtime
 _STREAM_END = object()               # sentinel in the queue: the block-reader thread finished
@@ -412,7 +420,7 @@ def _consensus_height(table_name, *, wait_out_throttle=True) -> int:
     return int(con)
 
 
-def _covered_intervals(table_name):
+def _covered_intervals(table_name, *, wait_out_throttle=True):
     """**Every** processed interval of `<table>._height`, ascending by start: `[(start, end), ...]`.
 
     Each row is a closed height interval already submitted, with adjacent/overlapping ones merged
@@ -430,7 +438,8 @@ def _covered_intervals(table_name):
     rows = _retry_read(
         f"read {table_name}._height (all processed intervals)",
         lambda: NormalTable(f"{table_name}._height").find(
-            filters="", order_by="block_height_start asc", limit=0))
+            filters="", order_by="block_height_start asc", limit=0),
+        wait_out_throttle=wait_out_throttle)
     return sorted((int(r.get("block_height_start", 0)), int(r.get("block_height_end", 0)))
                   for r in rows)
 
@@ -547,6 +556,172 @@ def _split_bundle_range(start, end):
     if end > full_hi:
         block_ranges.append((full_hi + 1, end))      # tail leftover
     return (first_full, last_full), block_ranges
+
+
+class _HoleRepair:
+    """The realtime phase's slow hole repair: every REPAIR_SCAN_S it reads the target's `_height`,
+    finds the heights that were never processed, and feeds the small holes back one block at a
+    time next to realtime (see docs/pipeline-plan.md §9).
+
+    Holes appear behind realtime for reasons realtime cannot see: a subscription event dropped
+    on the way, an upstream that filled a range hours late, a restart that lost what was in
+    memory. Each one pins the target's consensus height and with it every downstream.
+
+    What it deliberately is **not**: a second catch-up. It has no speed target -- at most one
+    block in flight, and only while realtime leaves the pacer a free place -- so a hole that would
+    take longer than REPAIR_MAX_S that way is left to a bundle backfill, with a notice that stays
+    quiet while the hole is shrinking (someone is backfilling) and repeats if it stops shrinking.
+
+    State lives across resubscribes (the owner keeps one per update run). All its RPCs are
+    blocking reads made on the realtime main thread, which only buffers incoming blocks meanwhile.
+    """
+
+    def __init__(self, target, chain, origin, upstream_names, clock=time.monotonic):
+        self.target = target
+        self.chain = chain
+        self.origin = origin
+        self.upstream_names = upstream_names
+        self._clock = clock
+        self._last_scan = clock()          # the first scan comes one interval after realtime starts (catch-up just ran)
+        self._ranges = []                  # small holes still to feed, ascending [(lo, hi), ...]
+        self._buffer = []                  # triples fetched for the front of _ranges
+        self._failed = {}                  # height -> (scans failed in a row, code, msg)
+        self._failed_this_scan = set()     # skipped until the next scan
+        self._given_up = set()             # reported as unfillable, never retried
+        self._big_blocks = None            # big-hole block count at the last notice/scan
+        self._big_quiet = 0                # scans since the big holes last shrank or were announced
+        self.filled = 0
+
+    def due(self) -> bool:
+        return self._clock() - self._last_scan >= REPAIR_SCAN_S
+
+    def scan(self, frontier, interval_s, latency_s):
+        """Find the holes below `frontier` (the lowest height realtime has not finished), keep the
+        small ones to fill and announce the big ones. Returns nothing; a failing read skips this
+        round with one line."""
+        self._last_scan = self._clock()
+        self._failed_this_scan.clear()
+        settle = (math.ceil(REPAIR_SETTLE_S / interval_s) if interval_s
+                  else REPAIR_SETTLE_FALLBACK_BLOCKS)
+        try:
+            ready = min(_upstream_heights(self.upstream_names, wait_out_throttle=False).values())
+            top = ready if frontier is None else min(ready, frontier - 1)
+            top -= settle
+            if top < self.origin:
+                return
+            holes = _missing_ranges(
+                _covered_intervals(self.target, wait_out_throttle=False), self.origin, top)
+        except Exception as e:  # noqa: BLE001 -- a failed look must not take realtime down
+            print(f"[update][repair] could not scan {self.target}._height this round "
+                  f"({type(e).__name__}: {e}); trying again in {int(REPAIR_SCAN_S // 60)} minutes",
+                  flush=True)
+            return
+
+        per_block = latency_s or 1.0
+        small, big = [], []
+        for lo, hi in holes:
+            (small if (hi - lo + 1) * per_block <= REPAIR_MAX_S else big).append((lo, hi))
+        # heights already given up on stay out of the queue (and are not announced again)
+        self._ranges = [r for lo, hi in small for r in self._without_given_up(lo, hi)]
+        self._buffer = []
+        todo = sum(hi - lo + 1 for lo, hi in self._ranges)
+        if todo:
+            head = ", ".join(f"[{lo:,}, {hi:,}]" for lo, hi in self._ranges[:3])
+            more = f" ... {len(self._ranges):,} in all" if len(self._ranges) > 3 else ""
+            print(f"[update][repair] {todo:,} unprocessed blocks behind realtime: {head}{more}; "
+                  f"filling them one block at a time alongside realtime", flush=True)
+        self._notice_big(big, per_block)
+
+    def _without_given_up(self, lo, hi):
+        cur = lo
+        for h in sorted(x for x in self._given_up if lo <= x <= hi):
+            if h > cur:
+                yield (cur, h - 1)
+            cur = h + 1
+        if cur <= hi:
+            yield (cur, hi)
+
+    def _notice_big(self, big, per_block):
+        """Announce holes too big to fill here; stay quiet while they shrink, repeat when they
+        stop shrinking for REPAIR_RENOTICE_SCANS scans."""
+        blocks = sum(hi - lo + 1 for lo, hi in big)
+        if not blocks:
+            self._big_blocks, self._big_quiet = None, 0
+            return
+        shrinking = self._big_blocks is not None and blocks < self._big_blocks
+        first = self._big_blocks is None
+        self._big_blocks = blocks
+        if shrinking:
+            self._big_quiet = 0
+            return
+        if not first:
+            self._big_quiet += 1
+            if self._big_quiet < REPAIR_RENOTICE_SCANS:
+                return
+        self._big_quiet = 0
+        print(f"[update][repair] ⚠ {len(big):,} hole(s), {blocks:,} blocks in all, too large to fill "
+              f"one block at a time next to realtime (~{_fmt_duration(blocks * per_block)}). "
+              f"Fill them with a bundle backfill; update leaves them alone and stays quiet while "
+              f"they shrink:", flush=True)
+        for lo, hi in big[:5]:
+            print(f"[update][repair]     pipe.backfill(start={lo}, end={hi})", flush=True)
+        if len(big) > 5:
+            print(f"[update][repair]     ... and {len(big) - 5:,} more", flush=True)
+
+    def next_triple(self):
+        """The next block to repair, or None when there is nothing (left) to do this round."""
+        while not self._buffer and self._ranges:
+            lo, hi = self._ranges[0]
+            top = min(hi, lo + BATCH - 1)
+            try:
+                triples = _fetch_block_triples(self.chain, lo, top)
+            except Exception as e:  # noqa: BLE001 -- skip this round, the next scan finds it again
+                print(f"[update][repair] could not read chain.block.{self.chain} [{lo:,}, {top:,}] "
+                      f"({type(e).__name__}: {e}); retrying next scan", flush=True)
+                self._ranges = []
+                return None
+            found = {t["height"] for t in triples}
+            for h in range(lo, top + 1):
+                if h not in found and h not in self._given_up:
+                    self._give_up(h, "NO_BLOCK", "", has_block=False)
+            self._buffer = [t for t in triples
+                            if t["height"] not in self._given_up
+                            and t["height"] not in self._failed_this_scan]
+            self._ranges[0] = (top + 1, hi)
+            if top >= hi:
+                self._ranges.pop(0)
+        return self._buffer.pop(0) if self._buffer else None
+
+    def on_result(self, height, ok, code, msg):
+        if ok:
+            self.filled += 1
+            self._failed.pop(height, None)
+            if not self._ranges and not self._buffer:
+                print(f"[update][repair] done for this round ({self.filled:,} blocks repaired so "
+                      f"far this run)", flush=True)
+            return
+        self._failed_this_scan.add(height)
+        n = self._failed.get(height, (0,))[0] + 1
+        self._failed[height] = (n, code, msg)
+        if n >= REPAIR_GIVE_UP_SCANS:
+            self._give_up(height, code, msg, has_block=True)
+
+    def _give_up(self, height, code, msg, *, has_block):
+        """Stop retrying a height and say why, so a person can look at it."""
+        self._given_up.add(height)
+        self._failed.pop(height, None)
+        if not has_block:
+            why = (f"chain.block.{self.chain} has no block at that height although upstream "
+                   f"reports it processed -- upstream is missing data there, or it is a reorg "
+                   f"orphan")
+        else:
+            detail = f": {msg}" if msg else ""
+            why = (f"it failed {REPAIR_GIVE_UP_SCANS} scans in a row ({code}{detail}); "
+                   f"chain.block.{self.chain} does have the block, so look at the function or at "
+                   f"what it reads there")
+        print(f"[update][repair] ⚠ giving up on height {height:,}: {why}. It stays a hole in "
+              f"{self.target} (and pins its consensus height) until someone fills it.",
+              flush=True)
 
 
 class _Ticker:
@@ -1393,6 +1568,33 @@ class Pipeline:
         """
         return sub.listen()
 
+    @staticmethod
+    def _repair_step(repair, repairing, running, last_height, pacer, engine, gate,
+                     trigger_sources, make_handler):
+        """One turn of the side repair on the realtime main thread: collect the repair block that
+        finished, rescan when due, and hand over the next repair block if realtime leaves the
+        pacer a free place. Returns the repair block now in flight (or None)."""
+        if repairing is not None and repairing[0].done():
+            fut, height = repairing
+            repairing = None
+            if not fut.cancelled():
+                _h, ok, code, msg, _w = fut.result()
+                repair.on_result(height, ok, code, msg)
+        if repair.due():
+            # the lowest height realtime has not finished: in flight, or the next one it will get
+            frontier = (min(running.values()) if running
+                        else (last_height + 1 if last_height is not None else None))
+            repair.scan(frontier, pacer.interval_s, pacer.latency_s)
+        if repairing is None and len(running) < pacer.limit:
+            triple = repair.next_triple()
+            if triple is not None:
+                # attempt-count retries, no time budget: a failure goes back to the next scan
+                fut = engine.spawn(_run_one_block_async(
+                    triple, trigger_sources, make_handler, DEFAULT_BLOCK_RETRY, None, gate,
+                    None, pacer))
+                repairing = (fut, triple["height"])
+        return repairing
+
     def _idle_status(self, idle_s):
         """Print a "who are we waiting on" line when the realtime phase has had nothing to process
         for a while. **It only logs, it takes no action.**
@@ -1422,7 +1624,7 @@ class Pipeline:
               f"waiting for the next subscription event). Upstream consensus heights: {parts}", flush=True)
 
     def _subscribe_and_process(self, make_handler, lookback, *, max_blocks=None, origin=0,
-                               pacer=None):
+                               pacer=None, repair=None):
         """Open the subscription (replaying `lookback` blocks first) and submit one block task per
         block that arrives.
 
@@ -1435,9 +1637,11 @@ class Pipeline:
 
         **Once realtime, always realtime**: a broken subscription stream is reconnected by
         blockdb's `Subscribe` itself, and with no blocks it simply waits. **It never falls back to
-        filling blocks because it is behind** -- heights left behind are the user's to backfill
-        (settled design: the realtime phase only honours subscription events, processing them one
-        by one, and the holes in between are not its business).
+        the fill-blocks phase because it is behind.** Holes left behind are handled on the side by
+        `repair` (a _HoleRepair; None = none, as for an L1 target): every REPAIR_SCAN_S it looks
+        at `_height` below what realtime has finished, fills small holes one block at a time
+        whenever realtime leaves the pacer a free place, and points big ones at a bundle backfill.
+        A repair block that fails is retried at the next scan and never takes realtime down.
 
         True is returned in exactly one case: max_blocks was reached (used by tests). False means
         the subscription side ended for good (closed, or the reader thread raised), so the caller
@@ -1489,7 +1693,9 @@ class Pipeline:
             pacer = BlockPacer(None)   # no block interval -> one block at a time
         engine = _LoopThread.get()
         gate = SlotGate()
-        running = set()               # concurrent futures of the block tasks handed to the loop
+        running = {}                  # concurrent future -> height, the realtime block tasks handed to the loop
+        repairing = None              # the one repair block in flight, (future, height)
+        last_height = None            # the last realtime height handed over (realtime submits in order)
         # Unbounded on purpose: with a bounded queue, a pump thread stuck in put() could not be
         # shut down when the main thread leaves.
         # Realtime blocks arrive one at a time and cannot pile up.
@@ -1516,7 +1722,7 @@ class Pipeline:
             if wait and running:
                 concurrent.futures.wait(list(running))
             for fut in [f for f in running if f.done()]:
-                running.discard(fut)
+                running.pop(fut)
                 height, ok, code, msg, _written = fut.result()
                 if not ok:
                     raise BlockBackfillError(height, code, msg)
@@ -1528,6 +1734,9 @@ class Pipeline:
         try:
             while True:
                 _reap()
+                if repair is not None:
+                    repairing = self._repair_step(repair, repairing, running, last_height, pacer,
+                                                  engine, gate, trigger_sources, make_handler)
                 try:
                     block = inbox.get(timeout=REALTIME_POLL_S)
                 except queue.Empty:
@@ -1571,9 +1780,10 @@ class Pipeline:
                               flush=True)
                     continue
                 pacer.refresh_interval()   # cheap: only re-probes every INTERVAL_REFRESH_S
-                running.add(engine.spawn(_run_one_block_async(
+                running[engine.spawn(_run_one_block_async(
                     triple, trigger_sources, make_handler, DEFAULT_BLOCK_RETRY, None, gate,
-                    RETRY_BUDGET_S, pacer)))
+                    RETRY_BUDGET_S, pacer))] = triple["height"]
+                last_height = triple["height"]
                 n += 1
                 if tick.due():
                     print(f"[update][realtime] submitted up to height {triple['height']:,}"
@@ -1584,6 +1794,8 @@ class Pipeline:
         finally:
             for fut in running:   # only non-empty when leaving on an error: nothing is left half-owned
                 fut.cancel()
+            if repairing is not None:   # a repair block is simply found again by the next scan
+                repairing[0].cancel()
             # Closing the subscription goes through sub.close() (cancelling the gRPC stream across
             # threads); the generator must not be closed, because it is running in the pump thread
             # and closing it from the main thread hits "generator already executing".
@@ -1605,9 +1817,12 @@ class Pipeline:
            (the gap in between was written upstream as bundles, or upstream paused -- bundle writes
            deliberately emit no subscription events).
 
-        **Heights left behind are not update's business**: fill them the same way upstream did,
-        with one `pipe.backfill(...)`. If the realtime phase turned back to fill holes, it would
-        crawl block by block while missing new events and fall further behind.
+        **Heights left behind** (a dropped subscription event, an upstream that filled a range
+        late, a restart) are picked up on the side of realtime by a slow hole repair
+        (`_HoleRepair`): every REPAIR_SCAN_S it rescans `_height`, fills small holes one block at a
+        time whenever realtime leaves room, and asks for a `pipe.backfill(...)` for holes too big
+        for that. Realtime itself never stops to fill: crawling block by block while new events
+        pile up would only open new holes.
 
         `lookback` is how many blocks to replay before tailing live -- an overlap window that
         makes a restart idempotent rather than a way to catch up (writes are idempotent, so
@@ -1642,8 +1857,9 @@ class Pipeline:
         origin = self._origin_height()   # shared by the fill and realtime phases (`_start_height` is cached, so no extra RPCs)
         pacer = self._make_pacer()       # one for both phases: the block interval and task latency carry over
         self._catch_up(chain, trigger_sources, make_handler, pacer)   # filled once, at startup only
+        repair = _HoleRepair(self.target, chain, origin, self._upstream_names())   # kept across resubscribes
         while True:   # realtime forever after: resubscribe when the subscription side ends for good, never going back to filling
-            if self._subscribe_and_process(make_handler, lookback, origin=origin, pacer=pacer):
+            if self._subscribe_and_process(make_handler, lookback, origin=origin, pacer=pacer,
+                                           repair=repair):
                 return   # only max_blocks (tests) reaches this; in production realtime never "ends normally"
-            print("[update] resubscribing... (fill the heights left behind with pipe.backfill; the realtime phase does not look back)",
-                  flush=True)
+            print("[update] resubscribing...", flush=True)
