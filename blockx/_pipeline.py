@@ -346,7 +346,7 @@ def _start_height(table_name) -> int:
     return h
 
 
-def _fetch_block_triples(chain, start, end):
+def _fetch_block_triples(chain, start, end, *, wait_out_throttle=True):
     """scan `chain.block.<chain>` for the block triples in [start, end] (inclusive), ascending.
 
     Per-block catch-up submission needs `{id, height, timestamp}` triples; one scan fetches a small
@@ -367,7 +367,8 @@ def _fetch_block_triples(chain, start, end):
         f"WHERE block_height >= {int(start)} AND block_height <= {int(end)}"
     )
     rows = _retry_read(f"scan [{int(start):,}, {int(end):,}] of {table}",
-                       lambda: NormalTable(table).scan(sql))
+                       lambda: NormalTable(table).scan(sql),
+                       wait_out_throttle=wait_out_throttle)
     triples = [
         {
             "id": r.get("block_id"),
@@ -701,7 +702,7 @@ class _HoleRepair:
             lo, hi = self._ranges[0]
             top = min(hi, lo + BATCH - 1)
             try:
-                triples = _fetch_block_triples(self.chain, lo, top)
+                triples = _fetch_block_triples(self.chain, lo, top, wait_out_throttle=False)
             except Exception as e:  # noqa: BLE001 -- skip this round, the next scan finds it again
                 print(f"[update][repair] could not read chain.block.{self.chain} [{lo:,}, {top:,}] "
                       f"({type(e).__name__}: {e}); retrying next scan", flush=True)
@@ -1438,14 +1439,19 @@ class Pipeline:
         Sampled below the **highest** height `_height` records, not below the consensus height:
         a `chain.block` with an old hole has its consensus stuck at that hole (chain.block.monad:
         18,211,000 against a head past 107,000,000), and the block time back then says nothing
-        about the chain today."""
+        about the chain today.
+
+        Never waits out a rate limit: the realtime main thread re-probes from time to time, and a
+        throttled probe just keeps the previous interval (BlockPacer swallows the error) instead
+        of stalling realtime for minutes."""
         chain = self._chain()
-        covered = _covered_intervals(f"chain.block.{chain}")
+        covered = _covered_intervals(f"chain.block.{chain}", wait_out_throttle=False)
         top = covered[-1][1] if covered else 0
         if top <= 0:
             return None
         return block_interval_from_triples(
-            _fetch_block_triples(chain, max(0, top - INTERVAL_SAMPLE_BLOCKS), top))
+            _fetch_block_triples(chain, max(0, top - INTERVAL_SAMPLE_BLOCKS), top,
+                                 wait_out_throttle=False))
 
     def _make_pacer(self):
         """One BlockPacer per update run, shared by its fill-blocks and realtime phases."""
