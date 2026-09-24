@@ -56,8 +56,8 @@ CHAIN_BLOCK_WAIT_S = 60              # fill blocks: how long to wait for chain.b
 CHAIN_BLOCK_POLL_S = 2               # ... polling this often
 # Realtime phase: slow hole repair on the side (see _HoleRepair, docs/pipeline-plan.md §9)
 REPAIR_SCAN_S = 5 * 60               # how often the target's `_height` is rescanned for holes
-REPAIR_EVERY_BLOCKS = 10             # repair pace: one block per this many chain blocks (extra writes <= 1/10 of realtime's)
-REPAIR_FALLBACK_GAP_S = 60           # ... one block per minute while the block interval is unknown
+REPAIR_BLOCKS_PER_MIN = 20           # repair pace, the same on every chain: at most this many blocks a minute (one every 3s)
+REPAIR_FALLBACK_GAP_S = 60           # pause after an unexpected error in the repair thread
 REPAIR_FETCH = 50                    # chain.block triples fetched per read (a scan's worth at the slow pace, not a whole BATCH)
 REPAIR_SETTLE_S = 60                 # heights younger than this are not holes yet: `_height` registers ~20s after the write
 REPAIR_SETTLE_FALLBACK_BLOCKS = 100  # ... the same margin in blocks while the block interval is unknown
@@ -599,12 +599,13 @@ class _HoleRepair:
     REPAIR_SCAN_S this reads the target's `_height`, finds the heights never processed and fills
     them lowest first -- the lowest hole is the one pinning consensus.
 
-    **Slow by design**: one block every REPAIR_EVERY_BLOCKS block intervals (eth: one per 2
-    minutes, uni: one per 10s), one at a time, and only while realtime leaves the pacer a free
-    place. The extra writes are thus at most 1/REPAIR_EVERY_BLOCKS of what realtime itself
-    writes, on every chain. Big holes are filled the same slow way; one that would take longer
-    than REPAIR_MAX_S at that pace also gets a `pipe.backfill(...)` notice, quiet while it
-    shrinks (someone is backfilling) and repeated if it stops shrinking.
+    **Slow by design, one rule for every chain**: at most REPAIR_BLOCKS_PER_MIN blocks a minute
+    (one every 3s), one at a time -- a slower block only slows it further -- and only while
+    realtime leaves the pacer a free place. That is ~0.33 blocks/s of extra writes, an eighth of
+    what one serial pipeline measured without a single failure, and it only runs while there are
+    holes. Big holes are filled the same way; one that would take longer than REPAIR_MAX_S at
+    that pace (~600 blocks) also gets a `pipe.backfill(...)` notice, quiet while it shrinks
+    (someone is backfilling) and repeated if it stops shrinking.
 
     **Why a thread of its own**: every read it makes (`_height`, upstream consensus,
     `chain.block`) is blocking, and realtime's main thread must do nothing but hand blocks to the
@@ -636,9 +637,10 @@ class _HoleRepair:
 
     # ---- pace ----
     @staticmethod
-    def gap_s(interval_s) -> float:
-        """Seconds between two repair blocks: REPAIR_EVERY_BLOCKS block intervals."""
-        return REPAIR_EVERY_BLOCKS * interval_s if interval_s else REPAIR_FALLBACK_GAP_S
+    def gap_s(interval_s=None) -> float:
+        """Seconds between two repair blocks: a fixed REPAIR_BLOCKS_PER_MIN pace on every chain
+        (the block interval is accepted but deliberately not used -- one simple rule first)."""
+        return 60.0 / REPAIR_BLOCKS_PER_MIN
 
     def due(self) -> bool:
         return self._clock() - self._last_scan >= REPAIR_SCAN_S
@@ -1894,7 +1896,7 @@ class Pipeline:
         **Heights left behind** (a dropped subscription event, an upstream that filled a range
         late, a restart) are picked up on the side of realtime by a slow hole repair
         (`_HoleRepair`, on its own thread): every REPAIR_SCAN_S it rescans `_height` and fills
-        every hole lowest first at a tenth of the block rate, and asks for a `pipe.backfill(...)`
+        every hole lowest first at up to 20 blocks a minute, and asks for a `pipe.backfill(...)`
         for holes that would take long at that pace. Realtime itself never stops to fill:
         crawling block by block while new events pile up would only open new holes.
 
