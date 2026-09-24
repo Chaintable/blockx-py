@@ -52,6 +52,8 @@ REALTIME_POLL_S = 1                  # realtime phase: how often the main thread
 INTERVAL_SAMPLE_BLOCKS = 200         # how many recent chain.block heights the block-interval probe spans (see BlockPacer)
 BACKFILL_HINT_S = 30 * 60            # fill blocks: expected to take longer than this to catch up -> suggest a bundle backfill (and keep filling)
 BACKFILL_HINT_AFTER_S = 30           # ... judged only after this long, so the speed is measured rather than guessed
+CHAIN_BLOCK_WAIT_S = 60              # fill blocks: how long to wait for chain.block to show a height upstream already has
+CHAIN_BLOCK_POLL_S = 2               # ... polling this often
 # Realtime phase: slow hole repair on the side (see _HoleRepair, docs/pipeline-plan.md §9)
 REPAIR_SCAN_S = 5 * 60               # how often the target's `_height` is rescanned for holes
 REPAIR_SETTLE_S = 60                 # heights younger than this are not holes yet: `_height` registers ~20s after the write
@@ -376,6 +378,31 @@ def _fetch_block_triples(chain, start, end):
     ]
     triples.sort(key=lambda t: t["height"])  # scan forbids ORDER BY -> sort client-side
     return triples
+
+
+def _contiguous_triples(chain, start, end):
+    """The triples of `[start, end]` from `chain.block.<chain>`, cut at the first missing height,
+    so a batch never skips one. [] only if `start` itself is still missing after
+    CHAIN_BLOCK_WAIT_S.
+
+    Near the chain head `chain.block` can trail the source by a block: the source's consensus
+    already includes the newest height while a scan of `chain.block` does not return it yet.
+    Catch-up used to submit whatever came back and count the whole batch as done, which silently
+    left that newest height as a hole (seen on uni: the batch [59489932, 59489961] lost exactly
+    its top block). Now the batch stops short and the missing height is picked up next batch,
+    once chain.block has it.
+    """
+    deadline = time.monotonic() + CHAIN_BLOCK_WAIT_S
+    while True:
+        triples = _fetch_block_triples(chain, start, end)
+        got = []
+        for t in triples:
+            if t["height"] != start + len(got):
+                break
+            got.append(t)
+        if got or time.monotonic() >= deadline:
+            return got
+        time.sleep(CHAIN_BLOCK_POLL_S)
 
 
 def _consensus_height(table_name, *, wait_out_throttle=True) -> int:
@@ -1507,12 +1534,14 @@ class Pipeline:
                 cursor = lo - 1                  # holes are inclusive, so start filling at lo
                 while cursor < hi:
                     top = min(hi, cursor + BATCH)
-                    triples = _fetch_block_triples(chain, cursor + 1, top)
+                    triples = _contiguous_triples(chain, cursor + 1, top)
                     if not triples:
                         # chain.block should have no holes: empty = a broken scan or missing upstream blocks, do not stop silently
                         raise RuntimeError(
-                            f"catch-up: chain.block.{chain} has no blocks in [{cursor + 1}, {top}]"
-                            f" (source latest={latest}); a broken scan or missing upstream blocks")
+                            f"catch-up: chain.block.{chain} has no block at {cursor + 1} after "
+                            f"waiting {CHAIN_BLOCK_WAIT_S}s (source latest={latest}); a broken scan "
+                            f"or missing upstream blocks")
+                    top = triples[-1]["height"]   # only what chain.block already shows; the rest next batch
                     # budget_s: the same retry budget the realtime phase gets. Catch-up is not
                     # the "old heights, upstream long settled" phase it looks like -- a
                     # long-running update that restarts re-enters it right behind the chain
