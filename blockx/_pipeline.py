@@ -55,10 +55,10 @@ BACKFILL_HINT_AFTER_S = 30           # ... judged only after this long, so the s
 CHAIN_BLOCK_WAIT_S = 60              # fill blocks: how long to wait for chain.block to show a height upstream already has
 CHAIN_BLOCK_POLL_S = 2               # ... polling this often
 # Realtime phase: slow hole repair on the side (see _HoleRepair, docs/pipeline-plan.md §9)
-REPAIR_SCAN_S = 5 * 60               # how often the target's `_height` is rescanned for holes
-REPAIR_BLOCKS_PER_MIN = 20           # repair pace, the same on every chain: at most this many blocks a minute (one every 3s)
+REPAIR_SCAN_S = 60                   # how often the target's `_height` is rescanned for holes
+REPAIR_BLOCKS_PER_SCAN = 20          # at most this many blocks filled per scan, spread evenly over it (one every 3s), on every chain
 REPAIR_FALLBACK_GAP_S = 60           # pause after an unexpected error in the repair thread
-REPAIR_FETCH = 50                    # chain.block triples fetched per read (a scan's worth at the slow pace, not a whole BATCH)
+REPAIR_FETCH = REPAIR_BLOCKS_PER_SCAN  # chain.block triples fetched per read: one scan's worth, not a whole BATCH
 REPAIR_SETTLE_S = 60                 # heights younger than this are not holes yet: `_height` registers ~20s after the write
 REPAIR_SETTLE_FALLBACK_BLOCKS = 100  # ... the same margin in blocks while the block interval is unknown
 REPAIR_MAX_S = 30 * 60               # a hole taking longer than this at the repair pace also gets a pipe.backfill notice
@@ -599,13 +599,13 @@ class _HoleRepair:
     REPAIR_SCAN_S this reads the target's `_height`, finds the heights never processed and fills
     them lowest first -- the lowest hole is the one pinning consensus.
 
-    **Slow by design, one rule for every chain**: at most REPAIR_BLOCKS_PER_MIN blocks a minute
-    (one every 3s), one at a time -- a slower block only slows it further -- and only while
-    realtime leaves the pacer a free place. That is ~0.33 blocks/s of extra writes, an eighth of
+    **Slow by design, one rule for every chain**: a scan every minute, at most
+    REPAIR_BLOCKS_PER_SCAN (20) blocks filled per scan, spread one every 3s, one at a time -- a
+    slower block only slows it further -- and only while realtime leaves the pacer a free place. That is ~0.33 blocks/s of extra writes, an eighth of
     what one serial pipeline measured without a single failure, and it only runs while there are
     holes. Big holes are filled the same way; one that would take longer than REPAIR_MAX_S at
     that pace (~600 blocks) also gets a `pipe.backfill(...)` notice, quiet while it shrinks
-    (someone is backfilling) and repeated if it stops shrinking.
+    (being filled here or by a backfill) and repeated if it stops shrinking.
 
     **Why a thread of its own**: every read it makes (`_height`, upstream consensus,
     `chain.block`) is blocking, and realtime's main thread must do nothing but hand blocks to the
@@ -631,6 +631,7 @@ class _HoleRepair:
         self._big_blocks = None            # big-hole block count at the last notice/scan
         self._big_quiet = 0                # scans since the big holes last shrank or were announced
         self._announced = 0                # hole blocks at the last "filling ..." line (only new holes are announced)
+        self._budget = 0                   # blocks still allowed before the next scan
         self.filled = 0
         self._stop = threading.Event()
         self._thread = None
@@ -638,9 +639,10 @@ class _HoleRepair:
     # ---- pace ----
     @staticmethod
     def gap_s(interval_s=None) -> float:
-        """Seconds between two repair blocks: a fixed REPAIR_BLOCKS_PER_MIN pace on every chain
-        (the block interval is accepted but deliberately not used -- one simple rule first)."""
-        return 60.0 / REPAIR_BLOCKS_PER_MIN
+        """Seconds between two repair blocks: one scan's budget spread evenly over the scan
+        interval (60s / 20 = 3s), the same on every chain (the block interval is accepted but
+        deliberately not used -- one simple rule first)."""
+        return REPAIR_SCAN_S / REPAIR_BLOCKS_PER_SCAN
 
     def due(self) -> bool:
         return self._clock() - self._last_scan >= REPAIR_SCAN_S
@@ -678,7 +680,7 @@ class _HoleRepair:
         if triple is None:
             # nothing to fill (or realtime is using every place): look again at the next pace
             # step, or at the next scan when there is nothing queued at all
-            idle = gap if (self._ranges or self._buffer) else max(
+            idle = gap if ((self._ranges or self._buffer) and self._budget > 0) else max(
                 1.0, REPAIR_SCAN_S - (self._clock() - self._last_scan))
             self._stop.wait(idle)
             return
@@ -721,6 +723,7 @@ class _HoleRepair:
         # heights already given up on stay out of the queue (and are not announced again)
         self._ranges = [r for lo, hi in holes for r in self._without_given_up(lo, hi)]
         self._buffer = []
+        self._budget = REPAIR_BLOCKS_PER_SCAN
         todo = sum(hi - lo + 1 for lo, hi in self._ranges)
         if todo > self._announced:      # only new holes are worth a line; shrinking is progress
             head = ", ".join(f"[{lo:,}, {hi:,}]" for lo, hi in self._ranges[:3])
@@ -769,7 +772,10 @@ class _HoleRepair:
 
     # ---- feeding blocks ----
     def next_triple(self):
-        """The next block to repair, or None when there is nothing (left) to do this round."""
+        """The next block to repair, or None when there is nothing (left) to do this round or
+        this scan's REPAIR_BLOCKS_PER_SCAN are used up."""
+        if self._budget <= 0:
+            return None
         while not self._buffer and self._ranges:
             lo, hi = self._ranges[0]
             top = min(hi, lo + REPAIR_FETCH - 1)
@@ -790,7 +796,10 @@ class _HoleRepair:
             self._ranges[0] = (top + 1, hi)
             if top >= hi:
                 self._ranges.pop(0)
-        return self._buffer.pop(0) if self._buffer else None
+        if not self._buffer:
+            return None
+        self._budget -= 1
+        return self._buffer.pop(0)
 
     def on_result(self, height, ok, code, msg):
         if ok:
@@ -1896,7 +1905,7 @@ class Pipeline:
         **Heights left behind** (a dropped subscription event, an upstream that filled a range
         late, a restart) are picked up on the side of realtime by a slow hole repair
         (`_HoleRepair`, on its own thread): every REPAIR_SCAN_S it rescans `_height` and fills
-        every hole lowest first at up to 20 blocks a minute, and asks for a `pipe.backfill(...)`
+        every hole lowest first, at most 20 blocks per one-minute scan, and asks for a `pipe.backfill(...)`
         for holes that would take long at that pace. Realtime itself never stops to fill:
         crawling block by block while new events pile up would only open new holes.
 
