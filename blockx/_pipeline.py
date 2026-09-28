@@ -11,6 +11,7 @@ queries meta, all of which need blockdb-py, but `import blockx` must not hard-de
 """
 
 import concurrent.futures
+import heapq
 import math
 import os
 import queue
@@ -49,6 +50,9 @@ DEFAULT_LOOKBACK = 100               # update()'s default, and the overlap windo
 PROGRESS_INTERVAL_S = 5              # update progress print interval (seconds): too dense floods, too sparse looks dead
 IDLE_CHECK_S = 3 * 60                # realtime phase: self-check after this long without a block (who are we waiting on / did we miss one)
 REALTIME_POLL_S = 1                  # realtime phase: how often the main thread looks at finished block tasks while no block arrives
+REALTIME_BACKLOG_MAX = 1000          # realtime: events kept in memory; beyond this only the bare height is kept (see _Deferred)
+REALTIME_BOOST_BACKLOG = 100         # realtime: a backlog above this runs at the pacer's ceiling (BlockPacer.set_boost)
+REALTIME_DEFER_SPAN = 300            # realtime: deferred heights resolved per chain.block read span at most this many heights
 INTERVAL_SAMPLE_BLOCKS = 200         # how many recent chain.block heights the block-interval probe spans (see BlockPacer)
 BACKFILL_HINT_S = 30 * 60            # fill blocks: expected to take longer than this to catch up -> suggest a bundle backfill (and keep filling)
 BACKFILL_HINT_AFTER_S = 30           # ... judged only after this long, so the speed is measured rather than guessed
@@ -56,7 +60,7 @@ CHAIN_BLOCK_WAIT_S = 60              # fill blocks: how long to wait for chain.b
 CHAIN_BLOCK_POLL_S = 2               # ... polling this often
 # Realtime phase: slow hole repair on the side (see _HoleRepair, docs/pipeline-plan.md §9)
 REPAIR_SCAN_S = 60                   # how often the target's `_height` is rescanned for holes
-REPAIR_BLOCKS_PER_SCAN = 20          # at most this many blocks filled per scan, spread evenly over it (one every 3s), on every chain
+REPAIR_BLOCKS_PER_SCAN = 60          # at most this many blocks filled per scan, spread evenly over it (one every 1s), on every chain
 REPAIR_FALLBACK_GAP_S = 60           # pause after an unexpected error in the repair thread
 REPAIR_FETCH = REPAIR_BLOCKS_PER_SCAN  # chain.block triples fetched per read: one scan's worth, not a whole BATCH
 REPAIR_SETTLE_S = 60                 # heights younger than this are not holes yet: `_height` registers ~20s after the write
@@ -590,6 +594,52 @@ def _split_bundle_range(start, end):
     return (first_full, last_full), block_ranges
 
 
+class _Deferred:
+    """Heights realtime was told about but has not handed over yet, kept as bare ints once the
+    in-memory event queue already holds REALTIME_BACKLOG_MAX events.
+
+    An upstream writing a long range block by block emits one event per block, far faster than
+    the chain itself (hood: ~100 a second against 10); keeping every event object, or handing
+    every one to the event loop, is what drove memory up and a whole core busy. A height costs
+    a few bytes here; its `{id, height, timestamp}` is read back from `chain.block` when a place
+    frees up, lowest first. Thread-safe (the subscription thread adds, the main thread takes) and
+    owned by `update`, so nothing is lost across resubscribes.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._heap = []
+        self._set = set()
+
+    def __len__(self):
+        with self._lock:
+            return len(self._set)
+
+    def add(self, height):
+        with self._lock:
+            if height not in self._set:
+                self._set.add(height)
+                heapq.heappush(self._heap, height)
+
+    def lowest(self):
+        with self._lock:
+            return self._heap[0] if self._heap else None
+
+    def take(self, n, span):
+        """Up to `n` lowest heights, all within `span` of the lowest (one chain.block read)."""
+        out = []
+        with self._lock:
+            while self._heap and len(out) < n and (not out or self._heap[0] - out[0] < span):
+                h = heapq.heappop(self._heap)
+                self._set.discard(h)
+                out.append(h)
+        return out
+
+    def put_back(self, heights):
+        for h in heights:
+            self.add(h)
+
+
 class _HoleRepair:
     """The realtime phase's slow hole repair, on a background thread of its own (see
     docs/pipeline-plan.md §9).
@@ -600,13 +650,14 @@ class _HoleRepair:
     REPAIR_SCAN_S this reads the target's `_height`, finds the heights never processed and fills
     them lowest first -- the lowest hole is the one pinning consensus.
 
-    **Slow by design, one rule for every chain**: a scan every minute, at most
-    REPAIR_BLOCKS_PER_SCAN (20) blocks filled per scan, spread one every 3s, one at a time -- a
-    slower block only slows it further -- and only while realtime leaves the pacer a free place. That is ~0.33 blocks/s of extra writes, an eighth of
-    what one serial pipeline measured without a single failure, and it only runs while there are
-    holes. Big holes are filled the same way; one that would take longer than REPAIR_MAX_S at
-    that pace (~600 blocks) also gets a `pipe.backfill(...)` notice, quiet while it shrinks
-    (being filled here or by a backfill) and repeated if it stops shrinking.
+    **One rule for every chain**: a scan every minute, at most REPAIR_BLOCKS_PER_SCAN (60) blocks
+    filled per scan, spread one every 1s, one at a time -- a slower block only slows it further --
+    and only while realtime leaves the pacer a free place. That is at most 1 block/s of extra
+    writes, well under what one serial pipeline measured without a single failure (2.6/s), and it
+    only runs while there are holes. Big holes are filled the same way; one that would take
+    longer than REPAIR_MAX_S at that pace (~1,800 blocks) also gets a `pipe.backfill(...)`
+    notice, quiet while it shrinks (being filled here or by a backfill) and repeated if it stops
+    shrinking.
 
     **Why a thread of its own**: every read it makes (`_height`, upstream consensus,
     `chain.block`) is blocking, and realtime's main thread must do nothing but hand blocks to the
@@ -650,7 +701,7 @@ class _HoleRepair:
     @staticmethod
     def gap_s(interval_s=None) -> float:
         """Seconds between two repair blocks: one scan's budget spread evenly over the scan
-        interval (60s / 20 = 3s), the same on every chain (the block interval is accepted but
+        interval (60s / 60 = 1s), the same on every chain (the block interval is accepted but
         deliberately not used -- one simple rule first)."""
         return REPAIR_SCAN_S / REPAIR_BLOCKS_PER_SCAN
 
@@ -1705,6 +1756,24 @@ class Pipeline:
         """
         return sub.listen()
 
+    def _deferred_triples(self, deferred, n, origin):
+        """Resolve up to `n` deferred heights (lowest first) into triples from `chain.block`.
+        Heights `chain.block` does not show yet, or a failed read, go back to `deferred`."""
+        heights = [h for h in deferred.take(max(1, n), REALTIME_DEFER_SPAN)
+                   if not origin or h >= origin]
+        if not heights:
+            return []
+        try:
+            got = {t["height"]: t for t in _fetch_block_triples(
+                self._chain(), heights[0], heights[-1], wait_out_throttle=False)}
+        except Exception as e:  # noqa: BLE001 -- keep them, try again on the next turn
+            print(f"[update][realtime] could not read chain.block for {len(heights):,} deferred "
+                  f"heights from {heights[0]:,} ({type(e).__name__}: {e}); retrying", flush=True)
+            deferred.put_back(heights)
+            return []
+        deferred.put_back([h for h in heights if h not in got])
+        return [got[h] for h in heights if h in got]
+
     def _idle_status(self, idle_s):
         """Print a "who are we waiting on" line when the realtime phase has had nothing to process
         for a while. **It only logs, it takes no action.**
@@ -1734,7 +1803,7 @@ class Pipeline:
               f"waiting for the next subscription event). Upstream consensus heights: {parts}", flush=True)
 
     def _subscribe_and_process(self, make_handler, lookback, *, max_blocks=None, origin=0,
-                               pacer=None, repair=None):
+                               pacer=None, repair=None, deferred=None):
         """Open the subscription (replaying `lookback` blocks first) and submit one block task per
         block that arrives.
 
@@ -1765,8 +1834,15 @@ class Pipeline:
         **How many blocks run at once** is `pacer`'s call (a BlockPacer; None = one at a time):
         one on a slow chain, where a block takes far less than the block interval, and about
         twice the block rate on a fast one, where running them one after another would fall
-        further behind forever. The main thread hands each block to the event loop and moves on;
-        the tasks may finish out of order, which `_height` does not mind. A block that still fails
+        further behind forever. The main thread hands a block to the event loop only while
+        fewer than the pacer's limit are running, so there are never more than a handful of block
+        coroutines alive; the tasks may finish out of order, which `_height` does not mind.
+
+        **Backlog**: an upstream writing a range block by block can emit events far faster than
+        the chain produces blocks. Beyond REALTIME_BACKLOG_MAX queued events the subscription
+        thread keeps only the height (`deferred`, a _Deferred owned by the caller so it survives
+        resubscribes); the main thread resolves those from `chain.block`, lowest first, whenever
+        the queue is empty. While there is a backlog the pacer runs at its ceiling. A block that still fails
         after RETRY_BUDGET_S raises BlockBackfillError exactly as before (the caller dies and the
         restart's catch-up fills that height); the others still running are cancelled with it.
         """
@@ -1803,10 +1879,12 @@ class Pipeline:
         engine = _LoopThread.get()
         gate = SlotGate()
         running = {}                  # concurrent future -> height, the realtime block tasks handed to the loop
-        last_height = None            # the last realtime height handed over (realtime submits in order)
+        last_height = None            # the last realtime height handed over from the queue
+        if deferred is None:
+            deferred = _Deferred()
         # Unbounded on purpose: with a bounded queue, a pump thread stuck in put() could not be
-        # shut down when the main thread leaves.
-        # Realtime blocks arrive one at a time and cannot pile up.
+        # shut down when the main thread leaves. It does not grow past REALTIME_BACKLOG_MAX
+        # anyway: beyond that the pump keeps only heights (see _Deferred).
         inbox = queue.Queue()
         pump_error = []
 
@@ -1815,7 +1893,10 @@ class Pipeline:
             this thread."""
             try:
                 for blk in self._blocks(sub):
-                    inbox.put(blk)
+                    if inbox.qsize() >= REALTIME_BACKLOG_MAX:
+                        deferred.add(blk.block_height)
+                    else:
+                        inbox.put(blk)
             except BaseException as e:   # noqa: BLE001 -- report it on the main thread, do not die in here
                 pump_error.append(e)
             finally:
@@ -1839,20 +1920,68 @@ class Pipeline:
         skipped = 0          # blocks dropped for being below the start height
         tick = _Ticker()
         last_block = time.monotonic()    # for the idle self-check
+
+        def _submit(triple):
+            """Hand one block to the event loop; True once max_blocks (tests) is reached."""
+            nonlocal n
+            pacer.refresh_interval()   # cheap: only re-probes every INTERVAL_REFRESH_S
+            running[engine.spawn(_run_one_block_async(
+                triple, trigger_sources, make_handler, DEFAULT_BLOCK_RETRY, None, gate,
+                RETRY_BUDGET_S, pacer))] = triple["height"]
+            n += 1
+            if tick.due():
+                backlog = inbox.qsize() + len(deferred)
+                more = (f"; backlog {inbox.qsize():,} queued + {len(deferred):,} deferred"
+                        if backlog else "")
+                print(f"[update][realtime] submitted up to height {triple['height']:,}"
+                      f" ({n:,} blocks in this realtime run; {pacer.describe()}{more})", flush=True)
+            return max_blocks is not None and n >= max_blocks
+
         try:
             while True:
                 _reap()
-                if repair is not None and (running or last_height is not None):
-                    # the lowest height realtime has not finished: in flight, or the next it gets
-                    repair.frontier = min(running.values()) if running else last_height + 1
-                try:
-                    block = inbox.get(timeout=REALTIME_POLL_S)
-                except queue.Empty:
-                    idle = time.monotonic() - last_block
-                    if idle >= IDLE_CHECK_S and not running:
-                        self._idle_status(idle)   # prints one status line, takes no action
-                        last_block = time.monotonic()
+                pacer.set_boost(inbox.qsize() + len(deferred) > REALTIME_BOOST_BACKLOG)
+                if repair is not None:
+                    # the lowest height realtime has not finished: in flight, deferred, or the next
+                    # it gets from the queue
+                    unfinished = list(running.values())
+                    low = deferred.lowest()
+                    if low is not None:
+                        unfinished.append(low)
+                    if last_height is not None:
+                        unfinished.append(last_height + 1)
+                    if unfinished:
+                        repair.frontier = min(unfinished)
+                if len(running) >= pacer.limit:
+                    # every place is taken: wait for one to free up instead of queueing more
+                    # coroutines behind the pacer (that is what burned a core on hood)
+                    concurrent.futures.wait(list(running), timeout=REALTIME_POLL_S,
+                                            return_when=concurrent.futures.FIRST_COMPLETED)
                     continue
+                try:
+                    block = inbox.get_nowait()
+                except queue.Empty:
+                    block = None
+                if block is None and len(deferred):
+                    triples = self._deferred_triples(deferred, pacer.limit - len(running), origin)
+                    if triples:
+                        last_block = time.monotonic()
+                        for triple in triples:
+                            if _submit(triple):
+                                _reap(wait=True)
+                                return True
+                        continue
+                    # nothing resolvable right now (chain.block not showing them yet, or the read
+                    # failed): wait on the queue below rather than spin on chain.block
+                if block is None:
+                    try:
+                        block = inbox.get(timeout=REALTIME_POLL_S)
+                    except queue.Empty:
+                        idle = time.monotonic() - last_block
+                        if idle >= IDLE_CHECK_S and not running and not len(deferred):
+                            self._idle_status(idle)   # prints one status line, takes no action
+                            last_block = time.monotonic()
+                        continue
                 last_block = time.monotonic()
                 if block is _STREAM_END:
                     _reap(wait=True)   # let what was already handed over finish (or raise) first
@@ -1887,16 +2016,8 @@ class Pipeline:
                               f"{skipped:,} blocks skipped so far",
                               flush=True)
                     continue
-                pacer.refresh_interval()   # cheap: only re-probes every INTERVAL_REFRESH_S
-                running[engine.spawn(_run_one_block_async(
-                    triple, trigger_sources, make_handler, DEFAULT_BLOCK_RETRY, None, gate,
-                    RETRY_BUDGET_S, pacer))] = triple["height"]
                 last_height = triple["height"]
-                n += 1
-                if tick.due():
-                    print(f"[update][realtime] submitted up to height {triple['height']:,}"
-                          f" ({n:,} blocks in this realtime run; {pacer.describe()})", flush=True)
-                if max_blocks is not None and n >= max_blocks:
+                if _submit(triple):
                     _reap(wait=True)
                     return True
         finally:
@@ -1926,7 +2047,7 @@ class Pipeline:
         **Heights left behind** (a dropped subscription event, an upstream that filled a range
         late, a restart) are picked up on the side of realtime by a slow hole repair
         (`_HoleRepair`, on its own thread): every REPAIR_SCAN_S it rescans `_height` and fills
-        every hole lowest first, at most 20 blocks per one-minute scan, and asks for a `pipe.backfill(...)`
+        every hole lowest first, at most 60 blocks per one-minute scan, and asks for a `pipe.backfill(...)`
         for holes that would take long at that pace. Realtime itself never stops to fill:
         crawling block by block while new events pile up would only open new holes.
 
@@ -1953,8 +2074,10 @@ class Pipeline:
             _print_submit_caveat(self.target)
             print("=" * 56, flush=True)
             pacer = self._make_pacer()
+            deferred = _Deferred()     # kept across resubscribes
             while True:   # L1: a long-running subscription; resubscribe when the subscription side ends for good (no heights, so no holes to fill)
-                if self._subscribe_and_process(make_handler, lookback, pacer=pacer):
+                if self._subscribe_and_process(make_handler, lookback, pacer=pacer,
+                                               deferred=deferred):
                     return   # only max_blocks (tests) reaches this
                 print("[update] resubscribing...", flush=True)
 
@@ -1965,10 +2088,11 @@ class Pipeline:
         self._catch_up(chain, trigger_sources, make_handler, pacer)   # filled once, at startup only
         repair = _HoleRepair(self.target, chain, origin, self._upstream_names())   # kept across resubscribes
         repair.start(pacer, trigger_sources, make_handler)
+        deferred = _Deferred()           # kept across resubscribes: nothing queued is lost
         try:
             while True:   # realtime forever after: resubscribe when the subscription side ends for good, never going back to filling
                 if self._subscribe_and_process(make_handler, lookback, origin=origin, pacer=pacer,
-                                               repair=repair):
+                                               repair=repair, deferred=deferred):
                     return   # only max_blocks (tests) reaches this; in production realtime never "ends normally"
                 print("[update] resubscribing...", flush=True)
         finally:

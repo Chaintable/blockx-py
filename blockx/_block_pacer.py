@@ -17,6 +17,11 @@ chain:
   - **MAX_CONCURRENCY = 8** to start with: measured throughput grows about linearly up to 16 and
     the per-task latency starts climbing from there (2026-09-23, dev token_transfer.eth).
 
+**Backlog boost**: the formula sizes for the chain's own block rate, but realtime can be handed
+far more than that -- an upstream writing a long range block by block emits an event per block
+(hood: ~100 a second against 10 a second of chain). While the caller reports a backlog
+(`set_boost(True)`), the limit jumps straight to the ceiling instead of waiting for the formula.
+
 **Backpressure** on top of the formula: a block task that failed because blockdb's write queue is
 full halves the ceiling (never below 1); every quiet minute afterwards gives one back, up to the
 formula's value again. The write-queue quota is per table and shared by every writer, so a
@@ -125,6 +130,7 @@ class BlockPacer:
         self._pressure_at = None        # last time a write-queue failure halved the ceiling
         self._recovered_at = None       # last time the ceiling was raised back by one
 
+        self._boost = False             # the caller has a backlog: run at the ceiling (see set_boost)
         self._in_flight = 0
         self._cond = None               # asyncio.Condition, created on the loop that first uses it
 
@@ -133,7 +139,17 @@ class BlockPacer:
     def limit(self) -> int:
         """How many tasks may be in flight right now."""
         with self._lock:
-            return max(1, min(self._target, self._ceiling))
+            return self._limit_locked()
+
+    def _limit_locked(self) -> int:
+        want = self._max if self._boost else self._target
+        return max(1, min(want, self._ceiling))
+
+    def set_boost(self, on: bool):
+        """Report whether the caller has a backlog: while it does, run at the ceiling (still
+        under backpressure), since the chain's block rate says nothing about how much is queued."""
+        with self._lock:
+            self._boost = bool(on)
 
     def refresh_interval(self, *, force=False):
         """Re-probe the block interval if it is stale (or `force`). Call it from the owner's thread
@@ -165,7 +181,7 @@ class BlockPacer:
                                   LATENCY_ALPHA * latency_s + (1 - LATENCY_ALPHA) * self.latency_s)
             if not ok and is_write_queue_full(message):
                 if self._pressure_at is None or now - self._pressure_at >= PRESSURE_COOLDOWN_S:
-                    current = max(1, min(self._target, self._ceiling))
+                    current = self._limit_locked()
                     self._ceiling = max(1, current // 2)
                     self._pressure_at = now
                     self._recovered_at = now
@@ -190,8 +206,8 @@ class BlockPacer:
     def describe(self) -> str:
         """One line for progress output: the limit and what it was derived from."""
         with self._lock:
-            limit = max(1, min(self._target, self._ceiling))
-            parts = [f"{limit} in flight (max {self._max})"]
+            limit = self._limit_locked()
+            parts = [f"{limit} in flight (max {self._max}{', backlog boost' if self._boost else ''})"]
             if self.interval_s:
                 parts.append(f"a block every {self.interval_s:.2f}s")
             if self.latency_s is not None:
