@@ -62,7 +62,8 @@ REPAIR_FETCH = REPAIR_BLOCKS_PER_SCAN  # chain.block triples fetched per read: o
 REPAIR_SETTLE_S = 60                 # heights younger than this are not holes yet: `_height` registers ~20s after the write
 REPAIR_SETTLE_FALLBACK_BLOCKS = 100  # ... the same margin in blocks while the block interval is unknown
 REPAIR_MAX_S = 30 * 60               # a hole taking longer than this at the repair pace also gets a pipe.backfill notice
-REPAIR_GIVE_UP_SCANS = 3             # a height that failed this many scans in a row is reported and no longer retried
+REPAIR_SLOW_AFTER_SCANS = 3          # a height that failed this many scans in a row is reported and retried less often...
+REPAIR_SLOW_RETRY_S = 5 * 60         # ... once every this many seconds, forever: repair never gives a height up
 REPAIR_RENOTICE_SCANS = 3            # the big-hole notice repeats after this many scans without the holes shrinking
 REALTIME_RESTART_WAIT_S = 10         # how long to wait before resubscribing after the realtime phase died (avoid spinning)
 PUMP_JOIN_S = 10                     # ceiling on waiting for the block-reader thread to wind down when leaving realtime
@@ -613,6 +614,15 @@ class _HoleRepair:
     publishes (the lowest height it has not finished) so repair never touches what realtime is
     still working on. Anything going wrong in here is logged and retried later; it never reaches
     realtime.
+
+    **It never gives a height up.** Realtime running proves the function and the pipeline work,
+    so a height that keeps failing points at something else (blockdb briefly unable to read it,
+    an upstream still missing the block) -- and whatever it is, a hole pins consensus for good.
+    After REPAIR_SLOW_AFTER_SCANS failed scans in a row a height is retried only every
+    REPAIR_SLOW_RETRY_S instead of every scan, with a ⚠ line on each failure so a person can look,
+    until it goes through. (Seen on avax, 2026-09-27: blockdb returned "Region is unavailable"
+    for one block for ~50 minutes; the old give-up-after-3 rule left it a hole long after blockdb
+    had recovered.)
     """
 
     def __init__(self, target, chain, origin, upstream_names, clock=time.monotonic):
@@ -627,7 +637,7 @@ class _HoleRepair:
         self._buffer = []                  # triples fetched for the front of _ranges
         self._failed = {}                  # height -> (scans failed in a row, code, msg)
         self._failed_this_scan = set()     # skipped until the next scan
-        self._given_up = set()             # reported as unfillable, never retried
+        self._slow = {}                    # height -> clock time of its next retry (failed REPAIR_SLOW_AFTER_SCANS scans in a row)
         self._big_blocks = None            # big-hole block count at the last notice/scan
         self._big_quiet = 0                # scans since the big holes last shrank or were announced
         self._announced = 0                # hole blocks at the last "filling ..." line (only new holes are announced)
@@ -720,8 +730,8 @@ class _HoleRepair:
                   flush=True)
             return
 
-        # heights already given up on stay out of the queue (and are not announced again)
-        self._ranges = [r for lo, hi in holes for r in self._without_given_up(lo, hi)]
+        # heights on the slow schedule stay out of the queue until their retry is due
+        self._ranges = [r for lo, hi in holes for r in self._without_waiting(lo, hi)]
         self._buffer = []
         self._budget = REPAIR_BLOCKS_PER_SCAN
         todo = sum(hi - lo + 1 for lo, hi in self._ranges)
@@ -734,9 +744,15 @@ class _HoleRepair:
         big = [(lo, hi) for lo, hi in self._ranges if (hi - lo + 1) * gap_s > REPAIR_MAX_S]
         self._notice_big(big, gap_s)
 
-    def _without_given_up(self, lo, hi):
+    def _waiting(self):
+        """Heights on the slow schedule whose next retry is not due yet."""
+        now = self._clock()
+        return {h for h, due in self._slow.items() if due > now}
+
+    def _without_waiting(self, lo, hi):
         cur = lo
-        for h in sorted(x for x in self._given_up if lo <= x <= hi):
+        waiting = self._waiting()
+        for h in sorted(x for x in waiting if lo <= x <= hi):
             if h > cur:
                 yield (cur, h - 1)
             cur = h + 1
@@ -787,12 +803,14 @@ class _HoleRepair:
                 self._ranges = []
                 return None
             found = {t["height"] for t in triples}
+            skip = self._waiting() | self._failed_this_scan
             for h in range(lo, top + 1):
-                if h not in found and h not in self._given_up:
-                    self._give_up(h, "NO_BLOCK", "", has_block=False)
-            self._buffer = [t for t in triples
-                            if t["height"] not in self._given_up
-                            and t["height"] not in self._failed_this_scan]
+                if h not in found and h not in skip:
+                    self._record_failure(
+                        h, "NO_BLOCK", f"chain.block.{self.chain} has no block at this height "
+                        f"although upstream reports it processed -- upstream is missing data there, "
+                        f"or it is a reorg orphan")
+            self._buffer = [t for t in triples if t["height"] not in skip]
             self._ranges[0] = (top + 1, hi)
             if top >= hi:
                 self._ranges.pop(0)
@@ -804,33 +822,36 @@ class _HoleRepair:
     def on_result(self, height, ok, code, msg):
         if ok:
             self.filled += 1
-            self._failed.pop(height, None)
-            if not self._ranges and not self._buffer:
+            failed = self._failed.pop(height, None)
+            if self._slow.pop(height, None) is not None:
+                print(f"[update][repair] height {height:,} finally filled after "
+                      f"{failed[0] + 1 if failed else '?'} attempts", flush=True)
+            if not self._ranges and not self._buffer and not self._failed:
                 print(f"[update][repair] all known holes filled ({self.filled:,} blocks repaired "
                       f"so far this run)", flush=True)
             return
+        self._record_failure(height, code, msg)
+
+    def _record_failure(self, height, code, msg):
+        """Count a failed scan for a height; from REPAIR_SLOW_AFTER_SCANS on, put it on the slow
+        schedule (retried every REPAIR_SLOW_RETRY_S, forever) and say so on every failure."""
         self._failed_this_scan.add(height)
         n = self._failed.get(height, (0,))[0] + 1
         self._failed[height] = (n, code, msg)
-        if n >= REPAIR_GIVE_UP_SCANS:
-            self._give_up(height, code, msg, has_block=True)
-
-    def _give_up(self, height, code, msg, *, has_block):
-        """Stop retrying a height and say why, so a person can look at it."""
-        self._given_up.add(height)
-        self._failed.pop(height, None)
-        if not has_block:
-            why = (f"chain.block.{self.chain} has no block at that height although upstream "
-                   f"reports it processed -- upstream is missing data there, or it is a reorg "
-                   f"orphan")
+        if n < REPAIR_SLOW_AFTER_SCANS:
+            return
+        self._slow[height] = self._clock() + REPAIR_SLOW_RETRY_S
+        detail = f": {msg}" if msg else ""
+        every = _fmt_duration(REPAIR_SLOW_RETRY_S)
+        if n == REPAIR_SLOW_AFTER_SCANS:
+            print(f"[update][repair] ⚠ height {height:,} failed {n} scans in a row ({code}{detail}). "
+                  f"It stays a hole in {self.target} (and pins its consensus height) until it goes "
+                  f"through; retrying it every {every} from now on. Realtime running means the "
+                  f"function itself works, so look at what this block reads (blockdb, upstream).",
+                  flush=True)
         else:
-            detail = f": {msg}" if msg else ""
-            why = (f"it failed {REPAIR_GIVE_UP_SCANS} scans in a row ({code}{detail}); "
-                   f"chain.block.{self.chain} does have the block, so look at the function or at "
-                   f"what it reads there")
-        print(f"[update][repair] ⚠ giving up on height {height:,}: {why}. It stays a hole in "
-              f"{self.target} (and pins its consensus height) until someone fills it.",
-              flush=True)
+            print(f"[update][repair] ⚠ height {height:,} still failing after {n} attempts "
+                  f"({code}{detail}); next retry in {every}", flush=True)
 
 
 class _Ticker:
