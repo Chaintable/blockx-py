@@ -86,10 +86,12 @@ READ_RETRY = 3                       # attempts beyond the first
 READ_RETRY_BASE_S = 1                # backoff base, doubling each time: 1s -> 2s -> 4s (7s extra at worst)
 # Being rate-limited is not a blip and gets its own, far more patient policy (see `_retry_read`):
 # it is an allowance that refills on a schedule of its own, so the only question is how long to
-# wait. Minutes, therefore -- sized like blockdb-py's write-queue backpressure, and for the same
-# reason: the caller here is a long-running pipeline, for which waiting out a rate window is always
-# cheaper than dying and starting its catch-up over.
-READ_THROTTLE_WAIT_S = float(os.environ.get("BLOCKX_READ_THROTTLE_WAIT_S", "600"))  # 0 = wait forever
+# wait. By default, for as long as it takes, like reserve's queueing: the caller here is a
+# long-running pipeline, for which waiting out a rate window is always cheaper than dying and
+# starting over, and the "still waiting" line every minute keeps the wait visible. (It used to give
+# up after 600s; prod 2026-09-28, instance 01a0e740 finished all 1560 bundles of a backfill, then
+# sat 10 minutes in a blockdb_scan window that had not refilled and died on a one-block scan.)
+READ_THROTTLE_WAIT_S = float(os.environ.get("BLOCKX_READ_THROTTLE_WAIT_S", "0"))  # 0 = wait forever
 READ_THROTTLE_BASE_S = 2             # first pause, doubling up to the cap
 READ_THROTTLE_MAX_S = 30             # a window measured in minutes is not worth polling per second
 READ_THROTTLE_NOTICE_S = 60          # at most one "still waiting" line per this many seconds
@@ -108,7 +110,7 @@ def _read_throttle_notice(what, err, waited_s, paced) -> str:
     """
     detail = str(err.details() or "").replace("\n", " ")[:200]
     budget = (f"giving up after {int(READ_THROTTLE_WAIT_S)}s" if READ_THROTTLE_WAIT_S
-              else "waiting for as long as it takes (BLOCKX_READ_THROTTLE_WAIT_S=0)")
+              else "waiting for as long as it takes")
     if paced:
         cause = (f"the proxy is pacing this instance's requests ({detail}). The call was turned "
                  f"away before it reached blockDB, so nothing was read and nothing was lost, and "
