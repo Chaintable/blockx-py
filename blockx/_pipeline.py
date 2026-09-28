@@ -826,7 +826,7 @@ class _HoleRepair:
             if self._slow.pop(height, None) is not None:
                 print(f"[update][repair] height {height:,} finally filled after "
                       f"{failed[0] + 1 if failed else '?'} attempts", flush=True)
-            if not self._ranges and not self._buffer:
+            if not self._ranges and not self._buffer and not self._failed:
                 print(f"[update][repair] all known holes filled ({self.filled:,} blocks repaired "
                       f"so far this run)", flush=True)
             return
