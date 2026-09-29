@@ -2,36 +2,38 @@
 (see docs/pipeline-plan.md §9).
 
 The per-block path went 10 -> 4 -> 1 in flight over time (#66, #69) because the worker's writes
-into the target hit blockdb's `async queue ... memory limit exceeded`. Serial is plenty on a slow
-chain (eth: 12s a block, ~0.4s a task) and hopeless on a fast one (0.2s a block): update then
-falls further behind forever, without an error. So the number is no longer fixed; it follows the
-chain:
+into the target hit blockdb's `async queue ... memory limit exceeded`. The number is no longer
+fixed: a **target speed** is picked from how old the blocks are, and the in-flight count is
+whatever it takes to reach it at the measured task latency:
 
-    in flight = clamp(ceil(SPEED_FACTOR x task latency / block interval), 1, MAX_CONCURRENCY)
+    target speed (blocks/s):
+      block within RECENT_AGE_S (24h) of now:  max(RECENT_FACTOR (3) / block interval, RECENT_MIN_RATE (2/s))
+      older block:                             OLD_FACTOR (2) / block interval
+    in flight = clamp(ceil(target speed x task latency), 1, MAX_CONCURRENCY)
 
-  - **SPEED_FACTOR = 2**: run at about twice the block rate -- enough to catch up, not so much
-    that blockdb pays for speed nobody needs.
-  - **A slow chain stays at 1 and is not rate-limited**: 2 x 0.4s / 12s rounds up to 1, which is
-    exactly today's serial behaviour. Only a chain that needs more than one in flight to keep up
-    gets more.
-  - **MAX_CONCURRENCY = 8** to start with: measured throughput grows about linearly up to 16 and
-    the per-task latency starts climbing from there (2026-09-23, dev token_transfer.eth).
+  - eth (12s blocks): recent 2 blocks/s -> 2 in flight; older 0.17/s -> 1, i.e. serial and not
+    slowed down (serial alone does ~1.7/s).
+  - hood (0.1s blocks): recent 30 blocks/s -> ~17 in flight at 0.55s a task; older 20/s -> ~11.
+  - Realtime is always recent (Subscribe only replays the last hour), so a realtime backlog is
+    worked at the recent speed too.
+  - **MAX_CONCURRENCY = 32**: measured 2026-09-29 on prod with no failure up to 64 in flight
+    (hood 41 blocks/s at 32, eth ~450 rows a block 22 blocks/s at 32); task latency starts
+    climbing past 16, so 32 leaves room for hood's 30/s without going to the edge.
+  - Block age does not change task latency (0.5h and 30 days old measured the same), so the 24h
+    line is a product rule -- recent data first -- not a storage tier.
 
-**Backlog boost**: the formula sizes for the chain's own block rate, but realtime can be handed
-far more than that -- an upstream writing a long range block by block emits an event per block
-(hood: ~100 a second against 10 a second of chain). While the caller reports a backlog
-(`set_boost(True)`), the limit jumps straight to the ceiling instead of waiting for the formula.
-
-**Backpressure** on top of the formula: a block task that failed because blockdb's write queue is
-full halves the ceiling (never below 1); every quiet minute afterwards gives one back, up to the
-formula's value again. The write-queue quota is per table and shared by every writer, so a
-backfill running into the same table can trigger this even when update alone would be fine.
+**Backpressure** on top: a block task that failed because blockdb's write queue is full halves
+the ceiling (never below 1); every quiet minute afterwards gives one back. The write-queue quota
+is per table and shared by every writer, so a backfill running into the same table can trigger
+this even when update alone would be fine.
 
 What this class does **not** do:
   - it makes no RPC. The block interval comes from a probe the owner calls (`refresh_interval`,
     from its own thread -- the probe scans `chain.block`, which must not block the event loop);
   - it retries nothing -- the caller still owns the retry schedule, it only reports each attempt
-    through `record`.
+    through `record`;
+  - it never slows a serial run down: the count is only ever rounded up to 1, there is no rate
+    cap below what one block at a time achieves.
 """
 
 import asyncio
@@ -42,8 +44,12 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime
 
-MAX_CONCURRENCY = max(1, int(os.environ.get("BLOCKX_BLOCK_MAX_CONCURRENCY", "8")))
-SPEED_FACTOR = float(os.environ.get("BLOCKX_BLOCK_SPEED_FACTOR", "2"))
+MAX_CONCURRENCY = max(1, int(os.environ.get("BLOCKX_BLOCK_MAX_CONCURRENCY", "32")))
+RECENT_AGE_S = 24 * 3600         # blocks younger than this get the recent speed
+RECENT_FACTOR = 3.0              # recent speed: this many times the block rate ...
+RECENT_MIN_RATE = 2.0            # ... but never under this many blocks a second (one every 0.5s)
+OLD_FACTOR = float(os.environ.get("BLOCKX_BLOCK_SPEED_FACTOR", "2"))   # older blocks: this many times the block rate
+SPEED_FACTOR = OLD_FACTOR        # kept for callers of the old name
 INTERVAL_REFRESH_S = 10 * 60     # the block interval barely moves; re-probe this often
 RECOMPUTE_S = 30                 # re-derive the formula's target at most this often (no flapping on every sample)
 LATENCY_ALPHA = 0.2              # EWMA weight of the newest task latency
@@ -109,15 +115,16 @@ class BlockPacer:
             ok, code, msg = await submit(...)
         pacer.record(time.monotonic() - t0, ok, msg)
 
-    Until both a block interval and a first latency are known the limit is 1 -- today's serial
-    behaviour, so a failing probe degrades to exactly what ran before.
+    Until a first latency is known the limit is 1; without a block interval, recent blocks still
+    aim at RECENT_MIN_RATE and older ones stay serial -- a failing probe degrades to what ran
+    before.
     """
 
     def __init__(self, interval_probe=None, *, max_concurrency=MAX_CONCURRENCY,
-                 factor=SPEED_FACTOR, clock=time.monotonic):
+                 factor=OLD_FACTOR, clock=time.monotonic):
         self._probe = interval_probe
         self._max = max(1, int(max_concurrency))
-        self._factor = float(factor)
+        self._factor = float(factor)     # the older-block multiple
         self._clock = clock
         self._lock = threading.Lock()   # record() runs on the loop, refresh_interval() on the owner's thread
 
@@ -130,7 +137,7 @@ class BlockPacer:
         self._pressure_at = None        # last time a write-queue failure halved the ceiling
         self._recovered_at = None       # last time the ceiling was raised back by one
 
-        self._boost = False             # the caller has a backlog: run at the ceiling (see set_boost)
+        self._age_s = None              # age of the blocks being worked (None = recent), see set_age
         self._in_flight = 0
         self._cond = None               # asyncio.Condition, created on the loop that first uses it
 
@@ -142,14 +149,39 @@ class BlockPacer:
             return self._limit_locked()
 
     def _limit_locked(self) -> int:
-        want = self._max if self._boost else self._target
-        return max(1, min(want, self._ceiling))
+        return max(1, min(self._target, self._ceiling))
 
-    def set_boost(self, on: bool):
-        """Report whether the caller has a backlog: while it does, run at the ceiling (still
-        under backpressure), since the chain's block rate says nothing about how much is queued."""
+    @staticmethod
+    def _recent(age_s) -> bool:
+        return age_s is None or age_s <= RECENT_AGE_S
+
+    def set_age(self, age_s):
+        """Tell the pacer how old the blocks being worked are (seconds; None = recent). Switching
+        between recent and older takes effect at once rather than at the next recompute."""
         with self._lock:
-            self._boost = bool(on)
+            if self._recent(age_s) != self._recent(self._age_s):
+                self._age_s = age_s
+                self._target = self._formula()
+                # before the first latency the formula can only say 1: leave the recompute open
+                # so the first sample sets the real number, instead of pinning 1 for RECOMPUTE_S
+                self._target_at = self._clock() if self.latency_s is not None else None
+            else:
+                self._age_s = age_s
+
+    def rate_for(self, age_s=None):
+        """Target speed in blocks/s for blocks of this age, or None when it cannot tell (block
+        interval unknown and the blocks are older than RECENT_AGE_S)."""
+        interval = self.interval_s
+        if self._recent(age_s):
+            return max(RECENT_FACTOR / interval, RECENT_MIN_RATE) if interval else RECENT_MIN_RATE
+        return self._factor / interval if interval else None
+
+    def limit_for(self, age_s=None) -> int:
+        """In-flight count that reaches `rate_for(age_s)` at the measured latency, under the
+        current ceiling (1 while the latency or speed is unknown)."""
+        with self._lock:
+            need = self._need(self.rate_for(age_s))
+            return max(1, min(need, self._ceiling))
 
     def refresh_interval(self, *, force=False):
         """Re-probe the block interval if it is stale (or `force`). Call it from the owner's thread
@@ -195,19 +227,27 @@ class BlockPacer:
                 self._target_at = now
 
     def _formula(self) -> int:
-        """ceil(factor x latency / interval), clamped to [1, max]; 1 while either is unknown."""
-        if not self.interval_s or self.latency_s is None:
+        """The target in-flight count for the current block age (see set_age)."""
+        return self._need(self.rate_for(self._age_s))
+
+    def _need(self, rate) -> int:
+        """ceil(rate x latency), clamped to [1, max]; 1 while either is unknown."""
+        if rate is None or self.latency_s is None:
             return 1
-        # the epsilon keeps float noise from rounding up a whole extra task: 2 x 0.4 / 0.2 is
-        # 4.000000000000001, which must stay 4
-        need = math.ceil(self._factor * self.latency_s / self.interval_s - 1e-9)
+        # the epsilon keeps float noise from rounding up a whole extra task: 20 x 0.4 is
+        # 8.000000000000002, which must stay 8
+        need = math.ceil(rate * self.latency_s - 1e-9)
         return max(1, min(self._max, need))
 
     def describe(self) -> str:
         """One line for progress output: the limit and what it was derived from."""
         with self._lock:
             limit = self._limit_locked()
-            parts = [f"{limit} in flight (max {self._max}{', backlog boost' if self._boost else ''})"]
+            rate = self.rate_for(self._age_s)
+            parts = [f"{limit} in flight (max {self._max})"]
+            if rate:
+                parts.append(f"aiming at {rate:.1f} blocks/s "
+                             f"({'last 24h' if self._recent(self._age_s) else 'older than 24h'})")
             if self.interval_s:
                 parts.append(f"a block every {self.interval_s:.2f}s")
             if self.latency_s is not None:
