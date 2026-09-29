@@ -522,10 +522,11 @@ def submit_and_wait(task_input,
     deadline = time.monotonic() + client_wait
 
     if use_watch:
+        call = watch_tasks([task_id], rpc_timeout=client_wait,
+                           slot_worker_addr=slot_worker_addr,
+                           cluster=cluster)
         try:
-            for upd in watch_tasks([task_id], rpc_timeout=client_wait,
-                                    slot_worker_addr=slot_worker_addr,
-                                    cluster=cluster):
+            for upd in call:
                 if upd.error:
                     raise RuntimeError(f"task {task_id} unknown to worker: {upd.error}")
                 if upd.is_terminal or upd.state in _TERMINAL_STATES:
@@ -535,6 +536,9 @@ def submit_and_wait(task_input,
             # gRPC transport error (connection dropped, timeout, ...) -> fall back to
             # get_task_result polling. Business errors (RuntimeError) propagate to the caller.
             pass
+        finally:
+            call.cancel()   # leaving the loop early does not end the stream by itself (same as
+                            # the async twin); a no-op once the stream has finished
 
     while True:
         resp = get_task_result(task_id, slot_worker_addr=slot_worker_addr,

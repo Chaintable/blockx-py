@@ -20,7 +20,8 @@ classifiers = [
 ]
 dependencies = [
     "grpcio>=1.70.0",
-    "grpcio-tools>=1.70.0",
+    # grpcio-tools is not listed: nothing imports it at runtime, it only regenerates the stubs
+    # (`make proto`). Install grpcio-tools==1.70.0 for that, to match the checked-in gencode.
     "protobuf>=5.29.0",
     # numpy is for the router's contract-feature vectors (blockx._encoder): the encoding used to be
     # hand-rolled Python, and the vector math is going to numpy instead. The floor is the oldest

@@ -18,7 +18,6 @@ import queue
 import threading
 import time
 import traceback
-from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
@@ -80,7 +79,6 @@ MAX_FAIL_LINES = 20                  # at most this many individual failure line
 # "retry twice on the spot", only the timing moved.
 RETRY_ROUNDS = 2                     # automatic retry rounds at the end
 RETRY_WAIT_S = 30                    # pause before each retry round (time for transient faults to clear)
-RECENT_HEIGHTS = 10000               # how many already-submitted heights the realtime phase remembers (see _RecentHeights)
 # Backoff retries for read-only RPCs (reading `_height` / querying meta / scanning triples), see `_retry_read`.
 READ_RETRY = 3                       # attempts beyond the first
 READ_RETRY_BASE_S = 1                # backoff base, doubling each time: 1s -> 2s -> 4s (7s extra at worst)
@@ -926,36 +924,6 @@ class _Ticker:
             self._last = now
             return True
         return False
-
-
-class _RecentHeights:
-    """The heights already submitted, over a bounded window.
-
-    Bounded rather than a plain set because the realtime phase is designed never to exit ("once
-    realtime, always realtime"), so an unbounded set grows for the whole life of the process --
-    around 80k heights a day at one block per second, forever. The window only has to outlive the
-    gap between a block's two announcements (milliseconds, or the replay window after a reconnect
-    at the very most), so RECENT_HEIGHTS is already generous.
-
-    In memory only: losing it on restart is fine and already the norm, because the realtime phase
-    resubscribes with an overlap window (`lookback` blocks) that deliberately replays
-    blocks, counting on submissions being idempotent.
-    """
-
-    def __init__(self, keep=RECENT_HEIGHTS):
-        self._keep = keep
-        self._order = deque()
-        self._seen = set()
-
-    def add(self, height) -> bool:
-        """Record a height, returning True the first time it is seen (i.e. "go ahead and process")."""
-        if height in self._seen:
-            return False
-        self._seen.add(height)
-        self._order.append(height)
-        if len(self._order) > self._keep:
-            self._seen.discard(self._order.popleft())
-        return True
 
 
 def _print_submit_caveat(target):

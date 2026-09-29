@@ -2,8 +2,7 @@
 
 Every service goes over UDS through the notebook execution engine's proxy (PROXY_SOCKET_PATH
 must be set). Path: sdk --UDS--> proxy --TCP--> blockx (coordinator / worker / sync-invoker).
-Direct ELB or intranet endpoints are no longer supported; the explicit addr argument is for
-debugging only.
+Direct ELB or intranet endpoints are no longer supported.
 """
 
 import asyncio
