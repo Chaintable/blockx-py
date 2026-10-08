@@ -131,7 +131,12 @@ _INTERCEPTORS = (_RETRY_INTERCEPTOR, _INSTANCE_ID_INTERCEPTOR)
 
 @lru_cache(maxsize=None)
 def _intercepted_channel(addr: str) -> "grpc.Channel":
-    """Cache and reuse the gRPC channel per address (interceptor chain included)."""
+    """Cache and reuse the gRPC channel per address (interceptor chain included).
+
+    Keyed by address only, so coordinator / worker / sync_invoker all share **one** channel to the
+    proxy socket. That is deliberate: the proxy routes by method path, and every service uses the
+    same interceptors. If a service ever needs its own interceptors, key this by (service, addr).
+    """
     return grpc.intercept_channel(
         grpc.insecure_channel(addr, options=_CHANNEL_OPTIONS), *_INTERCEPTORS
     )
@@ -156,6 +161,7 @@ def proxy_target() -> "str | None":
     return f"unix:{sock}" if sock else None
 
 
+# One line per service name, but they all ride the same channel (see _intercepted_channel).
 def _log_route(service: str, target: str) -> None:
     if service in _logged_services:
         return
