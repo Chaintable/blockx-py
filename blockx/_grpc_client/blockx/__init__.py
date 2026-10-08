@@ -29,7 +29,16 @@ def _task_async():
     return _real_task_async
 
 
-def reserve_worker_slot(task_id, **kwargs):
+# Explicit parameters rather than **kwargs: a caller still passing a removed argument (e.g. the old
+# coordinator_addr) gets the TypeError here at the entry point, not from deep inside the impl.
+def reserve_worker_slot(task_id, timeout=None, retry_interval=None, cluster=None):
+    kwargs = {}
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    if retry_interval is not None:
+        kwargs["retry_interval"] = retry_interval
+    if cluster is not None:
+        kwargs["cluster"] = cluster
     return _task().reserve_worker_slot(task_id, **kwargs)
 
 

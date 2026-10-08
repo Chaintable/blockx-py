@@ -9,6 +9,7 @@ from typing import List
 
 _next_results: list = []   # queue, consumed front to back
 _submitted: list = []       # records submitted TaskInputs for assertions
+_submitted_worker_addrs: list = []   # slot_worker_addr of each submit, parallel to _submitted
 
 
 @dataclass
@@ -46,6 +47,7 @@ def reset():
     global _slot_seq
     _next_results.clear()
     _submitted.clear()
+    _submitted_worker_addrs.clear()
     _slot_seq = 0
 
 
@@ -56,6 +58,11 @@ def set_next_result(resp: MockGetTaskResultResponse):
 
 def get_submitted():
     return list(_submitted)
+
+
+def get_submitted_worker_addrs():
+    """The slot_worker_addr each submit carried (the real client sends it as the routing header)."""
+    return list(_submitted_worker_addrs)
 
 
 @dataclass
@@ -90,6 +97,7 @@ def reserve_worker_slot(task_id: str, **_):
 # services to tell apart, so it accepts and ignores it -- same as reserve_worker_slot above.
 def submit_task(task_input, slot_id: str, slot_worker_addr: str = None, **_):
     _submitted.append(task_input)
+    _submitted_worker_addrs.append(slot_worker_addr)
     return MockSubmitResponse(state="ACCEPTED")
 
 
@@ -107,7 +115,7 @@ def submit_and_wait(task_input, poll_interval: float = 0.0, timeout: float = 0.0
                     ttl_ms: int = 0, use_watch: bool = True, cluster: str = "block"):
     task_id = getattr(task_input, "task_id", "mock-task")
     slot = reserve_worker_slot(task_id)
-    submit_task(task_input, slot.slot_id)
+    submit_task(task_input, slot.slot_id, slot_worker_addr=slot.worker_addr)
     resp = get_task_result(task_id)
     if resp.result is None or getattr(resp, "state", "") == "":
         resp = MockGetTaskResultResponse(
