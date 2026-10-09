@@ -28,6 +28,7 @@ from contextlib import closing
 from blockx._async_engine import map_submit
 from blockx._backfill import _fmt_duration, _written_rows
 from blockx._call_config import BlockCallConfig
+from blockx._failure_codes import meaning
 from blockx._task import TaskBuilder
 
 DEFAULT_BLOCK_CONCURRENCY = 1
@@ -53,8 +54,10 @@ class BlockBackfillError(RuntimeError):
         self.height = height
         self.code = code
         self.message = message
+        explained = meaning(code)
         super().__init__(
-            f"block {height} backfill failed (still failing after retries): {code} {message}")
+            f"block {height} backfill failed (still failing after retries): {code} {message}"
+            + (f" -- {code}: {explained}" if explained else ""))
 
 
 def _build_task(triple, trigger_sources, make_handler):
