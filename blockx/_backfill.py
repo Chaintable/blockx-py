@@ -26,6 +26,7 @@ from typing import List, Optional
 
 from blockx._async_engine import map_submit
 from blockx._bundle import bundle_height_range
+from blockx._errors import failure_of
 from blockx._failure_codes import meaning, meaning_lines, with_meaning
 from blockx._task import BLOCK_ONLY_HANDLERS, TaskBuilder, handler_proto_type
 
@@ -215,8 +216,7 @@ async def _run_one(bundle_id, config, handler, retry, timeout, gate):
         except asyncio.CancelledError:   # a whole-run abort must not be retried as "this bundle failed"
             raise
         except Exception as e:  # noqa: BLE001 -- any submit exception becomes a failure code, keep retrying
-            last_code = f"EXC:{type(e).__name__}"
-            last_message = str(e)
+            last_code, last_message = failure_of(e)
     return (bundle_id, False, last_code, last_message, 0)
 
 
