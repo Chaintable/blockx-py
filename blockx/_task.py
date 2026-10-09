@@ -28,6 +28,7 @@ from blockx._call_config import (
     BundleCallConfig,
     DirectCallConfig,
 )
+from blockx._errors import explained_submit
 
 
 # The server-side plugin_name is usually == handler.to_proto_type(). With no match, fall back
@@ -220,6 +221,7 @@ class Task:
             result_handler=rh,
         )
 
+    @explained_submit("Task.submit")
     def submit(self, poll_interval: Optional[float] = None,
                timeout: Optional[float] = None,
                ttl_ms: Optional[int] = None,
@@ -249,6 +251,7 @@ class Task:
         )
         return _parse_response(resp, self._plugin_name())
 
+    @explained_submit("Task.submit_async")
     async def submit_async(self, timeout: Optional[float] = None,
                            cluster: Optional[str] = None,
                            gate=None) -> TaskResult:
