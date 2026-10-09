@@ -26,6 +26,7 @@ from typing import List, Optional
 
 from blockx._async_engine import map_submit
 from blockx._bundle import bundle_height_range
+from blockx._failure_codes import meaning, meaning_lines, with_meaning
 from blockx._task import BLOCK_ONLY_HANDLERS, TaskBuilder, handler_proto_type
 
 DEFAULT_RETRY = 2
@@ -160,6 +161,7 @@ class BackfillSummary:
         ]
         if self.failed:
             lines.append(f"  failure codes  = {dict(self.failure_codes)}")
+            lines.extend(meaning_lines(self.failure_codes))
             lines.append(f"  failed bundles = {self.failed_bundles}")
             if self.failure_details:
                 lines.append("  failure details:")
@@ -295,6 +297,7 @@ def run_bundle_ids(
     # Run concurrently: one coroutine per bundle, no threads; how many run at once depends on
     # whether the backend still hands out slots
     runs = map_submit(bundle_ids, _one, concurrency=concurrency, label="backfill")
+    explained = set()
     with closing(runs):
         done = 0
         for bundle_id, ok, code, message, written in runs:
@@ -305,7 +308,7 @@ def run_bundle_ids(
                 # wall. map_submit runs the first item alone before spreading the rest, so nothing
                 # else has been submitted yet and stopping here costs the least.
                 raise RuntimeError(
-                    f"the first bundle ({bundle_id}) failed: {code}"
+                    f"the first bundle ({bundle_id}) failed: {with_meaning(code)}"
                     + (f" -- {message}" if message else "")
                     + f". This usually means a config problem (missing function / unwritable "
                       f"target table / wrong arguments); the remaining {len(bundle_ids) - 1} were "
@@ -342,6 +345,9 @@ def run_bundle_ids(
                     + (" (noted; will be retried after the whole run)" if retry_later else ""),
                     flush=True,
                 )
+                if code not in explained and meaning(code):
+                    explained.add(code)  # once per code: a run can fail thousands of bundles
+                    print(f"[backfill]   {code}: {meaning(code)}", flush=True)
             done += 1
             if on_progress is not None:
                 try:

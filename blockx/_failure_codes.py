@@ -1,0 +1,71 @@
+"""What a task failure code means, in words a user can act on.
+
+A failed block or bundle comes back from the worker as a bare code (`TIMED_OUT`,
+`BUNDLE_HASH_MISMATCH`, ...) plus the server's message. The code alone does not say whether the
+fault is in the user's function, in the source data, or in the cluster, nor whether rerunning will
+help -- so wherever a code is shown to the user, `meaning(code)` is shown with it. Unknown codes get
+nothing added; the code and message are always kept as they were.
+
+Sources: blockx internal/plugin/callbuilder/types/errors.go (BUILDER_* / BUNDLE_HASH_* / TIMED_OUT
+/ CANCELLED), internal/worker/adapters/orchestrator_phases.go (PLUGIN_FAILED ...),
+internal/worker/core/types.go (WORKER_SHUTDOWN) and the CALL_FAILED of the dispatcher.
+"""
+
+_RERUN = "Rerun these heights."
+_REPORT = "Report the source table and bundle number to whoever maintains that table."
+
+_MEANINGS = {
+    "CALL_FAILED":
+        "your function raised an exception on this data (the message is that exception). Fix the "
+        "function, or handle the data it fails on, then rerun these heights.",
+    "PLUGIN_FAILED":
+        "writing your function's output to the target table failed -- usually the rows do not fit "
+        "the target table (missing or mistyped columns), or the table does not exist. See the "
+        "message for details.",
+    "TIMED_OUT":
+        "it did not finish within the task time limit. When the cluster was busy a rerun usually "
+        "succeeds; if the same heights keep timing out, the function is too slow on them.",
+    "WORKER_SHUTDOWN":
+        "the worker running it restarted; this is not caused by your code. " + _RERUN,
+    "CANCELLED":
+        "the task was cancelled before it finished. " + _RERUN,
+    "BUNDLE_HASH_MISMATCH":
+        "the source table's exported copy of this bundle is missing or does not match BlockDB. "
+        "Usually the export has not caught up yet (it can lag an hour or more), so rerun later; "
+        "if it persists, " + _REPORT[0].lower() + _REPORT[1:],
+    "BUNDLE_HASH_NOT_READY":
+        "the source table has not finished this bundle yet. Rerun later.",
+    "BUNDLE_HASH_INVALID":
+        "the source table's record of this bundle is malformed, so a rerun will not help. " + _REPORT,
+    "BUILDER_IO_FAILED":
+        "reading this bundle's source data failed. Rerun; if the same bundle keeps failing, its "
+        "data file may be missing upstream -- " + _REPORT[0].lower() + _REPORT[1:],
+    "BUILDER_DATA_INVALID":
+        "this bundle's source data could not be read as expected, so a rerun will not help. "
+        + _REPORT,
+    "BUILDER_INVALID_CONFIG":
+        "the sources were rejected as configured; check each source's table_id, func_id and "
+        "args.",
+}
+
+
+def meaning(code) -> str:
+    """The plain-words meaning of a failure code, or "" for one we have nothing to say about."""
+    return _MEANINGS.get(code or "", "")
+
+
+def with_meaning(code) -> str:
+    """`CODE (meaning)` when there is one, else the bare code."""
+    m = meaning(code)
+    return f"{code} ({m})" if m else str(code)
+
+
+def meaning_lines(codes, indent: str = "    ") -> list:
+    """One `CODE: meaning` line per known code, in the order given, for a summary."""
+    seen, out = set(), []
+    for code in codes:
+        m = meaning(code)
+        if m and code not in seen:
+            seen.add(code)
+            out.append(f"{indent}{code}: {m}")
+    return out

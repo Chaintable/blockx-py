@@ -34,6 +34,7 @@ from blockx._block_backfill import (
 from blockx._block_pacer import BlockPacer, block_interval_from_triples, _to_epoch_s
 from blockx._bundle import BUNDLE_SIZE, bundle_height_range
 from blockx._call_config import BundleCallConfigTemplate
+from blockx._failure_codes import meaning_lines
 from blockx._handler import (
     BlockTableWriteHandler,
     NormalTableWriteHandler,
@@ -1182,6 +1183,7 @@ class BackfillResult:
             for _lo, _hi, code, _m in failed:
                 codes[code] = codes.get(code, 0) + 1
             lines.append("  failure causes: " + ", ".join(f"{c} x {n}" for c, n in codes.items()))
+            lines.extend(meaning_lines(codes))
             lines.append("  failed height ranges:")
             for lo, hi, code, msg in failed[:MAX_FAIL_LINES]:
                 span_txt = f"[{lo:,}, {hi:,}]" if hi > lo else f"[{lo:,}]"
