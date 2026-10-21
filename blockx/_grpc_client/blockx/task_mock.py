@@ -24,6 +24,7 @@ class MockPluginResult:
 class MockExecuteResult:
     failure_code: str = ""
     retryable: bool = False
+    failure_message: str = ""
     plugin_results: List[MockPluginResult] = field(default_factory=list)
 
 

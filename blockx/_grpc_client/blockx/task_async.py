@@ -28,6 +28,7 @@ from blockx._grpc_client.blockx.task import (  # reuse the sync definitions, do 
     DEFAULT_RESERVE_RETRY_INTERVAL,
     DEFAULT_RESERVE_TIMEOUT,
     DEFAULT_TTL_MS,
+    RESERVE_RPC_TIMEOUT_S,
     SUBMIT_RETRY_INTERVAL_MAX_S,
     SUBMIT_RETRY_INTERVAL_S,
     SUBMIT_SLOT_ROUNDS,
@@ -115,7 +116,8 @@ async def reserve_slot(task_id: str,
         transient = False
         transient_detail = ""
         try:
-            resp = await stub.ReserveWorkerSlot(request_cls(task_id=task_id))
+            resp = await stub.ReserveWorkerSlot(request_cls(task_id=task_id),
+                                                timeout=RESERVE_RPC_TIMEOUT_S)
             if resp.slot_id:
                 return resp
             transient = True  # empty slot_id = no slot for the moment

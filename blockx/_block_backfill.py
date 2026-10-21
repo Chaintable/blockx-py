@@ -29,7 +29,7 @@ from blockx._async_engine import map_submit
 from blockx._backfill import _fmt_duration, _written_rows
 from blockx._call_config import BlockCallConfig
 from blockx._errors import failure_of
-from blockx._failure_codes import meaning
+from blockx._failure_codes import meaning, one_line
 from blockx._task import TaskBuilder
 
 DEFAULT_BLOCK_CONCURRENCY = 1
@@ -45,6 +45,21 @@ RETRY_BUDGET_S = 15 * 60         # keep retrying a height this long before givin
 RETRY_BACKOFF_BASE_S = 1         # 1s -> 2s -> 4s -> 8s ...
 RETRY_BACKOFF_MAX_S = 30         # ... capped here, so the budget is ~30 attempts, not hundreds
 RETRY_QUIET_S = 4                # retries with a shorter wait than this stay silent (see _log_retry)
+
+# A failure the worker marks as not retryable, with a code that means "this function / this config
+# / this data", gets a much shorter budget. Spending the full RETRY_BUDGET_S on it meant a typo in a
+# function showed up as fifteen minutes of retries before the error was reported. It is three
+# minutes rather than zero because the case the long budget exists for -- the function itself
+# reading a table it did not declare, which is a little behind -- also comes back as CALL_FAILED,
+# and should still get a fair chance to recover in place before the instance is taken down.
+# Both conditions are required: the codes alone are too coarse (an executor lost mid-call is also
+# CALL_FAILED, marked retryable), and the flag alone is too broad (WATCH_DISCONNECTED is marked not
+# retryable although a resubmit fixes it).
+DETERMINISTIC_CODES = frozenset({
+    "CALL_FAILED", "PLUGIN_FAILED",
+    "BUILDER_INVALID_CONFIG", "BUILDER_DATA_INVALID", "BUNDLE_HASH_INVALID",
+})
+DETERMINISTIC_BUDGET_S = 3 * 60
 
 
 class BlockBackfillError(RuntimeError):
@@ -75,14 +90,43 @@ def _build_task(triple, trigger_sources, make_handler):
 
 
 def _judge(result):
-    """Task result -> (ok, code, msg, written)."""
+    """Task result -> (ok, code, msg, written, deterministic).
+
+    `deterministic` is True when another attempt is not expected to go differently (see
+    DETERMINISTIC_CODES). A result that does not say whether it is retryable counts as retryable,
+    which is how every failure was treated before the flag was read.
+    """
     if bool(result.task_result.success):
-        return (True, None, "", _written_rows(result))
+        return (True, None, "", _written_rows(result), False)
     code = getattr(result.task_result, "failure_code", "") or "UNKNOWN"
-    msg = (getattr(result.task_result, "failure_message", "")
-           or getattr(result.task_result, "message", "")
-           or "")
-    return (False, code, msg, 0)
+    msg = one_line(getattr(result.task_result, "failure_message", "")
+                   or getattr(result.task_result, "message", ""))
+    retryable = bool(getattr(result.task_result, "retryable", True))
+    return (False, code, msg, 0, (not retryable) and code in DETERMINISTIC_CODES)
+
+
+class _Deterministic:
+    """Cuts a time-budget retry short once the failures are the deterministic kind.
+
+    Tracks when the current run of deterministic failures began; any other kind of failure resets
+    it, since the height is then failing for a reason a retry may well fix.
+    """
+
+    def __init__(self, budget_s):
+        self._on = bool(budget_s)       # attempt-count mode keeps its own small count
+        self._since = None
+
+    def give_up(self, deterministic, now) -> bool:
+        if not self._on or not deterministic:
+            self._since = None
+            return False
+        if self._since is None:
+            self._since = now
+        return now - self._since >= DETERMINISTIC_BUDGET_S
+
+    def shown_budget(self, budget_s):
+        """The budget the retry notice should state: the short one once it applies."""
+        return DETERMINISTIC_BUDGET_S if self._since is not None else budget_s
 
 
 def _retry_delays(retry, budget_s):
@@ -134,8 +178,12 @@ def _log_retry(height, code, msg, elapsed, delay, budget_s, attempts_left):
     if delay < RETRY_QUIET_S:
         return
     detail = f": {msg}" if msg else ""
-    giving_up = (f"giving up after {int(budget_s // 60)} minutes" if budget_s
-                 else f"{attempts_left} attempt{'' if attempts_left == 1 else 's'} left")
+    if budget_s:
+        mins = int(budget_s // 60)
+        giving_up = (f"giving up after {mins} minute{'' if mins == 1 else 's'}" if mins
+                     else f"giving up after {int(budget_s)}s")
+    else:
+        giving_up = f"{attempts_left} attempt{'' if attempts_left == 1 else 's'} left"
     print(f"[update] height {height:,} failed ({code}{detail}); retrying for "
           f"{_fmt_duration(elapsed)} so far, next attempt in {delay}s "
           f"({giving_up})", flush=True)
@@ -151,19 +199,23 @@ def _run_one_block(triple, trigger_sources, make_handler, retry, timeout, budget
     height = triple.get("height")
     last_code, last_msg = "UNKNOWN", ""
     t0 = time.monotonic()
+    stop = _Deterministic(budget_s)
     for attempt, delay in enumerate(_retry_delays(retry, budget_s)):
         if delay:
             _log_retry(height, last_code, last_msg, time.monotonic() - t0, delay,
-                       budget_s, retry + 1 - attempt)
+                       stop.shown_budget(budget_s), retry + 1 - attempt)
             time.sleep(delay)
+        deterministic = False
         try:
             task = _build_task(triple, trigger_sources, make_handler)
-            ok, code, msg, written = _judge(task.submit(timeout=timeout))
+            ok, code, msg, written, deterministic = _judge(task.submit(timeout=timeout))
             if ok:
                 return (height, True, None, "", written)
             last_code, last_msg = code, msg
         except Exception as e:  # noqa: BLE001 -- any exception counts as a failure, keep retrying
             last_code, last_msg = failure_of(e)
+        if stop.give_up(deterministic, time.monotonic()):
+            break
     return (height, False, last_code, last_msg, 0)
 
 
@@ -176,7 +228,7 @@ async def _attempt_async(triple, trigger_sources, make_handler, timeout, gate):
         raise
     except Exception as e:  # noqa: BLE001 -- any exception counts as a failure, keep retrying
         code, msg = failure_of(e)
-        return (False, code, msg, 0)
+        return (False, code, msg, 0, False)
 
 
 async def _run_one_block_async(triple, trigger_sources, make_handler, retry, timeout, gate,
@@ -191,23 +243,26 @@ async def _run_one_block_async(triple, trigger_sources, make_handler, retry, tim
     height = triple.get("height")
     last_code, last_msg = "UNKNOWN", ""
     t0 = time.monotonic()
+    stop = _Deterministic(budget_s)
     for attempt, delay in enumerate(_retry_delays(retry, budget_s)):
         if delay:
             _log_retry(height, last_code, last_msg, time.monotonic() - t0, delay,
-                       budget_s, retry + 1 - attempt)
+                       stop.shown_budget(budget_s), retry + 1 - attempt)
             await asyncio.sleep(delay)
         if pacer is None:
-            ok, code, msg, written = await _attempt_async(
+            ok, code, msg, written, deterministic = await _attempt_async(
                 triple, trigger_sources, make_handler, timeout, gate)
         else:
             async with pacer.slot():
                 started = time.monotonic()
-                ok, code, msg, written = await _attempt_async(
+                ok, code, msg, written, deterministic = await _attempt_async(
                     triple, trigger_sources, make_handler, timeout, gate)
             pacer.record(time.monotonic() - started, ok, msg)
         if ok:
             return (height, True, None, "", written)
         last_code, last_msg = code, msg
+        if stop.give_up(deterministic, time.monotonic()):
+            break
     return (height, False, last_code, last_msg, 0)
 
 

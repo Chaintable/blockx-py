@@ -164,10 +164,21 @@ def _maybe_warn_waiting(cluster: str, waited_s: float,
 #     task, emit the terminal state and get it through the proxy, so the worker's TIMED_OUT wins
 #     over the client timeout (otherwise there is no clean failure result, just an ugly
 #     TimeoutError).
-#   - without one (task_timeout_ms=0 uses the worker default, whose value the SDK does not know):
-#     fall back to the fixed CEILING.
+#   - without one (task_timeout_ms=0 uses the worker default): wait as long as the worker may let
+#     a task run, WORKER_MAX_TASK_S + GRACE. A shorter ceiling gives up on a task that is still
+#     running, and every caller treats that as a failure and submits the same work again while
+#     the first copy is still going (it used to be 1h against the worker's 8h, which is how long
+#     bundles got run twice). A worker that is actually gone breaks the watch stream and fails the
+#     result poll, which raises at once; this ceiling is not what catches it.
 CLIENT_WAIT_GRACE = 30.0
-CLIENT_WAIT_CEILING = float(os.environ.get("BLOCKX_TASK_CLIENT_WAIT_CEILING", "3600"))
+WORKER_MAX_TASK_S = 8 * 3600          # the worker's maxTaskTimeoutMs in the current deployment
+CLIENT_WAIT_CEILING = float(os.environ.get("BLOCKX_TASK_CLIENT_WAIT_CEILING",
+                                           str(WORKER_MAX_TASK_S + CLIENT_WAIT_GRACE)))
+
+# One ReserveWorkerSlot call. The coordinator answers in milliseconds; without a deadline a wedged
+# proxy left the call -- and the backfill or realtime loop behind it -- blocked forever with no
+# output, and the "retry other errors within timeout" logic below never got a chance to run.
+RESERVE_RPC_TIMEOUT_S = 10.0
 
 # The proxy throttles the account's rate on **ReserveWorkerSlot only** (2026-09-04, emulator
 # 2813112 "don't throttle on BlockX SubmitTask"): coordinator_server.go and
@@ -349,7 +360,8 @@ def reserve_worker_slot(task_id: str,
         transient = False
         transient_detail = ""
         try:
-            resp = stub.ReserveWorkerSlot(request_cls(task_id=task_id))
+            resp = stub.ReserveWorkerSlot(request_cls(task_id=task_id),
+                                          timeout=RESERVE_RPC_TIMEOUT_S)
             if resp.slot_id:
                 return resp
             transient = True  # empty slot_id = no slot for the moment

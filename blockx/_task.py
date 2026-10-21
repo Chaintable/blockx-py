@@ -11,8 +11,9 @@ chain_id / block_info moved down into functionCallConfig.config and resultHandle
 Public TaskResult fields:
     .task_result.success     bool
     .task_result.failure_code str
+    .task_result.failure_message str  -- the worker's own account of the failure ("" on success)
     .handler_result          dict | list | bytes | None  -- the resultHandler's plugin payload
-    .error                   str | None
+    .error                   str | None  -- "CODE: message", or just the code when there is no message
     .raw                     the raw response (GetTaskResultResponse / an adapted TaskUpdate)
 """
 
@@ -57,6 +58,7 @@ class _TaskResultView:
     success: bool = False
     failure_code: str = ""
     retryable: bool = False
+    failure_message: str = ""
 
 
 class TaskResult:
@@ -90,6 +92,10 @@ def _parse_response(resp, handler_plugin_name: str) -> TaskResult:
     success = bool(getattr(inner, "success", False))
     exec_res = getattr(inner, "execute_result", None)
     failure_code = getattr(exec_res, "failure_code", "") if exec_res else ""
+    # The worker's description of what went wrong (the function's exception, the rejected write,
+    # ...). The SDK's copy of the proto lacked this field, so every failure reached the user as a
+    # bare code.
+    failure_message = getattr(exec_res, "failure_message", "") if exec_res else ""
     retryable = bool(getattr(exec_res, "retryable", False)) if exec_res else False
     plugins = list(getattr(exec_res, "plugin_results", []) or []) if exec_res else []
 
@@ -104,9 +110,11 @@ def _parse_response(resp, handler_plugin_name: str) -> TaskResult:
     return TaskResult(
         task_result=_TaskResultView(
             success=success, failure_code=failure_code, retryable=retryable,
+            failure_message=failure_message,
         ),
         handler_result=handler_result,
-        error=failure_code or None,
+        error=(f"{failure_code}: {failure_message}" if failure_code and failure_message
+               else failure_code or None),
         raw=resp,
     )
 

@@ -43,6 +43,10 @@ _MEANINGS = {
     "BUILDER_DATA_INVALID":
         "this bundle's source data could not be read as expected, so a rerun will not help. "
         + _REPORT,
+    "CHAIN_BLOCK_MISSING":
+        "chain.block has no row for these heights, so there is no block id to submit them with "
+        "(nothing was run). Usually chain.block has a hole there or has not caught up yet; rerun "
+        "these heights once it has them.",
     "BUILDER_INVALID_CONFIG":
         "the sources were rejected as configured; check each source's table_id, func_id and "
         "args.",
@@ -69,3 +73,16 @@ def meaning_lines(codes, indent: str = "    ") -> list:
             seen.add(code)
             out.append(f"{indent}{code}: {m}")
     return out
+
+
+SHORT_MESSAGE_CHARS = 300
+
+
+def one_line(message, limit: int = SHORT_MESSAGE_CHARS) -> str:
+    """A failure message squeezed onto one line for a summary or a progress line.
+
+    The worker's message can be a whole traceback; a backfill prints one line per failed bundle,
+    so the full text stays on `task_result.failure_message` and the summaries carry this.
+    """
+    text = " ".join(str(message or "").split())
+    return text if len(text) <= limit else text[:limit - 3] + "..."
