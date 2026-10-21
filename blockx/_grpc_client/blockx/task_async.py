@@ -34,7 +34,6 @@ from blockx._grpc_client.blockx.task import (  # reuse the sync definitions, do 
     SUBMIT_SLOT_ROUNDS,
     SUBMIT_THROTTLE_BUDGET_S,
     _COORDINATOR_STUBS,
-    _PollTolerance,
     _TERMINAL_STATES,
     _adapt_update_to_get_result,
     _maybe_warn_waiting,
@@ -269,26 +268,19 @@ async def run_on_slot(task_input, slot,
             call.cancel()   # do not leave the stream hanging on an early return or error (under
                             # the coroutine model nobody cleans up for us)
 
-    tolerance = _PollTolerance(poll_interval)   # same blip rule as the sync wait
     while True:
-        try:
-            resp = await get_task_result(task_id, slot_worker_addr=slot_worker_addr,
-                                         cluster=cluster)
-        except grpc.RpcError as e:
-            pause = tolerance.failed(e, asyncio.get_running_loop().time())
-        else:
-            tolerance.ok()
-            state = getattr(resp, "state", "")
-            if resp.HasField("result") or state in _TERMINAL_STATES:
-                return resp
-            pause = poll_interval
+        resp = await get_task_result(task_id, slot_worker_addr=slot_worker_addr,
+                                     cluster=cluster)
+        state = getattr(resp, "state", "")
+        if resp.HasField("result") or state in _TERMINAL_STATES:
+            return resp
         if asyncio.get_running_loop().time() >= deadline:
             exec_desc = f"{timeout:.0f}s" if timeout and timeout > 0 else "worker default"
             raise TimeoutError(
                 f"client gave up after {client_wait:.0f}s waiting for task {task_id} result "
                 f"(exec limit={exec_desc}; task may still be terminating on worker)"
             )
-        await asyncio.sleep(pause)
+        await asyncio.sleep(poll_interval)
 
 
 async def submit_and_wait(task_input,

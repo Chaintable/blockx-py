@@ -48,9 +48,10 @@ RETRY_QUIET_S = 4                # retries with a shorter wait than this stay si
 
 # A failure the worker marks as not retryable, with a code that means "this function / this config
 # / this data", gets a much shorter budget. Spending the full RETRY_BUDGET_S on it meant a typo in a
-# function showed up as fifteen minutes of retries before the error was reported. It is a minute
-# rather than zero because the case the long budget exists for -- the function itself reading a
-# table that is a few seconds behind -- also comes back as CALL_FAILED: a minute still outlasts that.
+# function showed up as fifteen minutes of retries before the error was reported. It is three
+# minutes rather than zero because the case the long budget exists for -- the function itself
+# reading a table it did not declare, which is a little behind -- also comes back as CALL_FAILED,
+# and should still get a fair chance to recover in place before the instance is taken down.
 # Both conditions are required: the codes alone are too coarse (an executor lost mid-call is also
 # CALL_FAILED, marked retryable), and the flag alone is too broad (WATCH_DISCONNECTED is marked not
 # retryable although a resubmit fixes it).
@@ -58,7 +59,7 @@ DETERMINISTIC_CODES = frozenset({
     "CALL_FAILED", "PLUGIN_FAILED",
     "BUILDER_INVALID_CONFIG", "BUILDER_DATA_INVALID", "BUNDLE_HASH_INVALID",
 })
-DETERMINISTIC_BUDGET_S = 60
+DETERMINISTIC_BUDGET_S = 3 * 60
 
 
 class BlockBackfillError(RuntimeError):

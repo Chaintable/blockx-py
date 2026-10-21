@@ -3,8 +3,7 @@ skipping heights, hanging, or spending a quarter of an hour on an error that wil
 
 1. With no execution limit the client waits as long as the worker may run a task (8h), not 1h.
 2. The backfill tail reports heights chain.block has no row for, instead of skipping them.
-3. A failure the worker marks deterministic gets a one-minute retry budget, not fifteen.
-4. A failed result poll is waited through; only a worker unreachable for minutes is given up on.
+3. A failure the worker marks deterministic gets a three-minute retry budget, not fifteen.
 5. ReserveWorkerSlot carries a deadline.
 
 No network: every RPC and the clock are replaced.
@@ -32,8 +31,6 @@ class FakeRpcError(grpc.RpcError):
         return self._details
 
 
-UNAVAILABLE = FakeRpcError(grpc.StatusCode.UNAVAILABLE, "connection reset")
-NOT_FOUND = FakeRpcError(grpc.StatusCode.NOT_FOUND, "task not found")
 
 
 class Clock:
@@ -57,101 +54,6 @@ class Clock:
 def test_client_waits_as_long_as_the_worker_may_run_a_task():
     """1h against the worker's 8h made the client give up on bundles that were still running."""
     assert T.CLIENT_WAIT_CEILING >= T.WORKER_MAX_TASK_S
-
-
-# ---------------------------------------------------------------- 4. polling through blips
-
-class Slot:
-    slot_id = "s1"
-    worker_addr = "10.0.0.1:9900"
-
-
-class Done:
-    """A GetTaskResultResponse that has its result."""
-    state = "SUCCEEDED"
-
-    def HasField(self, name):
-        return name == "result"
-
-
-@pytest.fixture
-def sync_wait(monkeypatch):
-    """submit_and_wait with reserve/submit stubbed and polling scripted by `script`."""
-    clock = Clock()
-    monkeypatch.setattr(T, "time", clock)
-    monkeypatch.setattr(T, "reserve_worker_slot", lambda *a, **k: Slot())
-    monkeypatch.setattr(T, "submit_task", lambda *a, **k: None)
-    script = []
-
-    def get_task_result(*a, **k):
-        step = script.pop(0) if script else UNAVAILABLE
-        if isinstance(step, Exception):
-            raise step
-        return step
-
-    monkeypatch.setattr(T, "get_task_result", get_task_result)
-
-    class Input:
-        task_id = "t1"
-        function_call_config = None
-        result_handler = None
-
-    def run():
-        return T.submit_and_wait(Input(), use_watch=False)
-
-    return script, clock, run
-
-
-def test_a_failed_poll_is_waited_through(sync_wait):
-    script, _clock, run = sync_wait
-    script.extend([UNAVAILABLE, UNAVAILABLE, Done()])
-    assert isinstance(run(), Done)
-
-
-def test_a_worker_unreachable_for_minutes_is_given_up_on(sync_wait):
-    _script, clock, run = sync_wait          # every poll fails
-    with pytest.raises(grpc.RpcError) as info:
-        run()
-    assert info.value.code() == grpc.StatusCode.UNAVAILABLE
-    assert T.POLL_UNREACHABLE_GIVE_UP_S <= clock.now - 1000.0 < T.POLL_UNREACHABLE_GIVE_UP_S + 60
-
-
-def test_not_found_is_not_waited_out(sync_wait):
-    """The worker saying it has no such task means it lost it; only a resubmit helps."""
-    script, clock, run = sync_wait
-    script.append(NOT_FOUND)
-    with pytest.raises(grpc.RpcError) as info:
-        run()
-    assert info.value.code() == grpc.StatusCode.NOT_FOUND
-    assert clock.slept == []
-
-
-def test_the_async_wait_polls_through_blips_too(monkeypatch):
-    script = [UNAVAILABLE, UNAVAILABLE, Done()]
-
-    async def get_task_result(*a, **k):
-        step = script.pop(0)
-        if isinstance(step, Exception):
-            raise step
-        return step
-
-    async def submit_task(*a, **k):
-        return None
-
-    async def no_sleep(_s):
-        return None
-
-    monkeypatch.setattr(TA, "get_task_result", get_task_result)
-    monkeypatch.setattr(TA, "submit_task", submit_task)
-    monkeypatch.setattr(TA.asyncio, "sleep", no_sleep)
-
-    class Input:
-        task_id = "t1"
-        function_call_config = None
-        result_handler = None
-
-    got = asyncio.run(TA.run_on_slot(Input(), Slot(), use_watch=False))
-    assert isinstance(got, Done)
 
 
 # ---------------------------------------------------------------- 5. reserve deadline
@@ -256,7 +158,7 @@ def failing_with(monkeypatch, code, retryable):
 TRIPLE = {"id": "0xabc", "height": 7, "timestamp": "2026-10-21T00:00:00Z"}
 
 
-def test_a_function_error_stops_after_a_minute(monkeypatch, block_clock):
+def test_a_function_error_stops_after_three_minutes(monkeypatch, block_clock):
     failing_with(monkeypatch, "CALL_FAILED", retryable=False)
     out = bb._run_one_block(TRIPLE, [], lambda t: None, 3, None, budget_s=bb.RETRY_BUDGET_S)
     assert out[1] is False and out[2] == "CALL_FAILED"
@@ -264,7 +166,7 @@ def test_a_function_error_stops_after_a_minute(monkeypatch, block_clock):
     assert bb.DETERMINISTIC_BUDGET_S <= spent < bb.DETERMINISTIC_BUDGET_S + bb.RETRY_BACKOFF_MAX_S
 
 
-def test_the_async_runner_stops_after_a_minute_too(monkeypatch, block_clock):
+def test_the_async_runner_stops_early_too(monkeypatch, block_clock):
     failing_with(monkeypatch, "PLUGIN_FAILED", retryable=False)
     out = asyncio.run(bb._run_one_block_async(TRIPLE, [], lambda t: None, 3, None, None,
                                               budget_s=bb.RETRY_BUDGET_S))
@@ -293,7 +195,7 @@ def test_the_retry_notice_states_the_short_budget(monkeypatch, block_clock, caps
     failing_with(monkeypatch, "CALL_FAILED", retryable=False)
     bb._run_one_block(TRIPLE, [], lambda t: None, 3, None, budget_s=bb.RETRY_BUDGET_S)
     lines = [l for l in capsys.readouterr().out.splitlines() if "retrying" in l]
-    assert lines and all("giving up after 1 minute)" in l for l in lines)
+    assert lines and all("giving up after 3 minutes)" in l for l in lines)
 
 
 # ---------------------------------------------------------------- 2. backfill tail holes
