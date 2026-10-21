@@ -15,6 +15,7 @@ import heapq
 import math
 import os
 import queue
+import sys
 import threading
 import time
 import traceback
@@ -68,6 +69,11 @@ REPAIR_MAX_S = 30 * 60               # a hole taking longer than this at the rep
 REPAIR_SLOW_AFTER_SCANS = 3          # a height that failed this many scans in a row is reported and retried less often...
 REPAIR_SLOW_RETRY_S = 5 * 60         # ... once every this many seconds, forever: repair never gives a height up
 REPAIR_RENOTICE_SCANS = 3            # the big-hole notice repeats after this many scans without the holes shrinking
+# Realtime phase: a source far behind the others (see _BacklogWatch)
+BACKLOG_CHECK_S = 5                  # how often realtime looks at what the subscription holds back / dropped
+BACKLOG_WARN_S = 10 * 60             # the "a source is far behind" warning repeats this often while it lasts
+SKIPPED_NOTICE_S = 60                # at most one "heights a source skipped" line per this many seconds
+UPSTREAM_DIVERGE_S = 60 * 60         # startup: upstreams further apart than this many seconds of blocks get a warning
 REALTIME_RESTART_WAIT_S = 10         # how long to wait before resubscribing after the realtime phase died (avoid spinning)
 PUMP_JOIN_S = 10                     # ceiling on waiting for the block-reader thread to wind down when leaving realtime
 _STREAM_END = object()               # sentinel in the queue: the block-reader thread finished
@@ -798,8 +804,7 @@ class _HoleRepair:
             self._head, self._interval_s = ready, interval_s
             if top < self.origin:
                 return
-            holes = _missing_ranges(
-                _covered_intervals(self.target, wait_out_throttle=False), self.origin, top)
+            holes = self._find_holes(top)
         except Exception as e:  # noqa: BLE001 -- a failed look must not take anything down
             print(f"[update][repair] could not scan {self.target}._height this round "
                   f"({type(e).__name__}: {e}); trying again in {int(REPAIR_SCAN_S // 60)} minutes",
@@ -824,6 +829,11 @@ class _HoleRepair:
         self._announced = todo
         big = [(lo, hi) for lo, hi in self._ranges if (hi - lo + 1) / speed(lo) > REPAIR_MAX_S]
         self._notice_big(big, lambda lo, hi: (hi - lo + 1) / speed(lo))
+
+    def _find_holes(self, top):
+        """The heights in [origin, top] never processed: the gaps in the target's `_height`."""
+        return _missing_ranges(
+            _covered_intervals(self.target, wait_out_throttle=False), self.origin, top)
 
     def _waiting(self):
         """Heights on the slow schedule whose next retry is not due yet."""
@@ -931,6 +941,207 @@ class _HoleRepair:
         else:
             print(f"[update][repair] ⚠ height {height:,} still failing after {n} attempts "
                   f"({code}{detail}); next retry in {every}", flush=True)
+
+
+class _DroppedRepair(_HoleRepair):
+    """The hole repair of a target without `_height` (an L1 or time table): it fills the height
+    ranges the subscription dropped (see _BacklogWatch) instead of the gaps in `_height`.
+
+    A source far behind the others makes the subscription stop holding heights it cannot align
+    yet (blockdb-py caps what it holds) and hand them over as ranges. A block target finds those
+    heights again in its own `_height`; this target has none, so the ranges are the only record of
+    them -- kept in memory, and filled once every upstream has reached them, at the same speed and
+    under the same rules as the block-target repair (lowest first, only in the places realtime
+    leaves free, never giving a height up). Lost on a restart: the warning prints the
+    `pipe.backfill(...)` for each range so a person can still run it then.
+    """
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self._pending = []                 # ascending, merged [(lo, hi), ...] still to fill
+        self._pending_lock = threading.Lock()
+
+    def add(self, ranges):
+        """Queue dropped ranges (called by realtime's thread; this one fills them)."""
+        with self._pending_lock:
+            self._pending = _merge_ranges(self._pending + [tuple(r) for r in ranges])
+
+    def pending(self):
+        with self._pending_lock:
+            return list(self._pending)
+
+    def scan(self, frontier, interval_s, rate_for=None):
+        if not self.pending():         # nothing dropped: no reads at all (the common case)
+            self._last_scan = self._clock()
+            self._ranges, self._buffer = [], []
+            return
+        super().scan(frontier, interval_s, rate_for)
+
+    def _find_holes(self, top):
+        lo_bound = self.origin
+        with self._pending_lock:
+            return [(max(lo, lo_bound), min(hi, top)) for lo, hi in self._pending
+                    if max(lo, lo_bound) <= min(hi, top)]
+
+    def on_result(self, height, ok, code, msg):
+        if ok:
+            with self._pending_lock:
+                self._pending = _without_height(self._pending, height)
+        super().on_result(height, ok, code, msg)
+
+
+class _BacklogWatch:
+    """Realtime's eye on what the subscription holds back and drops (blockdb-py `Subscribe.backlog()`
+    / `take_dropped()`), for the life of an update run -- across resubscribes.
+
+    A height is processed only once every source has it. When one source is far behind -- still
+    backfilling, 500M blocks back on address_used_chain.arb (2026-10) -- the subscription used to
+    hold every block of the others until the process ran out of memory, having processed nothing
+    and said nothing. blockdb-py now caps what it holds and drops the rest as height ranges; this
+    is where that becomes visible and gets filled:
+
+    - **Warned** on stderr as soon as heights are dropped at the cap, and every BACKLOG_WARN_S while
+      it goes on: who is behind and by how much, what was dropped, and what to do (backfill the
+      lagging source first; the `pipe.backfill(...)` for a big gap). One line when it is over.
+    - **Filled** once the lagging source catches up: a block target's hole repair finds the dropped
+      heights in `_height` by itself (the same reconciliation also covers a source that caught up
+      by bundle writes, which emit no events); a target without `_height` is handed the ranges
+      (`_DroppedRepair`).
+    - Heights a source **skipped** (an event lost on the way, a bundle write) are dropped too once
+      nothing can complete them; they go the same way, with a plain line rather than a warning.
+
+    It never stops realtime and never raises: the process stays up, which is the point.
+    """
+
+    def __init__(self, target, upstream_names, repair=None, *, has_height=True, clock=time.monotonic):
+        self.target = target
+        self.upstream_names = upstream_names
+        self.repair = repair
+        self.has_height = has_height
+        self._clock = clock
+        self.dropped = []                  # every range dropped this run, merged (for the warning)
+        self._sub = None                   # the subscription the counters below belong to
+        self._cap_seen = 0
+        self._skip_seen = 0
+        self._last_check = None
+        self._capping_at = None            # last time heights were dropped at the cap
+        self._warned_at = None             # last warning; None = not warning
+        self._skipped = 0                  # skipped heights not announced yet
+        self._skip_said_at = None
+
+    @property
+    def lagging(self) -> bool:
+        """True while the "a source is far behind" warning stands."""
+        return self._warned_at is not None
+
+    def check(self, sub):
+        now = self._clock()
+        if self._last_check is not None and now - self._last_check < BACKLOG_CHECK_S:
+            return
+        self._last_check = now
+        if not hasattr(sub, "backlog"):
+            return                         # an older blockdb-py: it holds without a cap, nothing to read
+        if sub is not self._sub:           # a resubscribe starts the counters over
+            self._sub, self._cap_seen, self._skip_seen = sub, 0, 0
+        ranges = sub.take_dropped()
+        if ranges:
+            # for the warning only (the repair keeps its own), so a long run keeps the latest
+            self.dropped = _merge_ranges(self.dropped + [tuple(r) for r in ranges])[-1000:]
+            if self.repair is not None and hasattr(self.repair, "add"):
+                self.repair.add(ranges)
+        b = sub.backlog()
+        at_cap = b.get("dropped_at_cap", 0)
+        skipped = b.get("dropped_blocks", 0) - at_cap
+        cap_new, self._cap_seen = at_cap - self._cap_seen, at_cap
+        skip_new, self._skip_seen = skipped - self._skip_seen, skipped
+
+        if cap_new > 0:
+            self._capping_at = now
+            if self._warned_at is None or now - self._warned_at >= BACKLOG_WARN_S:
+                self._warned_at = now
+                self._warn(b)
+        elif self._warned_at is not None and now - self._capping_at >= BACKLOG_WARN_S:
+            self._warned_at = None
+            print(f"[update][realtime] the upstream tables are level again: nothing dropped for "
+                  f"{_fmt_duration(BACKLOG_WARN_S)}. {self._dropped_blocks():,} blocks were dropped "
+                  f"while one lagged; {self._who_fills()}.", flush=True)
+
+        if skip_new > 0:
+            self._skipped += skip_new
+        if self._skipped and (self._skip_said_at is None
+                              or now - self._skip_said_at >= SKIPPED_NOTICE_S):
+            self._skip_said_at = now
+            print(f"[update][realtime] {self._skipped:,} height(s) a source skipped (an event lost "
+                  f"on the way, or a range written as bundles) could not be aligned; "
+                  f"{self._who_fills()}.", flush=True)
+            self._skipped = 0
+
+    def _dropped_blocks(self):
+        return sum(hi - lo + 1 for lo, hi in self.dropped)
+
+    def _who_fills(self):
+        if self.has_height:
+            return "the hole repair fills them once every upstream has reached them"
+        if self.repair is not None:
+            return ("they are filled from memory once every upstream has reached them "
+                    "(lost if this process restarts first)")
+        return "nothing fills them here: run pipe.backfill(...) for them"
+
+    def _warn(self, b):
+        err = sys.stderr
+        try:
+            heights = _upstream_heights(self.upstream_names, wait_out_throttle=False)
+        except Exception:  # noqa: BLE001 -- a warning must not take realtime down
+            heights = {}
+        if len(heights) >= 2:
+            top = max(heights.values())
+            lag_name, lag_height = min(heights.items(), key=lambda kv: kv[1])
+            parts = ", ".join(f"{n}={h:,}" for n, h in heights.items())
+            print(f"[update][realtime] ⚠ {lag_name} is {top - lag_height:,} blocks behind the "
+                  f"other upstream tables of {self.target} ({parts}).", file=err, flush=True)
+        else:   # consensus unreadable right now: fall back to what each source delivered
+            seen = {t: lo_hi[1] for t, lo_hi in (b.get("seen") or {}).items() if lo_hi}
+            lag_name = min(seen, key=seen.get) if seen else "an upstream table"
+            lag_height = seen.get(lag_name, 0) if seen else 0
+            print(f"[update][realtime] ⚠ {lag_name} is far behind the other upstream tables of "
+                  f"{self.target}.", file=err, flush=True)
+        head = ", ".join(f"[{lo:,}, {hi:,}]" for lo, hi in self.dropped[:3])
+        more = f" ... {len(self.dropped):,} ranges in all" if len(self.dropped) > 3 else ""
+        print(f"[update][realtime]   A height is processed only once every source has it, so "
+              f"nothing above {lag_height:,} can be processed until {lag_name} catches up. To keep "
+              f"memory bounded the subscription no longer holds those heights: "
+              f"{self._dropped_blocks():,} blocks dropped so far ({head}{more}).", file=err, flush=True)
+        print(f"[update][realtime]   What to do: backfill {lag_name} first. Once it has caught up, "
+              f"{self._who_fills()}; for a large gap it is much faster to run:", file=err, flush=True)
+        for lo, hi in self.dropped[:5]:
+            print(f"[update][realtime]     pipe.backfill(start={lo}, end={hi})", file=err, flush=True)
+        if len(self.dropped) > 5:
+            print(f"[update][realtime]     ... and {len(self.dropped) - 5:,} more", file=err, flush=True)
+
+
+def _merge_ranges(ranges):
+    """Ascending, merged (overlapping and adjacent joined) copy of `[(lo, hi), ...]`."""
+    out = []
+    for lo, hi in sorted(ranges):
+        if out and lo <= out[-1][1] + 1:
+            out[-1] = (out[-1][0], max(out[-1][1], hi))
+        else:
+            out.append((lo, hi))
+    return out
+
+
+def _without_height(ranges, h):
+    """`ranges` (ascending, merged) with height `h` taken out."""
+    out = []
+    for lo, hi in ranges:
+        if lo <= h <= hi:
+            if lo < h:
+                out.append((lo, h - 1))
+            if h < hi:
+                out.append((h + 1, hi))
+        else:
+            out.append((lo, hi))
+    return out
 
 
 class _Ticker:
@@ -1805,6 +2016,30 @@ class Pipeline:
         deferred.put_back([h for h in heights if h not in got])
         return [got[h] for h in heights if h in got]
 
+    def _warn_if_upstream_diverges(self, pacer):
+        """Say at startup when the upstream tables are far apart (more than UPSTREAM_DIVERGE_S of
+        blocks): a height is processed only once every source has it, so the pipeline will
+        process nothing above the lagging one -- better known now than from a warning hours in.
+        Only says; a failed look says nothing."""
+        names = self._upstream_names()
+        interval = getattr(pacer, "interval_s", None)
+        if len(names) < 2 or not interval:
+            return
+        try:
+            heights = _upstream_heights(names, wait_out_throttle=False)
+        except Exception:  # noqa: BLE001 -- a startup hint must not stop the pipeline
+            return
+        top = max(heights.values())
+        lag_name, lag_height = min(heights.items(), key=lambda kv: kv[1])
+        gap = top - lag_height
+        if gap * interval <= UPSTREAM_DIVERGE_S:
+            return
+        parts = ", ".join(f"{n}={h:,}" for n, h in heights.items())
+        print(f"[update] ⚠ {lag_name} is {gap:,} blocks (~{_fmt_duration(gap * interval)}) behind "
+              f"the other upstream tables ({parts}). A height is processed only once every source "
+              f"has it, so this pipeline processes nothing above {lag_height:,} until it catches "
+              f"up. Backfill {lag_name} first.", file=sys.stderr, flush=True)
+
     def _idle_status(self, idle_s):
         """Print a "who are we waiting on" line when the realtime phase has had nothing to process
         for a while. **It only logs, it takes no action.**
@@ -1834,7 +2069,7 @@ class Pipeline:
               f"waiting for the next subscription event). Upstream consensus heights: {parts}", flush=True)
 
     def _subscribe_and_process(self, make_handler, lookback, *, max_blocks=None, origin=0,
-                               pacer=None, repair=None, deferred=None):
+                               pacer=None, repair=None, deferred=None, backlog_watch=None):
         """Open the subscription (replaying `lookback` blocks first) and submit one block task per
         block that arrives.
 
@@ -1971,6 +2206,8 @@ class Pipeline:
         try:
             while True:
                 _reap()
+                if backlog_watch is not None:
+                    backlog_watch.check(sub)     # self-throttled; warns about a source far behind
                 if repair is not None:
                     # the lowest height realtime has not finished: in flight, deferred, or the next
                     # it gets from the queue
@@ -2009,7 +2246,10 @@ class Pipeline:
                     except queue.Empty:
                         idle = time.monotonic() - last_block
                         if idle >= IDLE_CHECK_S and not running and not len(deferred):
-                            self._idle_status(idle)   # prints one status line, takes no action
+                            # while a source is far behind, its warning says why nothing comes;
+                            # "normal, waiting" would contradict it
+                            if backlog_watch is None or not backlog_watch.lagging:
+                                self._idle_status(idle)   # prints one status line, takes no action
                             last_block = time.monotonic()
                         continue
                 last_block = time.monotonic()
@@ -2088,6 +2328,12 @@ class Pipeline:
 
         - L1 or time-table target: no height progress, so filling is skipped and realtime starts
           immediately.
+        - **A source far behind the others** (still backfilling): a height is processed only once
+          every source has it, so nothing above the lagging one is processed until it catches up.
+          Said at startup, and on stderr every 10 minutes while the subscription drops the heights
+          it can no longer hold (it used to hold them all, until the process ran out of memory).
+          The dropped heights are filled once the source catches up: by the hole repair for a block
+          target, from the dropped ranges (in memory) for an L1/time target. See _BacklogWatch.
 
         Status is printed throughout: filling or realtime, which height was processed, and who we
         are waiting on while idle. Users need no print of their own.
@@ -2104,25 +2350,47 @@ class Pipeline:
             _print_submit_caveat(self.target)
             print("=" * 56, flush=True)
             pacer = self._make_pacer()
+            self._warn_if_upstream_diverges(pacer)
             deferred = _Deferred()     # kept across resubscribes
-            while True:   # L1: a long-running subscription; resubscribe when the subscription side ends for good (no heights, so no holes to fill)
-                if self._subscribe_and_process(make_handler, lookback, pacer=pacer,
-                                               deferred=deferred):
-                    return   # only max_blocks (tests) reaches this
-                print("[update] resubscribing...", flush=True)
+            # No `_height` to find holes in, so only what the subscription drops (a source far
+            # behind, a skipped height) is filled, from the ranges it hands over -- and only with
+            # block sources: without heights nothing can be dropped or filled by height.
+            repair = None
+            try:
+                chain = self._chain()
+            except RuntimeError:
+                chain = None
+            if chain is not None:
+                repair = _DroppedRepair(self.target, chain, self._origin_height(),
+                                        self._upstream_names())
+                repair.start(pacer, self._trigger_sources(), make_handler)
+            watch = _BacklogWatch(self.target, self._upstream_names(), repair, has_height=False)
+            try:
+                while True:   # L1: a long-running subscription; resubscribe when the subscription side ends for good
+                    if self._subscribe_and_process(make_handler, lookback, pacer=pacer,
+                                                   repair=repair, deferred=deferred,
+                                                   backlog_watch=watch):
+                        return   # only max_blocks (tests) reaches this
+                    print("[update] resubscribing...", flush=True)
+            finally:
+                if repair is not None:
+                    repair.stop()
 
         chain = self._chain()
         trigger_sources = self._trigger_sources()
         origin = self._origin_height()   # shared by the fill and realtime phases (`_start_height` is cached, so no extra RPCs)
         pacer = self._make_pacer()       # one for both phases: the block interval and task latency carry over
+        self._warn_if_upstream_diverges(pacer)
         self._catch_up(chain, trigger_sources, make_handler, pacer)   # filled once, at startup only
         repair = _HoleRepair(self.target, chain, origin, self._upstream_names())   # kept across resubscribes
         repair.start(pacer, trigger_sources, make_handler)
         deferred = _Deferred()           # kept across resubscribes: nothing queued is lost
+        watch = _BacklogWatch(self.target, self._upstream_names())   # dropped heights: found by repair in `_height`
         try:
             while True:   # realtime forever after: resubscribe when the subscription side ends for good, never going back to filling
                 if self._subscribe_and_process(make_handler, lookback, origin=origin, pacer=pacer,
-                                               repair=repair, deferred=deferred):
+                                               repair=repair, deferred=deferred,
+                                               backlog_watch=watch):
                     return   # only max_blocks (tests) reaches this; in production realtime never "ends normally"
                 print("[update] resubscribing...", flush=True)
         finally:
