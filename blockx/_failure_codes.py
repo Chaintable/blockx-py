@@ -43,6 +43,10 @@ _MEANINGS = {
     "BUILDER_DATA_INVALID":
         "this bundle's source data could not be read as expected, so a rerun will not help. "
         + _REPORT,
+    "CHAIN_BLOCK_MISSING":
+        "chain.block has no row for these heights, so there is no block id to submit them with "
+        "(nothing was run). Usually chain.block has a hole there or has not caught up yet; rerun "
+        "these heights once it has them.",
     "BUILDER_INVALID_CONFIG":
         "the sources were rejected as configured; check each source's table_id, func_id and "
         "args.",

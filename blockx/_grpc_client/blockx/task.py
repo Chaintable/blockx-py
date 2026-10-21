@@ -164,10 +164,70 @@ def _maybe_warn_waiting(cluster: str, waited_s: float,
 #     task, emit the terminal state and get it through the proxy, so the worker's TIMED_OUT wins
 #     over the client timeout (otherwise there is no clean failure result, just an ugly
 #     TimeoutError).
-#   - without one (task_timeout_ms=0 uses the worker default, whose value the SDK does not know):
-#     fall back to the fixed CEILING.
+#   - without one (task_timeout_ms=0 uses the worker default): wait as long as the worker may let
+#     a task run, WORKER_MAX_TASK_S + GRACE. A shorter ceiling gives up on a task that is still
+#     running, and every caller treats that as a failure and submits the same work again while
+#     the first copy is still going (it used to be 1h against the worker's 8h, which is how long
+#     bundles got run twice). A worker that is actually gone is detected by the result polling
+#     instead (POLL_UNREACHABLE_GIVE_UP_S), not by this ceiling.
 CLIENT_WAIT_GRACE = 30.0
-CLIENT_WAIT_CEILING = float(os.environ.get("BLOCKX_TASK_CLIENT_WAIT_CEILING", "3600"))
+WORKER_MAX_TASK_S = 8 * 3600          # the worker's maxTaskTimeoutMs in the current deployment
+CLIENT_WAIT_CEILING = float(os.environ.get("BLOCKX_TASK_CLIENT_WAIT_CEILING",
+                                           str(WORKER_MAX_TASK_S + CLIENT_WAIT_GRACE)))
+
+# Polling GetTaskResult after the submit. A failed poll says nothing about the task -- it is still
+# running on the worker -- so a blip (the proxy restarting, a single slow answer) is waited out
+# rather than reported: reporting it made the caller resubmit work that was going to finish anyway.
+# Only a worker unreachable for this long in a row is given up on. NOT_FOUND is not waited out: the
+# worker answering "no such task" means it lost it (restarted), and only a resubmit helps.
+POLL_UNREACHABLE_GIVE_UP_S = float(os.environ.get("BLOCKX_POLL_UNREACHABLE_S", "300"))
+POLL_BACKOFF_MAX_S = 10.0
+_POLL_TRANSIENT = frozenset({
+    grpc.StatusCode.UNAVAILABLE,
+    grpc.StatusCode.DEADLINE_EXCEEDED,
+    grpc.StatusCode.RESOURCE_EXHAUSTED,
+    grpc.StatusCode.ABORTED,
+})
+
+
+def is_poll_transient(err) -> bool:
+    """Whether a failed GetTaskResult is worth polling through (see POLL_UNREACHABLE_GIVE_UP_S)."""
+    return isinstance(err, grpc.RpcError) and err.code() in _POLL_TRANSIENT
+
+
+class _PollTolerance:
+    """How long a run of failed polls has lasted, and how long to pause before the next one.
+
+    Shared by the sync and async waits so both give up on the same rule. `failed(err, now)`
+    re-raises *err* when it is not transient or the worker has been unreachable for
+    POLL_UNREACHABLE_GIVE_UP_S; otherwise it returns the pause. `ok()` resets the run.
+    """
+
+    def __init__(self, poll_interval):
+        self._base = max(float(poll_interval or 0), 0.1)
+        self._since = None
+        self._pause = self._base
+
+    def ok(self):
+        self._since = None
+        self._pause = self._base
+
+    def failed(self, err, now):
+        if not is_poll_transient(err):
+            raise err
+        if self._since is None:
+            self._since = now
+        if now - self._since >= POLL_UNREACHABLE_GIVE_UP_S:
+            raise err
+        pause = self._pause
+        self._pause = min(self._pause * 2, POLL_BACKOFF_MAX_S)
+        return pause
+
+
+# One ReserveWorkerSlot call. The coordinator answers in milliseconds; without a deadline a wedged
+# proxy left the call -- and the backfill or realtime loop behind it -- blocked forever with no
+# output, and the "retry other errors within timeout" logic below never got a chance to run.
+RESERVE_RPC_TIMEOUT_S = 10.0
 
 # The proxy throttles the account's rate on **ReserveWorkerSlot only** (2026-09-04, emulator
 # 2813112 "don't throttle on BlockX SubmitTask"): coordinator_server.go and
@@ -349,7 +409,8 @@ def reserve_worker_slot(task_id: str,
         transient = False
         transient_detail = ""
         try:
-            resp = stub.ReserveWorkerSlot(request_cls(task_id=task_id))
+            resp = stub.ReserveWorkerSlot(request_cls(task_id=task_id),
+                                          timeout=RESERVE_RPC_TIMEOUT_S)
             if resp.slot_id:
                 return resp
             transient = True  # empty slot_id = no slot for the moment
@@ -536,19 +597,26 @@ def submit_and_wait(task_input,
             # get_task_result polling. Business errors (RuntimeError) propagate to the caller.
             pass
 
+    tolerance = _PollTolerance(poll_interval)
     while True:
-        resp = get_task_result(task_id, slot_worker_addr=slot_worker_addr,
-                               cluster=cluster)
-        state = getattr(resp, "state", "")
-        if resp.HasField("result") or state in _TERMINAL_STATES:
-            return resp
+        try:
+            resp = get_task_result(task_id, slot_worker_addr=slot_worker_addr,
+                                   cluster=cluster)
+        except grpc.RpcError as e:
+            pause = tolerance.failed(e, time.monotonic())   # re-raises once it is not a blip
+        else:
+            tolerance.ok()
+            state = getattr(resp, "state", "")
+            if resp.HasField("result") or state in _TERMINAL_STATES:
+                return resp
+            pause = poll_interval
         if time.monotonic() >= deadline:
             exec_desc = f"{timeout:.0f}s" if timeout and timeout > 0 else "worker default"
             raise TimeoutError(
                 f"client gave up after {client_wait:.0f}s waiting for task {task_id} result "
                 f"(exec limit={exec_desc}; task may still be terminating on worker)"
             )
-        time.sleep(poll_interval)
+        time.sleep(pause)
 
 
 def _adapt_update_to_get_result(upd) -> "blockx_pb2.GetTaskResultResponse":

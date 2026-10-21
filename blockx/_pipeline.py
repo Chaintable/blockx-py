@@ -454,6 +454,58 @@ def _contiguous_triples(chain, start, end):
         time.sleep(CHAIN_BLOCK_POLL_S)
 
 
+CHAIN_BLOCK_MISSING = "CHAIN_BLOCK_MISSING"   # failure code for a height chain.block has no row for
+
+
+def _missing_msg(chain):
+    return f"chain.block.{chain} has no row for this height, so there is no block id to submit"
+
+
+def _batch_or_gap(chain, start, end, wait_s):
+    """`(triples, gap_end)` for the backfill tail: the contiguous triples from `start`, or -- when
+    `start` itself is missing after `wait_s` -- `([], gap_end)` with `gap_end` the last missing
+    height in `[start, end]` (the one before the next row chain.block does have).
+
+    Unlike catch-up, the backfill tail cannot stop and retry later: a height chain.block lacks has
+    to be reported as a failure, or it silently goes missing from a run whose summary says
+    everything was submitted. Only the batch at the very end of the range is worth waiting on --
+    that is where chain.block trailing the source by a block shows up; a hole further down is not
+    going to fill itself in a minute.
+    """
+    deadline = time.monotonic() + wait_s
+    while True:
+        triples = _fetch_block_triples(chain, start, end)
+        got = []
+        for t in triples:
+            if t["height"] != start + len(got):
+                break
+            got.append(t)
+        if got:
+            return got, None
+        if time.monotonic() >= deadline:
+            return [], (triples[0]["height"] - 1) if triples else end
+        time.sleep(CHAIN_BLOCK_POLL_S)
+
+
+def _fetch_heights(chain, heights):
+    """The chain.block triples of these (possibly scattered) heights, as {height: triple}; heights
+    it still has no row for are left out."""
+    wanted = set(heights)
+    found = {}
+    runs = []
+    for h in sorted(wanted):
+        if runs and h == runs[-1][1] + 1:
+            runs[-1][1] = h
+        else:
+            runs.append([h, h])
+    for lo, hi in runs:
+        for c in range(lo, hi + 1, BATCH):
+            for t in _fetch_block_triples(chain, c, min(hi, c + BATCH - 1)):
+                if t["height"] in wanted:
+                    found[t["height"]] = t
+    return found
+
+
 def _consensus_height(table_name, *, wait_out_throttle=True) -> int:
     """The table's processed [consensus height], asked of blockdb's `GetConsensusHeight` rpc.
 
@@ -1713,44 +1765,64 @@ class Pipeline:
         tail_failures = []
         tail_written = 0
         failed_triples = {}   # height -> triple, kept for the final retries (rescanning is not worth it)
+        missing = set()       # heights chain.block had no row for: no block id, so nothing to submit
+        chain = None
         if block_ranges:
             chain = self._chain()
             total_tail = sum(hi - lo + 1 for lo, hi in block_ranges)
             t0 = time.monotonic()
             first_batch = bundle_summary is None   # no bundle stage before this -> this is the run's first batch
             for lo, hi in block_ranges:
-                for c in range(lo, hi + 1, BATCH):
-                    triples = _fetch_block_triples(chain, c, min(hi, c + BATCH - 1))
-                    if triples:
-                        # timeout defaults to None = the server maximum; a failure of the very
-                        # first block of the first batch aborts (the trial-run check)
-                        d, f, w = run_blocks(triples, trigger_sources, make_handler,
-                                             retry=0, fail_fast=False,
-                                             abort_if_first_fails=first_batch)
-                        first_batch = False
-                        tail_done += d
-                        tail_failures += f
-                        tail_written += w
-                        by_height = {t["height"]: t for t in triples}
-                        for h, _c, _m in f:
-                            failed_triples[h] = by_height[h]
+                cursor = lo - 1
+                while cursor < hi:
+                    top = min(hi, cursor + BATCH)
+                    triples, gap_end = _batch_or_gap(
+                        chain, cursor + 1, top, CHAIN_BLOCK_WAIT_S if top == end else 0)
+                    if not triples:
+                        # Reported, not skipped: these heights would otherwise vanish from a run
+                        # that reports everything as submitted.
+                        for h in range(cursor + 1, gap_end + 1):
+                            missing.add(h)
+                            tail_failures.append((h, CHAIN_BLOCK_MISSING, _missing_msg(chain)))
+                        cursor = gap_end
                         _print_tail_progress(tail_done + len(tail_failures), total_tail, t0)
+                        continue
+                    # timeout defaults to None = the server maximum; a failure of the very
+                    # first block of the first batch aborts (the trial-run check)
+                    d, f, w = run_blocks(triples, trigger_sources, make_handler,
+                                         retry=0, fail_fast=False,
+                                         abort_if_first_fails=first_batch)
+                    first_batch = False
+                    tail_done += d
+                    tail_failures += f
+                    tail_written += w
+                    by_height = {t["height"]: t for t in triples}
+                    for h, _c, _m in f:
+                        failed_triples[h] = by_height[h]
+                    cursor = triples[-1]["height"]
+                    _print_tail_progress(tail_done + len(tail_failures), total_tail, t0)
 
         # -- final retry sweep -- (see the RETRY_ROUNDS comment for why nothing is retried midway)
         retry_rounds = 0
         retry_recovered = 0
         for rnd in range(1, RETRY_ROUNDS + 1):
             bad_bundles = list(bundle_summary.failed_bundles) if bundle_summary else []
-            bad_blocks = [failed_triples[h] for h in sorted(failed_triples)]
-            if not bad_bundles and not bad_blocks:
+            if not bad_bundles and not failed_triples and not missing:
                 break
-            n_bad = len(bad_bundles) * BUNDLE_SIZE + len(bad_blocks)
+            n_bad = len(bad_bundles) * BUNDLE_SIZE + len(failed_triples) + len(missing)
             print(f"[backfill] -- automatic retry, round {rnd}/{RETRY_ROUNDS} --", flush=True)
             print(f"[backfill] {n_bad:,} blocks did not go through; pausing {RETRY_WAIT_S}s before "
                   f"rerunning just those (anything that already succeeded is not rerun; repeated "
                   f"writes are idempotent anyway)", flush=True)
             time.sleep(RETRY_WAIT_S)
             retry_rounds = rnd
+            if missing:
+                # chain.block may have caught up in the meantime; whatever it now has is retried
+                # like any other failed block
+                found = _fetch_heights(chain, missing)
+                failed_triples.update(found)
+                missing -= set(found)
+            bad_blocks = [failed_triples[h] for h in sorted(failed_triples)]
             if bad_bundles:
                 # Rerun only the bundles that failed (not contiguous, hence run_bundle_ids rather
                 # than the range version).
@@ -1763,11 +1835,14 @@ class Pipeline:
                                      retry=0, fail_fast=False)
                 tail_done += d
                 tail_written += w
-                tail_failures = list(f)
                 still = {h for h, _c, _m in f}
                 failed_triples = {h: t for h, t in failed_triples.items() if h in still}
+            else:
+                f = []
+            tail_failures = list(f) + [(h, CHAIN_BLOCK_MISSING, _missing_msg(chain))
+                                       for h in sorted(missing)]
             left = ((len(bundle_summary.failed_bundles) if bundle_summary else 0) * BUNDLE_SIZE
-                    + len(failed_triples))
+                    + len(failed_triples) + len(missing))
             retry_recovered += n_bad - left
             if left:
                 tail = ", moving to the next round" if rnd < RETRY_ROUNDS else ", out of retries, see the summary below"

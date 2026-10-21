@@ -49,7 +49,7 @@ def test_reserve_queues_through_the_rate_limit(monkeypatch):
         def __init__(self, channel):
             pass
 
-        def ReserveWorkerSlot(self, req):
+        def ReserveWorkerSlot(self, req, timeout=None):
             attempts.append(1)
             if len(attempts) < 5:
                 raise RATE_LIMIT
@@ -70,7 +70,7 @@ def test_reserve_still_raises_on_a_real_failed_precondition(monkeypatch):
         def __init__(self, channel):
             pass
 
-        def ReserveWorkerSlot(self, req):
+        def ReserveWorkerSlot(self, req, timeout=None):
             raise SLOT_LOST
 
     monkeypatch.setitem(task._COORDINATOR_STUBS, task.CLUSTER_BLOCK, (Stub, lambda task_id: None))
