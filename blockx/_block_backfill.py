@@ -29,7 +29,7 @@ from blockx._async_engine import map_submit
 from blockx._backfill import _fmt_duration, _written_rows
 from blockx._call_config import BlockCallConfig
 from blockx._errors import failure_of
-from blockx._failure_codes import meaning
+from blockx._failure_codes import meaning, one_line
 from blockx._task import TaskBuilder
 
 DEFAULT_BLOCK_CONCURRENCY = 1
@@ -98,9 +98,8 @@ def _judge(result):
     if bool(result.task_result.success):
         return (True, None, "", _written_rows(result), False)
     code = getattr(result.task_result, "failure_code", "") or "UNKNOWN"
-    msg = (getattr(result.task_result, "failure_message", "")
-           or getattr(result.task_result, "message", "")
-           or "")
+    msg = one_line(getattr(result.task_result, "failure_message", "")
+                   or getattr(result.task_result, "message", ""))
     retryable = bool(getattr(result.task_result, "retryable", True))
     return (False, code, msg, 0, (not retryable) and code in DETERMINISTIC_CODES)
 

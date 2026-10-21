@@ -107,6 +107,7 @@ message ExecuteResult {
   string               failure_code    = 1;
   bool                 retryable       = 2;
   repeated PluginResult plugin_results = 3;
+  string               failure_message = 4; // Human-readable task failure detail.
 }
 
 message TaskResult {
