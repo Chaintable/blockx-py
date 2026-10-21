@@ -22,7 +22,7 @@ ChainTable blockX Python SDK —— 任务层。
 pip install git+https://github.com/Chaintable/blockx-py.git@main
 ```
 
-需配套 `blockdb-py`（用于 `BlockTable` / `Subscribe` 等）：
+需配套 `blockdb-py`（用于 `EventTable` / `Subscribe` 等，`Pipeline` 运行时也要它）：
 
 ```bash
 pip install git+https://github.com/Chaintable/blockdb-py.git@main
@@ -50,7 +50,7 @@ export PROXY_SOCKET_PATH=/tmp/chaintable-proxy.sock
 | `BLOCKDB_CLIENT_MODE=mock` | 离线 mock（也可运行时 `from blockx._grpc_client import mode; mode.set_mock(True)`） |
 | `BLOCKDB_DEBUG=1` | 调试模式：不落库，只把「会写什么」打进调试日志（与 blockdb-py 共用） |
 | `INSTANCE_ID` | notebook 实例 id，SDK 每次 RPC 透传给 blockx（`x-instance-id`），排查日志时按它捞 |
-| `BLOCKX_GRPC_MAX_RETRY` | 只读 RPC 的重试次数上限（默认 3） |
+| `BLOCKX_GRPC_MAX_RETRY` | 遇到 `UNAVAILABLE` 时单次 RPC 最多尝试几次（默认 3）。对所有非流式 RPC 生效，包括 `ReserveWorkerSlot` / `SubmitTask` |
 
 ## 快速上手
 
@@ -67,7 +67,7 @@ pipe = Pipeline(
     }],
     target="token.token_transfer.op",
     # requires=[...],                 # 可选：函数里要点查、需高度对齐的严格依赖表
-    # condition=("ts", "if_larger"),  # 可选：写 L1 普通表时的幂等条件
+    # condition=("ts", IF_LARGER),    # 可选：写 L1 普通表时的幂等条件（from blockdb import IF_LARGER）
     # readiness=Committed,            # 默认 RowsReady：上游一"可读"就提交任务，不等落库，早几百毫秒（from blockdb import Committed）
 )
 
@@ -79,17 +79,17 @@ pipe.backfill(start=25_000_001, end=25_100_000)   # 历史回填（整段 bundle
 **`func_id` 只收已注册的 function id**——block / bundle 两条 builder 不认内联代码；
 想临时试点东西用 `DirectCallConfig`，它保留了内联那条路。
 
-目标是 L2 块表还是 L1 普通表自动判定，bundle 换算 / 集群路由 / 抢 slot / 多表对齐都不用管。
-细节见 [`docs/api_reference.md`](docs/api_reference.md#pipeline--trigger--source_row--上层封装推荐)。
+目标是 L2 块表、时间表还是 L1 普通表自动判定，bundle 换算 / 集群路由 / 抢 slot / 多表对齐都不用管。
+参数细节见 docstring：`help(Pipeline)` / `help(Pipeline.backfill)` / `help(Pipeline.update)`。
 
 §1.1 手搭：单源表 → 单目标表（实时订阅 + 任务下发）：
 
 ```python
 from blockx import ROW, BlockCallConfig, BlockTableWriteHandler, TaskBuilder
-from blockdb import BlockTable
-from blockdb import Subscribe   # L2 Subscribe
+from blockdb import EventTable, Subscribe
 
 
+# 已注册为 token.trace_to_token_transfer 的函数体，仅示意：它在 worker 里跑，不在这里调用
 def trace_to_token_transfer(record, chain_id):
     # 注意：worker 当前把 FLOAT 列以 str 传入，先 float 转一次再比较
     raw_v = record.get('value')
@@ -114,7 +114,7 @@ sub = Subscribe(tables=trace_table)
 
 for block in sub.listen():
     call_config = BlockCallConfig(
-        block_id=block.id,
+        block_id=block.block_id,
         sources=[{
             "table_id":  trace_table,
             "func_id":   "token.trace_to_token_transfer",
@@ -126,7 +126,7 @@ for block in sub.listen():
 
     result = task.submit()
     if not result.task_result.success:
-        print(f"h={block.height} failed: {result.error}")
+        print(f"h={block.block_height} failed: {result.error}")
 ```
 
 `task.submit()` 走完整流程：`Coordinator.ReserveWorkerSlot` → `Worker.SubmitTask` →
@@ -147,18 +147,20 @@ handler = NormalTableWriteHandler(target='token.token_transfer.eth')
 ```
 
 **可选的条件更新（`condition`）**——只有新值在某列上比库里现存值更小 / 更大才覆盖，
-乱序 / 重放写入下天然幂等（与 `blockdb-py` 的 `upsert_rows(condition=...)` 同一套语义）：
+乱序 / 重放写入下天然幂等（与 `blockdb-py` 的 `NormalTable.write(rows, condition=...)` 同一套语义）：
 
 ```python
+from blockdb import IF_SMALLER
+
 # 只保留更早的 first_seen_at：晚到的更大时间戳不会覆盖
 handler = NormalTableWriteHandler(
     target='token.token_transfer.eth',
-    condition=('first_seen_at', 'UpdateIfSmaller'),   # 或 'UpdateIfLarger'
+    condition=('first_seen_at', IF_SMALLER),   # 或 IF_LARGER
 )
 ```
 
 - `condition` **可选**：不传则 wire 里完全没有这个字段，就是普通 upsert。
-- policy 取 `UpdateIfSmaller` / `UpdateIfLarger`；也兼容 `if_smaller` / `if_larger` / `smaller` / `larger` 等写法。
+- 推荐用 blockdb-py 的常量 `IF_SMALLER` / `IF_LARGER`，和 `NormalTable.write` 写法一致；字符串 `UpdateIfSmaller` / `if_smaller` / `smaller` 等也兼容。
 - `condition` 列不能为空、不能是主键 `id`，非法值在构造 handler 时立即报错。
 - 整条任务的搭法和 §1.1 完全一样，只是把 handler 从 `BlockTableWriteHandler` 换成 `NormalTableWriteHandler`。
 
@@ -190,8 +192,11 @@ def price_at(block):
 
 ## 已知约束 / 注意事项
 
-- **Function 暂只支持 inline 模式**：`func=callable` 会用 `inspect.getsource`
-  抓函数体并自动 `_ = <name>` 别名给 worker（worker 入口约定为 `_`）。函数体内**不能引用模块全局名**，常量/辅助变量请直接内联，用到的模块要在函数体内重新 `import`。Function service 未上线前 `Function(mode='remote')` 不可用。
+- **内联代码只有 `DirectCallConfig` 收**：`Pipeline` / `BlockCallConfig` / `BundleCallConfig` 的 `func_id`
+  只认已注册的 function id。`DirectCallConfig(func_id=<callable 或 Function(source_code=...)>)` 会用
+  `inspect.getsource` 抓函数体并自动加 `_ = <name>` 别名给 worker（worker 入口约定为 `_`）。函数体内
+  **不能引用模块全局名**，常量/辅助变量请直接内联，用到的模块要在函数体内重新 `import`。
+  `Function(mode='remote')` 暂不可用。
 - **函数只管算，不管写**：返回 `dict` / `list[dict]`（`None` = 丢弃该行），由 ResultHandler 统一落库，别在函数里自己写表。
 - **数据列类型还原**：worker 当前把 `FLOAT` 等数值列以 `str` 传给函数，做比较 / 算术前需自行 `float()`。
 - **两套集群，由 CallConfig 单独决定**：`BlockCallConfig` / `DirectCallConfig` 走 block 集群，
@@ -205,15 +210,18 @@ def price_at(block):
 - **"成功" ≠ 已落表**：`task_result.success` 只代表 worker 受理并跑完了，写库是后台异步的。
   真实落库进度看目标表的 `_write` 表。
 - **`task_id` 内部生成**：每次 `TaskBuilder.build` 都拿到全新的 uuid。需要 trace 时从 `task.task_id` 读。
-- **mock 模式**：`task_mock` 直接返回 success；`subscribe_mock` 提供假 stream，开发可全程离线。
+- **mock 模式**：`task_mock` 直接返回 success；blockdb-py 的 `subscribe_mock` 提供假 stream，开发可全程离线。
 
 ## 相关 proto
 
 仓库内 `blockx/_grpc_client/proto/`：
 
 - `blockx.proto` —— `worker.v1.WorkerService`（`RequestTaskSlot` / `SubmitTask` /
-  `GetTaskResult` / `WatchTasks`）
-- `coordinator.proto` —— `coordinator.v1.CoordinatorService.ReserveWorkerSlot`
+  `GetTaskResult` / `WatchTasks`），block 集群
+- `coordinator.proto` —— `coordinator.v1.CoordinatorService.ReserveWorkerSlot`，block 集群
+- `bundle_worker.proto` / `bundle_coordinator.proto` —— bundle 集群的同一套接口
+  （`bundleworker.v1` / `bundlecoordinator.v1`，复用 worker.v1 的消息）
+- `sync_invoker.proto` —— `function.call` 子调用
 
 `make proto` 用 `grpcio-tools` 重新生成 `_generated/*_pb2*.py`。
 
