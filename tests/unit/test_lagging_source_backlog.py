@@ -47,11 +47,17 @@ def push(aligner, table, heights):
             pass
 
 
+TOPS = {TX: 514_619_697, CON: 514_619_698, TOKEN: 4_739_847}   # 各表 _height 的最高高度（10-14 实测）
+
+
 @pytest.fixture
 def consensus(monkeypatch):
     heights = {TX: 514_619_696, CON: 514_619_697, TOKEN: 3_941_120}
     monkeypatch.setattr(P, "_upstream_heights", lambda names, wait_out_throttle=True:
                         {n: heights[n] for n in names})
+    monkeypatch.setattr(P, "_consensus_height", lambda name, wait_out_throttle=True: heights[name])
+    monkeypatch.setattr(P, "_covered_intervals", lambda name, wait_out_throttle=True:
+                        [(0, heights[name]), (heights[name] + 2, TOPS[name])])
     monkeypatch.setattr(blockdb_align, "_query_consensus_height", lambda name: 0)
     return heights
 
@@ -70,7 +76,7 @@ def test_over_the_cap_memory_stops_growing_and_stderr_says_who_lags(consensus, c
     a = blockdb_align.Aligner([TX, CON, TOKEN], [], held_max=1000)
     clock = Clock()
     repair = RecordingRepair()
-    watch = P._BacklogWatch(TARGET, [TX, CON, TOKEN], repair, has_height=False, clock=clock)
+    watch = P._BacklogWatch(TARGET, [TX, CON, TOKEN], (), repair, has_height=False, clock=clock)
 
     held = []
     for start in range(514_600_000, 514_620_000, 2000):
@@ -83,7 +89,8 @@ def test_over_the_cap_memory_stops_growing_and_stderr_says_who_lags(consensus, c
 
     err = capsys.readouterr().err
     assert err.count("⚠") == 1, "首次丢弃立刻警告一次，10 分钟内不重复"
-    assert f"{TOKEN} is {514_619_697 - 3_941_120:,} blocks behind" in err
+    # tx/contract 按订阅里见到的最新块，token_transfer 一个事件没来、按它 _height 的最高高度
+    assert f"{TOKEN} is {514_601_999 - 4_739_847:,} blocks behind" in err, "警告时 tx 见到的最新块"
     assert f"backfill {TOKEN} first" in err
     assert "pipe.backfill(start=514600333, end=514601999)" in err, "警告打的是当时已知的区间"
     assert P._merge_ranges(repair.added) == [(514_600_333, 514_619_999)], "区间交给了 L1 的补块"
@@ -217,7 +224,7 @@ def test_startup_warns_when_upstreams_are_far_apart(consensus, capsys):
                       target=TARGET)
     pipe._warn_if_upstream_diverges(Pacer())
     err = capsys.readouterr().err
-    assert f"⚠ {TOKEN} is {514_619_697 - 3_941_120:,} blocks" in err and "Backfill" in err
+    assert f"⚠ {TOKEN} is {514_619_698 - 4_739_847:,} blocks" in err and "Backfill" in err
 
 
 def test_startup_is_quiet_when_upstreams_are_close(consensus, capsys):
@@ -226,3 +233,28 @@ def test_startup_is_quiet_when_upstreams_are_close(consensus, capsys):
                       target=TARGET)
     pipe._warn_if_upstream_diverges(Pacer())
     assert capsys.readouterr().err == ""
+
+
+def test_startup_ignores_a_source_whose_consensus_an_old_hole_pins(consensus, capsys):
+    """chain.trace.eth 09-11 那种：漏了几个块、共识钉在洞前，但表本身在实时出块。
+    source 是按事件对齐的，它没拖住任何高度，不该报「落后」。"""
+    consensus[TOKEN] = 1_000                 # 共识被老洞钉住
+    TOPS_BACKUP = dict(TOPS)
+    TOPS[TOKEN] = TOPS[TX]                   # 实际写到了链头
+    try:
+        pipe = P.Pipeline(sources=[{"table_id": t, "func_id": "address.f"} for t in (TX, TOKEN)],
+                          target=TARGET)
+        pipe._warn_if_upstream_diverges(Pacer())
+        assert capsys.readouterr().err == ""
+    finally:
+        TOPS.update(TOPS_BACKUP)
+
+
+def test_a_lagging_requires_table_is_named_by_its_consensus(consensus, capsys):
+    """依赖表（requires）拖住高度靠的就是共识（Check B），所以它按共识算。"""
+    consensus[TOKEN] = 1_000
+    pipe = P.Pipeline(sources=[{"table_id": TX, "func_id": "address.f"}], requires=[TOKEN],
+                      target=TARGET)
+    pipe._warn_if_upstream_diverges(Pacer())
+    assert f"⚠ {TOKEN} is {514_619_697 - 1_000:,} blocks" in capsys.readouterr().err
+

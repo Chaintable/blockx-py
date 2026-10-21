@@ -260,6 +260,31 @@ def _upstream_heights(names, *, wait_out_throttle=True) -> dict:
     return {name: _consensus_height(name, wait_out_throttle=wait_out_throttle) for name in names}
 
 
+def _upstream_positions(sources, requires, seen=None) -> dict:
+    """How far each upstream is **as alignment sees it** `{table name: height}`, for telling which
+    one lags: a required table by its consensus height (that is what holds a height back), a source
+    by the highest block it has -- `seen[name] = (lowest, highest)` from the subscription when it
+    delivered something, else the top of its `_height`.
+
+    Not a source's consensus height: an old hole pins that while the table streams live blocks
+    (chain.trace.eth, 2026-09-11: 5 blocks late by 10h), and alignment matches sources by their
+    events, so it would name a table that is not holding anything back.
+    """
+    out = {}
+    for name in sources:
+        if name in requires:
+            continue                   # a dual-membership table is held to its consensus
+        lo_hi = (seen or {}).get(name)
+        if lo_hi:
+            out[name] = lo_hi[1]
+        else:
+            covered = _covered_intervals(name, wait_out_throttle=False)
+            out[name] = max((hi for _lo, hi in covered), default=0)
+    for name in requires:
+        out[name] = _consensus_height(name, wait_out_throttle=False)
+    return out
+
+
 def _block_table_meta(table_name):
     """Check whether a table is an L2 block table; if so return its block_table meta, else None.
 
@@ -1013,9 +1038,11 @@ class _BacklogWatch:
     It never stops realtime and never raises: the process stays up, which is the point.
     """
 
-    def __init__(self, target, upstream_names, repair=None, *, has_height=True, clock=time.monotonic):
+    def __init__(self, target, sources, requires=(), repair=None, *, has_height=True,
+                 clock=time.monotonic):
         self.target = target
-        self.upstream_names = upstream_names
+        self.sources = list(sources)
+        self.requires = list(requires)
         self.repair = repair
         self.has_height = has_height
         self._clock = clock
@@ -1089,8 +1116,9 @@ class _BacklogWatch:
 
     def _warn(self, b):
         err = sys.stderr
+        seen = b.get("seen") or {}
         try:
-            heights = _upstream_heights(self.upstream_names, wait_out_throttle=False)
+            heights = _upstream_positions(self.sources, self.requires, seen)
         except Exception:  # noqa: BLE001 -- a warning must not take realtime down
             heights = {}
         if len(heights) >= 2:
@@ -1099,8 +1127,8 @@ class _BacklogWatch:
             parts = ", ".join(f"{n}={h:,}" for n, h in heights.items())
             print(f"[update][realtime] ⚠ {lag_name} is {top - lag_height:,} blocks behind the "
                   f"other upstream tables of {self.target} ({parts}).", file=err, flush=True)
-        else:   # consensus unreadable right now: fall back to what each source delivered
-            seen = {t: lo_hi[1] for t, lo_hi in (b.get("seen") or {}).items() if lo_hi}
+        else:   # nothing readable right now: fall back to what each source delivered
+            seen = {t: lo_hi[1] for t, lo_hi in seen.items() if lo_hi}
             lag_name = min(seen, key=seen.get) if seen else "an upstream table"
             lag_height = seen.get(lag_name, 0) if seen else 0
             print(f"[update][realtime] ⚠ {lag_name} is far behind the other upstream tables of "
@@ -2021,12 +2049,11 @@ class Pipeline:
         blocks): a height is processed only once every source has it, so the pipeline will
         process nothing above the lagging one -- better known now than from a warning hours in.
         Only says; a failed look says nothing."""
-        names = self._upstream_names()
         interval = getattr(pacer, "interval_s", None)
-        if len(names) < 2 or not interval:
+        if len(self._upstream_names()) < 2 or not interval:
             return
         try:
-            heights = _upstream_heights(names, wait_out_throttle=False)
+            heights = _upstream_positions(self._source_names(), self.requires)
         except Exception:  # noqa: BLE001 -- a startup hint must not stop the pipeline
             return
         top = max(heights.values())
@@ -2364,7 +2391,8 @@ class Pipeline:
                 repair = _DroppedRepair(self.target, chain, self._origin_height(),
                                         self._upstream_names())
                 repair.start(pacer, self._trigger_sources(), make_handler)
-            watch = _BacklogWatch(self.target, self._upstream_names(), repair, has_height=False)
+            watch = _BacklogWatch(self.target, self._source_names(), self.requires, repair,
+                                  has_height=False)
             try:
                 while True:   # L1: a long-running subscription; resubscribe when the subscription side ends for good
                     if self._subscribe_and_process(make_handler, lookback, pacer=pacer,
@@ -2385,7 +2413,7 @@ class Pipeline:
         repair = _HoleRepair(self.target, chain, origin, self._upstream_names())   # kept across resubscribes
         repair.start(pacer, trigger_sources, make_handler)
         deferred = _Deferred()           # kept across resubscribes: nothing queued is lost
-        watch = _BacklogWatch(self.target, self._upstream_names())   # dropped heights: found by repair in `_height`
+        watch = _BacklogWatch(self.target, self._source_names(), self.requires)   # dropped heights: found by repair in `_height`
         try:
             while True:   # realtime forever after: resubscribe when the subscription side ends for good, never going back to filling
                 if self._subscribe_and_process(make_handler, lookback, origin=origin, pacer=pacer,
