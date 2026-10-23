@@ -1,12 +1,8 @@
-"""`BackfillResult.__str__` 崩溃：`self.target` 打错，字段其实叫 `target_table`。
+"""`BackfillResult.__str__` must read `target_table`, the field it actually has.
 
-起因：生产报错，`pipe.backfill()` 跑完打印汇总时抛 `AttributeError: 'BackfillResult' object has
-no attribute 'target'`——每次真正跑完 backfill 都会炸在这一行，用户反而看不到本该有的汇总。
-
-根因：`BackfillResult`（_pipeline.py）的 dataclass 字段叫 `target_table`；紧接着定义的另一个类
-`Pipeline` 才有 `self.target`。`__str__` 里误写成了 `self.target`，是两个类之间的抄错。
-
-跑法：`pytest test/test_backfill_result_str.py`。test/ 在 .gitignore 里，不进 git。
+It used `self.target` -- the attribute of `Pipeline`, defined right after it -- so printing the
+summary at the end of every real `pipe.backfill()` raised `AttributeError: 'BackfillResult'
+object has no attribute 'target'`, and the user never saw the summary.
 """
 
 import sys

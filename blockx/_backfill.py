@@ -387,9 +387,7 @@ def backfill_block_bundles(
                   real concurrency automatically equals "the number of slots the backend can hand
                   out right now" and follows backend scaling; users neither need to nor should set
                   it.
-                  The old 200 ceiling was the **client's thread/pid budget** (one thread per
-                  in-flight task); coroutines removed it, so the ceiling went away with it. An
-                  explicit value still works (as a soft in-flight cap) but can only hold you below
+                  An explicit value still works (as a soft in-flight cap) but can only hold you below
                   what the backend would give.
         retry:   **on-the-spot** retries per bundle (default 2, i.e. at most 3 attempts).
                   `pipe.backfill` passes 0 -- it does not retry midway but sweeps the failures in

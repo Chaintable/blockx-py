@@ -1,10 +1,8 @@
 """Batched submission engine: one in-flight task occupies one **coroutine**, not a thread.
 
-This replaces the old thread pool (`_map_concurrent`). That model was "one thread per in-flight
-task", so concurrency hit the runtime's thread/pid budget (about 150-200 in a small notebook
-container, beyond which you get `RuntimeError: can't start new thread`) -- a number with nothing
-to do with how many slots the backend can hand out, purely a client-side wall. Coroutines have
-no such budget, so the wall is gone.
+One thread per in-flight task would hit the runtime's thread/pid budget (about 150-200 in a small
+notebook container, beyond which you get `RuntimeError: can't start new thread`) -- a number with
+nothing to do with how many slots the backend can hand out. Coroutines have no such budget.
 
 **Who decides concurrency:** when no slot can be reserved the coordinator returns
 `RESOURCE_EXHAUSTED` (or an empty slot_id) and the SDK keeps backing off and retrying (see
@@ -14,8 +12,7 @@ a concurrency number on top.
 
 **Why SlotGate is still needed:** without the thread ceiling, thousands of coroutines would
 reserve at once -- each retrying every 0.1s, so a few thousand of them means tens of thousands
-of QPS against the coordinator, i.e. DDoS-ing ourselves (the thread ceiling used to block that
-as a side effect). So **slot reservation alone** gets a gate: at most N coroutines reserve at
+of QPS against the coordinator, i.e. DDoS-ing ourselves. So **slot reservation alone** gets a gate: at most N coroutines reserve at
 once, and each is released as soon as it wins a slot. Waiting after that does not hold the
 gate -- it just idles and consumes nothing.
 
@@ -194,8 +191,8 @@ def map_submit(items, run_one, *, concurrency=None, label="task",
 
     An ordinary synchronous generator: internally the work goes to the resident event-loop thread
     and results come back through a queue to the **calling thread**, so progress printing, failure
-    printing and summary accumulation all still happen at one point in the calling thread, exactly
-    as in the old threaded version -- no concurrency safety to think about.
+    printing and summary accumulation all happen at one point in the calling thread -- no
+    concurrency safety to think about.
 
     Args:
         items:       the items to process.

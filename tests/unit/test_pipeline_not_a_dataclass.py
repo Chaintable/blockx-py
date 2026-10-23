@@ -13,8 +13,6 @@ in _pipeline.py (blank line between the decorator and `class Pipeline:` is the t
 
 Nothing in this SDK relies on any of that today, but a caller reasonably could -- the fix is to
 just remove the decorator; Pipeline was never meant to have dataclass semantics.
-
-跑法：`pytest test/test_pipeline_not_a_dataclass.py`。test/ 在 .gitignore 里，不进 git。
 """
 
 import sys

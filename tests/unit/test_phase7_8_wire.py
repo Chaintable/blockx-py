@@ -1,9 +1,8 @@
-"""七期 + 八期：call config / handler 的 wire 契约，以及 Pipeline 的新签名。
+"""The call config / handler wire contract, and the Pipeline signature built on it.
 
-契约取自 blockx PR #593 分支上的 Go 结构体 tag，逐字段钉死——这是硬切，SDK 发的字段名跟
-worker 读的对不上就是整批 task 白跑。
+The contract is the Go struct tags of blockx PR #593, pinned field by field: the rename was a
+hard cut, so a field name the worker does not read means a whole batch of tasks run for nothing.
 
-跑法：`pytest test/test_phase7_8_wire.py`。test/ 在 .gitignore 里，不进 git。
 """
 
 import json
@@ -35,7 +34,7 @@ def wire(obj):
     return json.loads(obj.to_proto_config().decode())
 
 
-# ---------------------------------------------------------------- 类型名
+# ---------------------------------------------------------------- type names
 
 @pytest.mark.parametrize("obj,name", [
     (BlockCallConfig(block_id="0x1"), "BlockCallConfig"),
@@ -50,7 +49,7 @@ def test_proto_type_names(obj, name):
     assert obj.to_proto_type() == name
 
 
-# ---------------------------------------------------------------- call config 载荷
+# ---------------------------------------------------------------- call config payloads
 
 def test_block_call_config_payload():
     c = BlockCallConfig(block_id="0xabc", sources=[
@@ -72,7 +71,7 @@ def test_bundle_call_config_payload():
 
 
 def test_direct_call_config_keeps_the_server_payload_keys():
-    """type 改名了，载荷键没改（function / code / callList）。"""
+    """The type was renamed; the payload keys were not (function / code / callList)."""
     c = DirectCallConfig(func_id="demo.add", args_list=[[1, 2], [3, 4]])
     assert wire(c) == {
         "function": "demo.add",
@@ -134,10 +133,11 @@ def test_an_operator_json_string_is_parsed_back():
     assert wire(c)["sources"][0]["operator"] == {"relations": []}
 
 
-# ---------------------------------------------------------------- 只收注册函数
+# ---------------------------------------------------------------- registered functions only
 
 def test_scan_sources_reject_a_callable():
-    """#593 起 block / bundle builder 不认内联代码，提交前就该拦，别等 task 跑完才发现。"""
+    """The block / bundle builders take no inline code, so it is refused before submitting rather
+    than after the task has run."""
     def fn(row):
         return row
 
@@ -156,7 +156,7 @@ def test_scan_sources_need_a_table_id():
 
 
 def test_direct_call_config_still_takes_a_callable():
-    """内联那条路只留在 DirectCallConfig 上——想试点东西就靠它。"""
+    """Inline code is still accepted by DirectCallConfig, the one for trying things out."""
     def _(a, b):
         return a + b
 
@@ -165,7 +165,7 @@ def test_direct_call_config_still_takes_a_callable():
     assert "def _(a, b):" in got["code"]["sourceCode"]
 
 
-# ---------------------------------------------------------------- handler 不带锚点
+# ---------------------------------------------------------------- handlers carry no anchor
 
 def test_handlers_carry_only_a_target():
     assert wire(BlockTableWriteHandler(target="demo.out")) == {"target": "demo.out"}
@@ -174,7 +174,7 @@ def test_handlers_carry_only_a_target():
 
 
 def test_block_table_write_handler_has_no_anchor_argument():
-    """锚点只在 call config 里存一份，两边就不可能对不上。"""
+    """The anchor lives on the call config only, so the two cannot disagree."""
     with pytest.raises(TypeError):
         BlockTableWriteHandler(target="t", block_id="0x1")
     with pytest.raises(TypeError):
@@ -191,7 +191,7 @@ def test_a_handler_without_a_target_is_rejected():
         BlockTableWriteHandler().to_dict()
 
 
-# ---------------------------------------------------------------- 集群路由
+# ---------------------------------------------------------------- cluster routing
 
 @pytest.mark.parametrize("config,cluster", [
     (BlockCallConfig(block_id="0x1"), "block"),
@@ -204,7 +204,8 @@ def test_cluster_comes_from_the_call_config_alone(config, cluster):
 
 
 def test_a_block_writer_needs_an_anchored_config():
-    """DirectCallConfig 没有锚点可给；worker 要等所有 call 跑完才在写入阶段报这个错。"""
+    """DirectCallConfig has no anchor to give; the worker would only say so in the write stage,
+    after every call has run."""
     with pytest.raises(ValueError, match="no anchor"):
         _check_handler_cluster(BlockTableWriteHandler(target="t"), "block",
                                DirectCallConfig(func_id="f"))
@@ -224,7 +225,7 @@ def test_other_handlers_are_not_restricted():
         _check_handler_cluster(handler, "block", DirectCallConfig(func_id="f"))
 
 
-# ---------------------------------------------------------------- bundle 模板
+# ---------------------------------------------------------------- bundle template
 
 def test_the_template_fills_in_a_bundle_id():
     tpl = BundleCallConfigTemplate(sources=[{"table_id": SRC, "func_id": "f"}])
@@ -238,7 +239,7 @@ def test_the_template_is_not_consumed_by_instantiating_it():
     assert wire(tpl.for_bundle(2))["bundleId"] == 2
 
 
-# ---------------------------------------------------------------- 八期 Pipeline
+# ---------------------------------------------------------------- Pipeline
 
 def test_pipeline_takes_sources_target_requires():
     p = Pipeline(
@@ -260,7 +261,7 @@ def test_pipeline_requires_accepts_a_list_and_defaults_to_empty():
 
 
 def test_pipeline_sources_feed_the_call_config_unchanged():
-    """八期 sources 跟七期 call config 是同一个形状，所以能原样传下去。"""
+    """Pipeline sources have the call config's shape, so they are passed down unchanged."""
     p = Pipeline(sources=[{"table_id": SRC, "func_id": "demo.f", "args_tmpl": [ROW]}],
                  target="demo.out")
     c = BlockCallConfig(block_id="0x1", sources=p._trigger_sources())
@@ -280,7 +281,7 @@ def test_pipeline_needs_sources_and_a_target():
 
 
 def test_trigger_class_is_gone():
-    """会议：拿掉 Trigger，sources 直接用 dict，跟 call config 一个格式。"""
+    """No Trigger class: sources are plain dicts in the call config's format."""
     import blockx
     assert not hasattr(blockx, "Trigger")
     assert "Trigger" not in blockx.__all__

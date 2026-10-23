@@ -37,18 +37,13 @@ DEFAULT_RESERVE_RETRY_INTERVAL = 0.1
 
 # The "still waiting" notice printed while waiting for a slot. Not getting a slot is usually
 # normal, not a fault (a full cluster means queueing), but prolonged silence must still reach the
-# user -- one observed case had the bundle cluster saturated: the coordinator answered in 1ms,
-# always with RESOURCE_EXHAUSTED, and let only 6 slots through in 150s. That line is the only clue
-# in such a situation, so the first one must not come too late.
+# user: with the cluster saturated the coordinator can answer RESOURCE_EXHAUSTED for minutes, and
+# that line is the only clue, so the first one must not come too late.
 #
-# It must not, however, *diagnose*. The line used to assert "the cluster has none free right now
-# ... this is normal queueing, not an error ... the backend capacity is probably saturated and
-# needs scaling up" no matter what came back. When the real cause was blockx throttling the
-# caller's traffic, every one of those claims was wrong and pointed the reader at capacity, which
-# cost real debugging time. The SDK cannot tell the two apart on its own, so the rule now is:
-# report what the coordinator actually said, guess only when it said nothing.
-# Noise is handled by two other rules (it used to be "one line per coroutine every 60s", which
-# flooded the output when hundreds of coroutines queued):
+# It must not, however, *diagnose*. A full cluster and blockx throttling the caller look the same
+# from here, and a line that blames capacity sends the reader the wrong way. So: report what the
+# coordinator actually said, guess only when it said nothing.
+# Noise is handled by two rules (hundreds of coroutines queue at once):
 #   1. growing interval: the first line waits RESERVE_WARN_FIRST_S, and each printed line doubles
 #      the interval up to RESERVE_WARN_MAX_S. A full hour is about 7 lines, not 480.
 #   2. globally deduplicated per cluster: the line says "the cluster is full", which is a
@@ -97,8 +92,7 @@ def _maybe_warn_waiting(cluster: str, waited_s: float,
     they have been waiting, plus the status message the coordinator last answered with.
 
     Four wordings, because "waiting for a slot" has four different causes and telling the user
-    the wrong one costs them a debugging session (it already did once: a rate-limited run was
-    told the cluster was out of capacity and probably needed scaling up):
+    the wrong one sends them debugging the wrong thing:
       * `detail` says the proxy is rate-limiting this instance -> say so; it is this run going too
         fast at the coordinator, it clears in milliseconds, and the lever is running less at once.
       * `detail` says the account is being throttled -> say so, and say it clears by itself. The
@@ -167,8 +161,7 @@ def _maybe_warn_waiting(cluster: str, waited_s: float,
 #   - without one (task_timeout_ms=0 uses the worker default): wait as long as the worker may let
 #     a task run, WORKER_MAX_TASK_S + GRACE. A shorter ceiling gives up on a task that is still
 #     running, and every caller treats that as a failure and submits the same work again while
-#     the first copy is still going (it used to be 1h against the worker's 8h, which is how long
-#     bundles got run twice). A worker that is actually gone breaks the watch stream and fails the
+#     the first copy is still going. A worker that is actually gone breaks the watch stream and fails the
 #     result poll, which raises at once; this ceiling is not what catches it.
 CLIENT_WAIT_GRACE = 30.0
 WORKER_MAX_TASK_S = 8 * 3600          # the worker's maxTaskTimeoutMs in the current deployment
@@ -180,9 +173,8 @@ CLIENT_WAIT_CEILING = float(os.environ.get("BLOCKX_TASK_CLIENT_WAIT_CEILING",
 # output, and the "retry other errors within timeout" logic below never got a chance to run.
 RESERVE_RPC_TIMEOUT_S = 10.0
 
-# The proxy throttles the account's rate on **ReserveWorkerSlot only** (2026-09-04, emulator
-# 2813112 "don't throttle on BlockX SubmitTask"): coordinator_server.go and
-# bundle_coordinator_server.go call IsThrottled, the worker servers no longer do. GetTaskResult /
+# The proxy throttles the account's rate on **ReserveWorkerSlot only**: coordinator_server.go and
+# bundle_coordinator_server.go call IsThrottled, the worker servers do not. GetTaskResult /
 # WatchTasks were never throttled either, so a task already accepted always gets its result read
 # back. The rejection is RESOURCE_EXHAUSTED with "throttled for <compute|read|write> operation on
 # service <blockx_worker|blockx_bundle_worker|blockdb_*>".
@@ -285,10 +277,7 @@ def _to_proto_task_input(dto, task_timeout_ms: int = 0) -> "blockx_pb2.TaskInput
 #   reserve      coordinator.v1.CoordinatorService  bundlecoordinator.v1.BundleCoordinatorService
 #   submit/wait  worker.v1.WorkerService            bundleworker.v1.BundleWorkerService
 #
-# The worker split is the newer half (blockx v1.0.34, docs/specs/2026-08-26-bundle-worker-api.md):
-# before it, both deployments served worker.v1.WorkerService and the worker stage was
-# cluster-agnostic. Each worker now registers exactly one service and does **not** fall back to
-# the other, so sending bundle traffic to worker.v1 gets UNIMPLEMENTED -- the cluster has to be
+# Each worker registers exactly one of the two services and does **not** fall back to the other, so sending bundle traffic to worker.v1 gets UNIMPLEMENTED -- the cluster has to be
 # carried all the way down to the worker RPCs, not just to the reserve stage.
 # x-blockx-worker-addr still selects the individual pod; the method path decides which pool that
 # address belongs to.

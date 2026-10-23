@@ -16,9 +16,9 @@ whatever it takes to reach it at the measured task latency:
   - hood (0.1s blocks): recent 30 blocks/s -> ~17 in flight at 0.55s a task; older 20/s -> ~11.
   - Realtime is always recent (Subscribe only replays the last hour), so a realtime backlog is
     worked at the recent speed too.
-  - **MAX_CONCURRENCY = 32**: measured 2026-09-29 on prod with no failure up to 64 in flight
-    (hood 41 blocks/s at 32, eth ~450 rows a block 22 blocks/s at 32); task latency starts
-    climbing past 16, so 32 leaves room for hood's 30/s without going to the edge.
+  - **MAX_CONCURRENCY = 32**: no failures up to 64 in flight (hood 41 blocks/s at 32, eth at
+    ~450 rows a block 22 blocks/s at 32); task latency starts climbing past 16, so 32 leaves room
+    for hood's 30/s without going to the edge.
   - Block age does not change task latency (0.5h and 30 days old measured the same), so the 24h
     line is a product rule -- recent data first -- not a storage tier.
 

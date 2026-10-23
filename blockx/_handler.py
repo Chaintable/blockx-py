@@ -198,7 +198,7 @@ class TimeTableWriteHandler:
         {"target": str}
 
     `condition` / `sync` / `writeMode` / `timeAt` are deliberately absent (blockx design doc
-    "TimeTableWriteHandler 插件设计" §1.1): the time-table BatchWrite strategy has no conditional
+    "TimeTableWriteHandler plugin design" §1.1): the time-table BatchWrite strategy has no conditional
     update, the write mode follows the cluster, and time belongs to each row rather than to the
     handler.
 
@@ -210,16 +210,16 @@ class TimeTableWriteHandler:
         is rejected;
       - `value` is a JSON number;
       - **all rows of one task share one `time_at`** -- the block cluster puts the first row's
-        time on the realtime request, so a row that disagrees fails the whole task (measured on
-        both clusters: `PLUGIN_FAILED`, before anything is written). Splitting one task's output
+        time on the realtime request, so a row that disagrees fails the whole task (on both
+        clusters: `PLUGIN_FAILED`, before anything is written). Splitting one task's output
         across several timestamps is not supported; emit one task per point in time.
 
     Returning `None` from a call means "no row", and a task whose calls all return nothing
     succeeds without calling BlockDB at all.
 
     An extra field is the one thing the contract forbids that nothing actually rejects: the
-    bundle path encodes by table schema and drops it, and the realtime path was measured to
-    ignore it as well (prod, 2026-09-03). Return exactly the three fields anyway -- that
+    bundle path encodes by table schema and drops it, and the realtime path ignores it as
+    well. Return exactly the three fields anyway -- that
     tolerance is not part of the protocol.
 
     Success means BlockDB accepted the request / the job was committed -- not that the point is

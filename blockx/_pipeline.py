@@ -93,9 +93,8 @@ READ_RETRY_BASE_S = 1                # backoff base, doubling each time: 1s -> 2
 # it is an allowance that refills on a schedule of its own, so the only question is how long to
 # wait. By default, for as long as it takes, like reserve's queueing: the caller here is a
 # long-running pipeline, for which waiting out a rate window is always cheaper than dying and
-# starting over, and the "still waiting" line every minute keeps the wait visible. (It used to give
-# up after 600s; prod 2026-09-28, instance 01a0e740 finished all 1560 bundles of a backfill, then
-# sat 10 minutes in a blockdb_scan window that had not refilled and died on a one-block scan.)
+# starting over -- a fixed cap would kill a run that finished all its bundles and only had one
+# small scan left -- and the "still waiting" line every minute keeps the wait visible.
 READ_THROTTLE_WAIT_S = float(os.environ.get("BLOCKX_READ_THROTTLE_WAIT_S", "0"))  # 0 = wait forever
 READ_THROTTLE_BASE_S = 2             # first pause, doubling up to the cap
 READ_THROTTLE_MAX_S = 30             # a window measured in minutes is not worth polling per second
@@ -134,14 +133,11 @@ def _retry_read(what, call, *, wait_out_throttle=True):
 
     catch-up is a long-running loop: each round reads the target's `_height`, reads every
     upstream's consensus height, and scans block triples once per small batch. These calls are
-    read-only and idempotent, so retrying has no side effects; whereas one backend blip used to
-    propagate out of `update()`, exit the process with 1, and have the perpetual scheduler pull
-    the whole pipeline up from scratch to redo catch-up -- far more expensive than waiting a few
-    seconds in place.
-    (Checked on 2026-08-19 across the last 30 runs of `contract.raw_contract.eth` in prod: 6 died
-     on exactly this kind of blip -- 5 with `UNAVAILABLE: dial tcp 172.24.x:8080 i/o timeout` and
-     1 with the read service failing to serialise its response, `INTERNAL: grpc: error while
-     marshaling: string field contains invalid UTF-8` -- all of which go away on a later read.)
+    read-only and idempotent, so retrying has no side effects, whereas a backend blip
+    propagating out of `update()` exits the process, and the scheduler then restarts the whole
+    pipeline to redo catch-up -- far more expensive than waiting a few seconds in place. The
+    blips seen in practice (`UNAVAILABLE: ... i/o timeout`, an `INTERNAL` serialisation error)
+    all go away on a later read.
 
     Only the codes that **might** be transient are retried. `NOT_FOUND` / `INVALID_ARGUMENT` /
     `PERMISSION_DENIED` and friends would answer the same a hundred times over, so they raise
@@ -158,10 +154,9 @@ def _retry_read(what, call, *, wait_out_throttle=True):
     (`FAILED_PRECONDITION: rate limit exceeded`, refills in milliseconds). Both are decided before
     the read reaches blockDB, so retrying is free, and both come back on their own -- there is
     nothing for the caller to decide except how long to wait. Three attempts inside 7 seconds is
-    not a wait for either; catch-up's very first scan hitting the window would take the process
-    down with a traceback, the perpetual scheduler would restart it into the same window, and that
-    restart loop is exactly what this avoids (prod, 2026-09-23: instance 01a0cbd6 died in 9s on
-    its first scan, having 41,699 blocks to fill).
+    not a wait for either: catch-up's very first scan hitting the window would take the process
+    down, the scheduler would restart it into the same window, and that restart loop is exactly
+    what this avoids.
 
     That patience is deliberately **this layer's** and not blockdb-py's. A user calling
     `NormalTable.scan` directly gets the rejection raised at once, as they should -- it is their
@@ -267,7 +262,7 @@ def _upstream_positions(sources, requires, seen=None) -> dict:
     delivered something, else the top of its `_height`.
 
     Not a source's consensus height: an old hole pins that while the table streams live blocks
-    (chain.trace.eth, 2026-09-11: 5 blocks late by 10h), and alignment matches sources by their
+    (a few blocks written hours late), and alignment matches sources by their
     events, so it would name a table that is not holding anything back.
     """
     out = {}
@@ -324,7 +319,7 @@ def _target_kind(table_name) -> str:
     an L1 table), so the L2 probe alone cannot tell the two apart and every time-table target
     would silently be written as a normal upsert. The generic table meta does distinguish them:
     `type` is `event` / `state` for a block table, `time` for a time table and `table` (or empty
-    on older tables) for a plain one -- all four spellings measured against prod meta.
+    on older tables) for a plain one.
 
     Called once per backfill / update run, so the extra GetTable RPC does not repeat.
     """
@@ -355,8 +350,7 @@ def _start_height(table_name) -> int:
     all answer QueryRejected below the start; a bundle is only rejected when it lies entirely
     below the start, one straddling it is allowed), and consensus heights count from it too. So
     every "where do we start" question in this pipeline has to ask it rather than defaulting to 0
-    -- most tables really are 0, but not all (measured 2026-08-18: `alphacop.st2.eth` = 25723889;
-    the value itself can change too, see below).
+    -- most tables really are 0, but not all (and the value can change, see below).
 
     A plain L1 table, or one that cannot be found -> 0 (there is no such thing as a block height).
 
@@ -390,14 +384,11 @@ def _fetch_block_triples(chain, start, end, *, wait_out_throttle=True):
     """scan `chain.block.<chain>` for the block triples in [start, end] (inclusive), ascending.
 
     Per-block catch-up submission needs `{id, height, timestamp}` triples; one scan fetches a small
-    batch here (the caller splits by BATCH, do not pull too much at once). scan constraints
-    (measured against the proxy + blockdb-py Table.scan): **no ORDER BY / LIMIT / semicolon**
+    batch here (the caller splits by BATCH, do not pull too much at once). scan constraints:
+    **no ORDER BY / LIMIT / semicolon**
     (otherwise `disallowed clause`), dotted table names need backticks, and the range goes in
     WHERE (block_height is indexed, so a range query has no row limit). Sorting happens
-    client-side.
-
-    Measured (chain.block.op): the columns really are block_id/block_height/block_timestamp and
-    can be scanned directly.
+    client-side. The columns are block_id / block_height / block_timestamp.
     """
     from blockdb import NormalTable  # lazy import: a runtime dependency on blockdb-py
 
@@ -436,10 +427,9 @@ def _contiguous_triples(chain, start, end):
 
     Near the chain head `chain.block` can trail the source by a block: the source's consensus
     already includes the newest height while a scan of `chain.block` does not return it yet.
-    Catch-up used to submit whatever came back and count the whole batch as done, which silently
-    left that newest height as a hole (seen on uni: the batch [59489932, 59489961] lost exactly
-    its top block). Now the batch stops short and the missing height is picked up next batch,
-    once chain.block has it.
+    Submitting whatever came back and counting the whole batch as done would silently leave that
+    newest height as a hole, so the batch stops short and the missing height is picked up next
+    batch, once chain.block has it.
     """
     deadline = time.monotonic() + CHAIN_BLOCK_WAIT_S
     while True:
@@ -511,7 +501,7 @@ def _consensus_height(table_name, *, wait_out_throttle=True) -> int:
 
     The server reads `<table>._height` itself: the right end of the first contiguous interval,
     stopping at the first gap, **and** that interval has to start at the table's `start_height`.
-    Same consensus algorithm as blockdb-py's Aligned: continue from consensus+1, so any gap is
+    Same consensus algorithm as blockdb-py's Subscribe: continue from consensus+1, so any gap is
     always filled and no block is missed (see docs/pipeline-plan.md §2).
 
     The server collapses "no consensus yet" into **0** -- never processed, or a coverage with a
@@ -521,9 +511,9 @@ def _consensus_height(table_name, *, wait_out_throttle=True) -> int:
     `_start_height`), 0 would be taken as "already processed up to 0" in the min and the range
     checks, making both the computed backfill range and "how far upstream got" wrong.
 
-    Note this is stricter than the old client-side version, which took the first interval's right
-    end no matter where that interval started, and so read a bottom hole as processed. An upstream
-    with a hole at the bottom now reports "no consensus" and holds the downstream back until the
+    Note this is stricter than taking the first interval's right end wherever that interval
+    starts, which would read a bottom hole as processed. An upstream with a hole at the bottom
+    reports "no consensus" and holds the downstream back until the
     hole is filled -- which is what the guarantee in `_source_latest_height` claims ("every source
     has data at that height") actually requires.
 
@@ -538,7 +528,7 @@ def _consensus_height(table_name, *, wait_out_throttle=True) -> int:
     if not hasattr(table, "get_consensus_height"):
         raise RuntimeError(
             f"the installed blockdb-py cannot query a consensus height ({table_name}). "
-            "The pipeline needs BlockTable.get_consensus_height (blockdb-py >= v0.1.32). "
+            "The pipeline needs EventTable.get_consensus_height (blockdb-py >= v0.1.32). "
             "Please upgrade blockdb-py and rerun.")
     con = _retry_read(f"read the consensus height of {table_name}",
                       table.get_consensus_height,
@@ -578,9 +568,9 @@ def _missing_ranges(covered, lo, hi):
     covered comes from `_covered_intervals` (unordered / overlapping / adjacent entries are fine,
     they are normalised here). This is the to-do list for filling blocks:
       - `_height` empty -> the whole `[lo, hi]` needs filling;
-      - the smallest interval does not start at lo (a hole at the bottom, measured on eth
-        token_transfer: [12518, ...]) -> the first hole is `[lo, 12517]`, rather than treating the
-        bottom hole as processed the way "the first interval's right end" used to;
+      - the smallest interval does not start at lo (a hole at the bottom, e.g. `[12518, ...]`) ->
+        the first hole is `[lo, 12517]`; "the first interval's right end" would treat the bottom
+        hole as processed;
       - a middle section already filled by someone else (a backfill or another update) -> it does
         not show up as a hole and is skipped entirely.
     """
@@ -762,9 +752,8 @@ class _HoleRepair:
     an upstream still missing the block) -- and whatever it is, a hole pins consensus for good.
     After REPAIR_SLOW_AFTER_SCANS failed scans in a row a height is retried only every
     REPAIR_SLOW_RETRY_S instead of every scan, with a ⚠ line on each failure so a person can look,
-    until it goes through. (Seen on avax, 2026-09-27: blockdb returned "Region is unavailable"
-    for one block for ~50 minutes; the old give-up-after-3 rule left it a hole long after blockdb
-    had recovered.)
+    until it goes through: blockdb can fail one block for the better part of an hour and then
+    recover, and giving up would leave a hole long after it had.
     """
 
     def __init__(self, target, chain, origin, upstream_names, clock=time.monotonic):
@@ -1420,7 +1409,8 @@ class BackfillResult:
     def failed_ranges(self) -> list:
         """The failed [height ranges], ascending: [(lo, hi, code, message), ...].
 
-        Failures from both stages are expressed as heights so users can rerun directly (the API is
+        Failures from both stages are expressed as heights so users can rerun them directly with
+        `pipe.backfill(start=lo, end=hi)` -- the API takes heights, not bundle numbers.
         """
         out = []
         details = getattr(self.bundle_summary, "failure_details", None) or []
@@ -1443,6 +1433,8 @@ class BackfillResult:
         no print of their own).
 
         The bulk stage and the per-block stage are reported in one table, and every failure is
+        listed as a height range with its code, what the code means, and the `pipe.backfill(...)`
+        call that reruns it.
 
         The wording always says "submitted", never "succeeded": a successful task only means the
         worker accepted the work and the write job was dispatched, while persistence happens
@@ -1540,21 +1532,21 @@ class Pipeline:
     With `RowsReady` the task is submitted at whichever arrives first, so the pipeline starts that
     much sooner. `readiness=Committed` goes back to waiting for the committed announcement.
 
-    What `RowsReady` does **not** relax is the dependency gate: `depends` tables are still held to
-    their consensus height, which only the committed announcement moves (Aligned's Check B). So a
-    height is still only processed once every declared depends is committed at it, and reading
+    What `RowsReady` does **not** relax is the dependency gate: `requires` tables are still held to
+    their consensus height, which only the committed announcement moves (Subscribe's Check B). So a
+    height is still only processed once every required table is committed at it, and reading
     those inside the function is as safe as it ever was.
 
     What it does widen is the window for a function reading a table it did **not** declare in
-    `depends`. Such a function is racing upstream already; running a few hundred milliseconds
+    `requires`. Such a function is racing upstream already; running a few hundred milliseconds
     earlier races a bit harder. The rule that makes this safe is the same one that was always
-    there: **whatever the function reads belongs in `depends`.** Use `Committed` for a pipeline you
+    there: **whatever the function reads belongs in `requires`.** Use `Committed` for a pipeline you
     are not sure about.
 
-    Where the time actually comes from: a pipeline whose depends are lagging gains nothing (Check B
-    still holds the height back), and a table that is both trigger and depends gains nothing either
+    Where the time actually comes from: a pipeline whose required tables are lagging gains nothing (Check B
+    still holds the height back), and a table that is both a source and required gains nothing either
     (its own watermark still only moves on commit). The full gain lands on a single-trigger
-    pipeline with no depends.
+    pipeline with no requires.
     """
 
     def __init__(self, sources=None, target=None, requires=None, condition=None,
@@ -1597,19 +1589,19 @@ class Pipeline:
         return [_table_name(s.get("table_id")) for s in self.sources]
 
     def _upstream_names(self) -> list:
-        """All upstream tables that **must be ready** = trigger sources + depends (deduplicated,
+        """All upstream tables that **must be ready** = trigger sources + requires (deduplicated,
         order preserved).
 
-        depends trigger nothing and are not passed as arguments, but the function looks rows up in
+        Required tables trigger nothing and are not passed as arguments, but the function looks rows up in
         them inside the worker -- running before they are ready means computing from empty/stale
         data and then marking that height as processed, the same class of error as backfilling
         across a hole in a source. So every "how far is upstream" decision (backfill's default end
         and range validation, update's fill target, the realtime lag check) takes the min over this
         set, not just over the trigger sources.
-        The realtime phase additionally has Aligned's strict_align; the fill/backfill phases have
+        The realtime phase additionally has Subscribe's alignment; the fill/backfill phases have
         no such guard and rely entirely on this.
 
-        Deduplication: a dual-membership table (both trigger and depends, see the class docstring)
+        Deduplication: a dual-membership table (both trigger and requires, see the class docstring)
         appears once in each list, and without dedup the same table's consensus height would be
         queried twice -- the threshold is a min, so the second query changes nothing and only
         wastes an RPC.
@@ -1621,7 +1613,7 @@ class Pipeline:
         return names
 
     def _ready_height(self) -> int:
-        """The highest height every upstream (depends included) has reached contiguously."""
+        """The highest height every upstream (requires included) has reached contiguously."""
         return _source_latest_height(self._upstream_names())
 
     def _make_bundle_write_handler(self, kind):
@@ -1670,7 +1662,7 @@ class Pipeline:
             raise ValueError(f"start({start}) must not be negative")
         origin = self._origin_height()   # start height: anything below it does not exist by definition
         # One consensus query per table, shared by the default end and the range validation
-        # (**depends included**, see _upstream_names)
+        # (**requires included**, see _upstream_names)
         heights = _upstream_heights(self._upstream_names())
         source_ready = min(heights.values()) if heights else 0
         if source_ready < origin:
@@ -1720,7 +1712,7 @@ class Pipeline:
 
         # The target table must exist. _block_table_meta alone is not enough: it returns None both
         # for an L1 table and for "no such table", so a mistyped name would run as an L1 table and
-        # then hit PLUGIN_FAILED on every block (as observed).
+        # then hit PLUGIN_FAILED on every block.
         _assert_table_exists(self.target, "target ")
 
         t_all = time.monotonic()
@@ -1885,7 +1877,7 @@ class Pipeline:
         cannot work and all three have to make way:
           - **target**: lower heights cannot be written, the server rejects them block by block
             (QueryRejected);
-          - **each upstream (trigger + depends)**: upstream has no data at those heights by
+          - **each upstream (trigger + requires)**: upstream has no data at those heights by
             definition, so forcing it means computing from empty data and marking the height as
             processed -- the same class of error as backfilling across a hole in an upstream;
           - **`chain.block.<chain>`**: the per-block fill scans triples from it, and a scan below
@@ -1899,7 +1891,7 @@ class Pipeline:
         target is 0 while upstream is 25723889): that low stretch can never be filled, the target's
         `_height` starts at origin, and when the server computes consensus it compares that with
         the target's own start_height (`store/height.go`), finds a hole at the beginning and
-        **decides the table has no consensus**. A downstream using it as a depends then waits
+        **decides the table has no consensus**. A downstream listing it in requires then waits
         forever. This is purely a configuration problem that the SDK can only report, not fix
         (changing start_height requires an empty table, and the proxy does not route that RPC
         today).
@@ -1920,8 +1912,8 @@ class Pipeline:
                       f"but this pipeline can only process from {origin:,} (upstream starts "
                       f"higher). [{target_start:,}, {origin - 1:,}] will never hold data, and when "
                       f"the server computes consensus it will see a hole at the start of this "
-                      f"table and decide it has no consensus -- a downstream using it as a "
-                      f"depends would wait forever. The right fix is to set {self.target}'s "
+                      f"table and decide it has no consensus -- a downstream listing it in "
+                      f"requires would wait forever. The right fix is to set {self.target}'s "
                       f"start_height to {origin:,} as well (only possible while the table is "
                       f"still empty).", flush=True)
         return origin
@@ -1985,9 +1977,8 @@ class Pipeline:
         briefly-behind upstream is just as likely. The ranges filled during this round are additionally recorded in
         `self_done` and counted as covered: normally that matches the `_height` read back on the
         rescan (every processed block is registered), but if some block failed to register, going
-        by `_height` alone would refill the same hole every round and spin in place (the old local
-        cursor model did not have that problem) -- recording it guarantees this round only moves
-        forward.
+        by `_height` alone would refill the same hole every round and spin in place -- recording it
+        guarantees this round only moves forward.
         No holes left = caught up with upstream -> switch to realtime.
 
         Progress is printed automatically: the current height distribution first (holes to fill /
@@ -2010,7 +2001,7 @@ class Pipeline:
         origin = self._origin_height()           # start height: holes are only looked for above it (queried once, never changes)
         hinted = False                           # the backfill suggestion is printed once per run
         while True:
-            latest = self._ready_height()   # how far upstream (depends included) got; it keeps rising, so reread every round
+            latest = self._ready_height()   # how far upstream (requires included) got; it keeps rising, so reread every round
             # When latest < origin, `_missing_ranges` naturally returns nothing (the range is empty), no special case needed
             holes = _missing_ranges(_covered_intervals(self.target) + self_done,
                                     origin, latest)
@@ -2150,11 +2141,11 @@ class Pipeline:
         upstream heights were written as bundles (bundle writes deliberately emit no subscription
         events, only fresh blocks do), so the realtime phase is supposed to keep waiting for the
         next real event.
-        Heights left behind in between are **not filled by update** -- that is backfill's job (see
-        update's docstring).
+        Heights left behind in between are filled by the hole repair on its own thread, not by
+        this loop (see update's docstring).
 
-        Previously this printed nothing at all, which looked exactly like a hang; now it lays out
-        how far each upstream and the target got, so it is obvious at a glance who is not moving.
+        Without this line a quiet realtime phase looks exactly like a hang; it lays out how far each
+        upstream and the target got, so it is obvious at a glance who is not moving.
         """
         try:
             # wait_out_throttle=False: a status line is worth a few seconds, not the minutes a
@@ -2433,7 +2424,7 @@ class Pipeline:
         - **A source far behind the others** (still backfilling): a height is processed only once
           every source has it, so nothing above the lagging one is processed until it catches up.
           Said at startup, and on stderr every 10 minutes while the subscription drops the heights
-          it can no longer hold (it used to hold them all, until the process ran out of memory).
+          it can no longer hold (holding them all would run the process out of memory).
           The dropped heights are filled once the source catches up: by the hole repair for a block
           target, from the dropped ranges (in memory) for an L1/time target. See _BacklogWatch.
 

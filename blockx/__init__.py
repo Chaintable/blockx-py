@@ -1,4 +1,4 @@
-"""blockx — task layer (v1 skeleton, Phase 0).
+"""blockx — task layer.
 
 Public API is imported from the package root (`from blockx import ...`). Implementation
 modules are underscore-prefixed (`_call_config` / `_handler` / `_task` / `_backfill` /

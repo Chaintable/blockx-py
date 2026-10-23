@@ -1,4 +1,4 @@
-"""mock vs real mode switch. Fully implemented in Phase 1.
+"""mock vs real mode switch.
 
 Resolution order: runtime set_mock(bool) > env var BLOCKDB_CLIENT_MODE=mock > real (default).
 """
