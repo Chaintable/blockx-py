@@ -228,4 +228,3 @@ def price_at(block):
 ## 设计文档
 
 - `docs/blockx-grpc-tutorial.md` —— 服务端调用流程 / 状态机
-- `docs/repro_call_failed.md` —— task fixture 联调记录（含 SUCCEEDED 通过版的 JSON）
