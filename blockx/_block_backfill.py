@@ -142,9 +142,8 @@ def _retry_delays(retry, budget_s):
         collects the failures and re-runs the whole set later (see RETRY_ROUNDS in _pipeline),
         because coming back in half a minute beats hammering a wall that has not moved.
 
-    Both modes back off: the old schedule was `range(retry + 1)` with no sleep at all, which fired
-    every attempt inside the same second and so could only ever survive a failure that had already
-    stopped happening.
+    Both modes back off: attempts fired back to back inside one second could only ever survive a
+    failure that had already stopped happening.
     """
     yield 0                                    # first attempt, no wait
     deadline = (time.monotonic() + budget_s) if budget_s else None
@@ -170,10 +169,9 @@ def _log_retry(height, code, msg, elapsed, delay, budget_s, attempts_left):
     quiet on purpose: the common case, an upstream a few seconds behind, recovers inside them and
     should not print anything alarming.
 
-    **How it gives up has to match the mode actually running.** This line used to state the
-    budget unconditionally, so a caller on the attempt-count path read "giving up after 15
-    minutes" and then watched it give up seven seconds later -- the worst possible thing to print
-    into an incident, because it makes the wrong thing look like the broken thing.
+    **How it gives up has to match the mode actually running**: a budget on the time-budget path,
+    the attempts left on the attempt-count path. Stating the wrong one makes the wrong thing look
+    like the broken thing.
     """
     if delay < RETRY_QUIET_S:
         return

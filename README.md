@@ -80,7 +80,7 @@ pipe.backfill(start=25_000_001, end=25_100_000)   # 历史回填（整段 bundle
 想临时试点东西用 `DirectCallConfig`，它保留了内联那条路。
 
 目标是 L2 块表、时间表还是 L1 普通表自动判定，bundle 换算 / 集群路由 / 抢 slot / 多表对齐都不用管。
-参数细节见 docstring：`help(Pipeline)` / `help(Pipeline.backfill)` / `help(Pipeline.update)`。
+参数细节见 [`docs/api_reference.md`](docs/api_reference.md)，或 docstring：`help(Pipeline.backfill)`。
 
 §1.1 手搭：单源表 → 单目标表（实时订阅 + 任务下发）：
 
@@ -228,4 +228,3 @@ def price_at(block):
 ## 设计文档
 
 - `docs/blockx-grpc-tutorial.md` —— 服务端调用流程 / 状态机
-- `docs/repro_call_failed.md` —— task fixture 联调记录（含 SUCCEEDED 通过版的 JSON）

@@ -1,12 +1,12 @@
 """Saying which submit failed, and why, when a blockx RPC gives up.
 
-Task.submit used to let grpc's own error through:
+grpc's own error,
 
     <_InactiveRpcError of RPC that terminated with:
         status = StatusCode.FAILED_PRECONDITION
         details = "slot not in ALLOCATED state"
 
-which says nothing about which task or table, nor that the SDK had already retried. So the two
+says nothing about which task or table, nor that the SDK had already retried. So the two
 submit entry points re-raise a failed RPC as `BlockxRpcError`: prefixed with the cluster and target
 table, and for the failures the SDK knows the cause of, the cause. Backfills, which collect
 failures rather than raise them, record it as `RPC:<STATUS>` with this one-line message instead of

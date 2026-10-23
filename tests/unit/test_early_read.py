@@ -1,16 +1,14 @@
-"""Pipeline 早读（early_read）的逻辑测试（不连后端，全靠桩）。
+"""Pipeline's readiness (early read) handling, with stubs only.
 
-三期之后，**去重和对齐都搬进了 blockdb-py 的 `Subscribe`**：`listen()` 一个高度只吐一次，
-来源表按先到者为准、requires 只认落库事件。所以 Pipeline 这边原来那套 `_RecentHeights` +
-`_blocks` 里分两条路（直通 / Aligned）的逻辑整个没有了，`_blocks` 就是透传。
-
-留在这里的是 Pipeline 自己还负责的部分：
-  1. `_subscribe` 两个方向都**显式**传 early_read（blockdb-py 那边默认开，省略就等于没关掉）；
-  2. 默认开；
-  3. 老版本 blockdb-py（Subscribe 还是 start_at + 独立 Aligned）报清楚的错，而不是静默降级；
-  4. `_blocks` 不再自己去重——这条留一个钉子，免得以后有人"顺手"加回来。
-
-跑法：`python3 -m pytest test/test_early_read.py`。test/ 在 .gitignore 里，不进 git。
+Deduplication and alignment live in blockdb-py's `Subscribe`: `listen()` yields each height
+once, a source counts at whichever announcement comes first, and a `requires` table only on the
+committed one. So `_blocks` is a pass-through, and what is left for Pipeline is:
+  1. `_subscribe` always passes readiness **explicitly** (blockdb-py's default is RowsReady, so
+     leaving it out could never turn it off);
+  2. the default is RowsReady;
+  3. an older blockdb-py (a Subscribe without readiness / requires / lookback) is refused with a
+     clear error rather than silently degraded;
+  4. `_blocks` does not deduplicate on its own -- pinned so nobody adds it back.
 """
 
 import sys
@@ -44,7 +42,7 @@ class Blk:
 
 
 class FakeSub:
-    """三期之后的 Subscribe 形状：listen() 直接吐对齐后的 Block。"""
+    """The current Subscribe shape: listen() yields aligned blocks."""
 
     def __init__(self, heights):
         self._heights = heights
@@ -54,23 +52,23 @@ class FakeSub:
             yield Blk(h)
 
 
-# ---------------------------------------------------------------- _blocks 是透传
+# ---------------------------------------------------------------- _blocks is a pass-through
 
 def test_blocks_is_a_pass_through():
-    """对齐和去重都在 Subscribe 里了，Pipeline 不该再插一层。"""
+    """Alignment and dedup are Subscribe's; Pipeline must not add a layer of its own."""
     pipe = a_pipeline()
     assert [b.height for b in pipe._blocks(FakeSub([100, 101, 102]))] == [100, 101, 102]
 
 
 def test_blocks_does_not_dedupe_any_more():
-    """钉子：去重归 Subscribe。这里再加一层的话，一个真·重放就会被吞掉，
-    而 Subscribe 已经保证了一个高度只来一次。"""
+    """Dedup belongs to Subscribe. A second layer here would swallow a genuine replay, and
+    Subscribe already guarantees each height comes once."""
     pipe = a_pipeline()
     assert [b.height for b in pipe._blocks(FakeSub([100, 100]))] == [100, 100]
 
 
 def test_blocks_is_the_same_with_requires():
-    """以前有 depends 就换一条 Aligned 分支；现在两种情况同一条路。"""
+    """With or without requires, it is the same path."""
     pipe = a_pipeline(requires=[CONTRACT])
     assert [b.height for b in pipe._blocks(FakeSub([7]))] == [7]
 
@@ -84,25 +82,25 @@ class NewSubscribe:
 
 
 class EarlyReadSubscribe:
-    """改名前的形状：early_read=。硬改名，必须报错让人升 blockdb-py。"""
+    """The pre-rename shape, early_read=. A hard rename: it must raise so blockdb-py gets upgraded."""
 
     def __init__(self, tables=None, requires=None, lookback=100, early_read=True):
         pass
 
 
 class OldSubscribe:
-    """三期之前的形状：start_at + 独立的 Aligned。"""
+    """The oldest shape: start_at plus a separate Aligned."""
 
     def __init__(self, tables=None, start_at=None, early_read=True):
         self.tables, self.start_at, self.early_read = tables, start_at, early_read
 
 
 def test_subscribe_always_passes_readiness_explicitly():
-    """blockdb-py 那边默认 RowsReady，省略就等于关不掉。"""
+    """blockdb-py defaults to RowsReady, so leaving it out could never turn it off."""
     on = P._subscribe(NewSubscribe, [TRACE], [], 100, RowsReady)
     assert on.readiness is RowsReady
     off = P._subscribe(NewSubscribe, [TRACE], [], 100, Committed)
-    assert off.readiness is Committed, "Committed 的管线拿到了 Subscribe 的默认值"
+    assert off.readiness is Committed, "a Committed pipeline got Subscribe's default"
 
 
 def test_an_early_read_blockdb_py_is_reported():
@@ -115,7 +113,7 @@ def test_pipeline_rejects_non_enum_readiness():
         with pytest.raises(TypeError):
             a_pipeline(readiness=bad)
     with pytest.raises(TypeError):
-        a_pipeline(early_read=False)   # 旧名已删
+        a_pipeline(early_read=False)   # the old name is gone
     assert a_pipeline(readiness=Committed).readiness is Committed
 
 
@@ -127,24 +125,24 @@ def test_subscribe_passes_sources_requires_and_lookback():
 
 
 def test_pipeline_defaults_to_rows_ready():
-    assert a_pipeline().readiness is None   # None = RowsReady，订阅时才解析（blockdb 是懒导入）
+    assert a_pipeline().readiness is None   # None = RowsReady, resolved when subscribing (blockdb is imported lazily)
 
 
 def test_an_old_blockdb_py_is_reported_not_silently_used():
-    """老 Subscribe 没有 requires/lookback：拿它跑等于丢掉对齐，必须报错。"""
+    """An old Subscribe has no requires / lookback: running on it would drop the alignment."""
     with pytest.raises(RuntimeError, match="requires"):
         P._subscribe(OldSubscribe, [TRACE], [], 100, RowsReady)
     with pytest.raises(RuntimeError, match="requires"):
         P._subscribe(OldSubscribe, [TRACE], [], 100, Committed)
 
 
-# ------------------------------------------- 订阅事件的字段名（三期改成 WorldStateReadyEvent）
+# ------------------------------------------- the event's field names (WorldStateReadyEvent)
 
 def test_the_realtime_loop_reads_the_event_field_names(monkeypatch):
-    """`WorldStateReadyEvent` 的字段是 block_id / block_height / block_timestamp。
+    """`WorldStateReadyEvent`'s fields are block_id / block_height / block_timestamp.
 
-    照旧读 `.id` / `.height` 不会报错——它会得到空串和 0，于是每个块都过不了 origin 检查，
-    实时阶段静默地一个任务都不提交。这条就是钉这个。
+    Reading `.id` / `.height` instead does not raise -- it gets "" and 0, every block then fails
+    the origin check, and realtime silently submits nothing. This pins it.
     """
     from blockdb import WorldStateReadyEvent
 
@@ -161,14 +159,14 @@ def test_the_realtime_loop_reads_the_event_field_names(monkeypatch):
     pipe = a_pipeline()
     pipe._subscribe_and_process(lambda blk: None, 100, max_blocks=1, origin=1)
 
-    assert submitted, "一个任务都没提交——多半是按 .id/.height 读了事件"
+    assert submitted, "nothing was submitted -- the event was probably read as .id/.height"
     assert submitted[0]["id"] == "0x64"
     assert submitted[0]["height"] == 100
     assert submitted[0]["timestamp"] == "2026-09-16T00:00:00Z"
 
 
 class FakeEventSub:
-    """三期形状的订阅：listen() 吐 WorldStateReadyEvent。"""
+    """A current-shape subscription: listen() yields WorldStateReadyEvent."""
 
     def listen(self):
         from blockdb import WorldStateReadyEvent

@@ -1,11 +1,7 @@
-"""x-instance-id metadata 注入：来自环境变量 INSTANCE_ID，拿不到回退 notebook-unknown。
+"""The x-instance-id metadata: taken from the INSTANCE_ID env var, `notebook-unknown` without it.
 
-离线测：不连 cluster，直接喂 interceptor 一个假 continuation，抓它最终发出的
-metadata，断言 x-instance-id 在里面、值对、原有 metadata 不丢。
-
-跑法：
-  PYTHONPATH=. pytest test/test_instance_id_metadata.py
-  PYTHONPATH=. python test/test_instance_id_metadata.py   # 不装 pytest 也能跑
+Offline: the interceptor is fed a fake continuation that captures the metadata it finally sends,
+and the test checks x-instance-id is there with the right value and no existing metadata is lost.
 """
 
 import os
@@ -14,7 +10,7 @@ from blockx._grpc_client import connection
 
 
 def _capture_metadata(intercept_method, existing=()):
-    """用假 continuation 跑一次 interceptor，返回它发出的 metadata（dict）。"""
+    """Run the interceptor once with a fake continuation; return the metadata it sent (a dict)."""
     captured = {}
 
     def continuation(client_call_details, request):
@@ -66,14 +62,14 @@ def test_existing_metadata_preserved():
         itc = connection._INSTANCE_ID_INTERCEPTOR
         md = dict(_capture_metadata(itc.intercept_unary_unary,
                                     existing=[("authorization", "bearer x")]))
-        assert md["authorization"] == "bearer x"      # 原有 header 不丢
+        assert md["authorization"] == "bearer x"      # existing headers are kept
         assert md["x-instance-id"] == "abc123"
     finally:
         _set_env(saved)
 
 
 def test_channels_are_intercepted():
-    # 工厂建出来的 channel 应是被 interceptor 包过的（grpc._interceptor 出品）
+    # the channel the factory builds must be wrapped by the interceptor (a grpc._interceptor one)
     saved = os.environ.get(connection._PROXY_ENV)
     try:
         os.environ[connection._PROXY_ENV] = "/tmp/fake-proxy.sock"

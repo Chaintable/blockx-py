@@ -1,14 +1,14 @@
-"""bundle 回填的「试跑」保护（`abort_if_first_fails`，blockx/_backfill.py）。
+"""The bundle backfill's trial-run guard (`abort_if_first_fails`, blockx/_backfill.py).
 
-起因：同一个作业、同一种失败，昨天跑完并在末尾报告失败，今天直接抛 RuntimeError 退出。差别只是
-范围从 1 个 bundle 涨到 5 个——保护的触发条件带 `len(bundle_ids) > 1`，1 个 bundle 时结构上就
-不生效。而失败码是 `CALL_FAILED`：builder 阶段成功、函数跑起来了、在某些行上抛异常，按这个保护
-自己的定义（函数缺失 / 目标表不可写 / 参数不对）根本不是配置问题，而且哪些行会炸跟数据走，每个
-bundle 装的数据都不一样，拿第一个当代表不成立。
+The same job with the same failure ran to completion and reported it one day, and raised
+RuntimeError the next, only because the range had grown from 1 bundle to 5: the guard requires
+`len(bundle_ids) > 1`. The code was `CALL_FAILED` -- the builder succeeded and the function ran
+and raised on some rows -- which is not the config problem the guard looks for (missing function
+/ unwritable target / wrong arguments), and which rows raise depends on data the next bundle
+does not share.
 
-结论：`CALL_FAILED` 不再中止整轮；回填失败就正常跑完、末尾汇总通知用户，而不是报错退出。
+So `CALL_FAILED` no longer aborts the run: it finishes and reports the failures in the summary.
 
-跑法：`pytest test/test_backfill_trial_run.py`。test/ 在 .gitignore 里，不进 git。
 """
 
 import sys
@@ -29,9 +29,10 @@ class _Result:
 
 @pytest.fixture
 def submitted(monkeypatch):
-    """把提交换成脚本化的桩：codes[bundle_id] 决定那个 bundle 的失败码（None = 成功）。
+    """Script the submissions: codes[bundle_id] is that bundle's failure code (None = success).
 
-    返回 (codes, order)，order 记录实际被提交过的 bundle，用来断言"剩下的没提交"。
+    Returns (codes, order); order records the bundles actually submitted, to assert "the rest were
+    not submitted".
     """
     codes = {}
     order = []
@@ -46,11 +47,11 @@ def submitted(monkeypatch):
             return _Result(code is None, code or "")
 
     def _build(call_config=None, handler=None):
-        # 七期之后 bundle id 只在 call config 上；handler 只有 target。
+        # the bundle id lives on the call config only; the handler carries just its target.
         return _Task(call_config.bundle_id)
 
     class _Cfg:
-        """BundleCallConfigTemplate 的桩：for_bundle(n) 产出带 n 的 config。"""
+        """A BundleCallConfigTemplate stand-in: for_bundle(n) yields a config carrying n."""
 
         def __init__(self, bundle_id=None):
             self.bundle_id = bundle_id
@@ -76,23 +77,23 @@ def _run(submitted, ids, **kw):
     return B.run_bundle_ids(ids, cfg, handler, abort_if_first_fails=True, **kw)
 
 
-# ---------------------------------------------------------------- 不该中止的
+# ---------------------------------------------------------------- must not abort
 
 def test_call_failed_on_the_first_bundle_does_not_abort(submitted, capsys):
-    """本次修复的核心：函数跑起来了才炸，不是配置问题 -> 整轮照跑，末尾汇总。"""
+    """The function ran and raised: not a config problem, so the run goes on and reports at the end."""
     codes, order, _cfg, _h = submitted
     codes.update({100: "CALL_FAILED"})
 
     summary = _run(submitted, range(100, 105))
 
     assert summary.failed == 1 and summary.succeeded == 4
-    # 试跑那个 bundle 会就地重试（DEFAULT_RETRY），所以 order 里 100 出现多次，看去重后的集合
-    assert set(order) == {100, 101, 102, 103, 104}         # 剩下的都提交了
+    # the trial bundle is retried on the spot (DEFAULT_RETRY), so 100 shows up several times in order
+    assert set(order) == {100, 101, 102, 103, 104}         # the rest were all submitted
     assert "not the config problem" in capsys.readouterr().out
 
 
 def test_every_bundle_failing_still_reports_instead_of_raising(submitted):
-    """就是本次线上的形状：整段都失败，但要给出完整汇总而不是抛异常退出。"""
+    """Every bundle failing still ends in a full summary, not an exception."""
     codes, order, _cfg, _h = submitted
     codes.update({n: "CALL_FAILED" for n in range(100, 105)})
 
@@ -112,10 +113,10 @@ def test_the_note_is_printed_once_not_per_failure(submitted, capsys):
     assert capsys.readouterr().out.count("not the config problem") == 1
 
 
-# ---------------------------------------------------------------- 仍该中止的
+# ---------------------------------------------------------------- must still abort
 
 def test_builder_failed_on_the_first_bundle_still_aborts(submitted):
-    """配置类失败照旧拦住：后面几百个会撞同一堵墙，提交出去纯属浪费。"""
+    """A config failure still stops the run: the hundreds after it would hit the same wall."""
     codes, order, _cfg, _h = submitted
     codes.update({100: "BUILDER_FAILED"})
 
@@ -123,12 +124,12 @@ def test_builder_failed_on_the_first_bundle_still_aborts(submitted):
         _run(submitted, range(100, 105))
 
     assert "the first bundle (100) failed: BUILDER_FAILED" in str(excinfo.value)
-    assert set(order) == {100}                              # 剩下的一个都没提交
+    assert set(order) == {100}                              # none of the rest was submitted
 
 
 def test_abort_message_does_not_promise_a_flag_pipeline_backfill_lacks(submitted):
-    """回归：原文写着 pass abort_if_first_fails=False，但 pipe.backfill() 没有这个参数，
-    用户照着做不到。现在要说清楚这个开关在哪。"""
+    """The message used to say "pass abort_if_first_fails=False", which pipe.backfill() does not
+    take; it has to say where the switch actually is."""
     codes, order, _cfg, _h = submitted
     codes.update({100: "BUILDER_FAILED"})
 
@@ -141,7 +142,7 @@ def test_abort_message_does_not_promise_a_flag_pipeline_backfill_lacks(submitted
 
 
 def test_a_later_bundle_failing_never_aborts(submitted):
-    """保护只看第一条结果——后面的失败一律收集。"""
+    """The guard only looks at the first result; later failures are always collected."""
     codes, order, _cfg, _h = submitted
     codes.update({102: "BUILDER_FAILED"})
 
@@ -151,7 +152,7 @@ def test_a_later_bundle_failing_never_aborts(submitted):
 
 
 def test_single_bundle_range_is_unaffected(submitted):
-    """1 个 bundle 时保护本来就不生效（len > 1），这条行为不变。"""
+    """With a single bundle the guard never applies (len > 1); unchanged."""
     codes, order, _cfg, _h = submitted
     codes.update({100: "BUILDER_FAILED"})
 
