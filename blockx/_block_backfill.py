@@ -27,6 +27,7 @@ from contextlib import closing
 
 from blockx._async_engine import map_submit
 from blockx._backfill import _fmt_duration, _written_rows
+from blockx._block_pacer import is_write_queue_full
 from blockx._call_config import BlockCallConfig
 from blockx._errors import failure_of
 from blockx._failure_codes import meaning, one_line
@@ -61,6 +62,12 @@ DETERMINISTIC_CODES = frozenset({
 })
 DETERMINISTIC_BUDGET_S = 3 * 60
 
+# A height failing because blockdb's async write queue for the target is full is not counted
+# against the budget on update's phases: the queue drains on its own, and giving up takes the
+# instance down only for the restart to run straight back into the same queue. Past the budget the
+# height keeps retrying at the capped backoff for as long as that is the failure.
+WRITE_QUEUE_FULL_TAG = "[blockdb write queue full: async queue limit exceeded]"
+
 
 class BlockBackfillError(RuntimeError):
     """A block task at some height still failed after retries (update semantics: do not skip,
@@ -70,7 +77,7 @@ class BlockBackfillError(RuntimeError):
         self.height = height
         self.code = code
         self.message = message
-        explained = meaning(code)
+        explained = meaning(code, message)
         super().__init__(
             f"block {height} backfill failed (still failing after retries): {code} {message}"
             + (f" -- {code}: {explained}" if explained else ""))
@@ -99,8 +106,15 @@ def _judge(result):
     if bool(result.task_result.success):
         return (True, None, "", _written_rows(result), False)
     code = getattr(result.task_result, "failure_code", "") or "UNKNOWN"
-    msg = one_line(getattr(result.task_result, "failure_message", "")
-                   or getattr(result.task_result, "message", ""))
+    full = (getattr(result.task_result, "failure_message", "")
+            or getattr(result.task_result, "message", ""))
+    msg = one_line(full)
+    if is_write_queue_full(full):
+        # The worker's text runs long and the marker sits near its end, so cutting it to one line
+        # can drop it; tag the short message so the pacer and the retry loop still see it.
+        if not is_write_queue_full(msg):
+            msg = one_line(f"{WRITE_QUEUE_FULL_TAG} {full}")
+        return (False, code, msg, 0, False)
     retryable = bool(getattr(result.task_result, "retryable", True))
     return (False, code, msg, 0, (not retryable) and code in DETERMINISTIC_CODES)
 
@@ -129,7 +143,7 @@ class _Deterministic:
         return DETERMINISTIC_BUDGET_S if self._since is not None else budget_s
 
 
-def _retry_delays(retry, budget_s):
+def _retry_delays(retry, budget_s, hold=None):
     """The retry schedule shared by the sync and async runners: yields how many seconds to wait
     **before** each attempt (0 for the first one).
 
@@ -144,6 +158,9 @@ def _retry_delays(retry, budget_s):
 
     Both modes back off: attempts fired back to back inside one second could only ever survive a
     failure that had already stopped happening.
+
+    `hold` (budget mode only): called once the budget is spent; while it returns True the schedule
+    keeps going at the capped backoff instead of ending (see WRITE_QUEUE_FULL_TAG).
     """
     yield 0                                    # first attempt, no wait
     deadline = (time.monotonic() + budget_s) if budget_s else None
@@ -154,13 +171,13 @@ def _retry_delays(retry, budget_s):
             n += 1
             if n > retry:
                 return
-        elif time.monotonic() >= deadline:
+        elif time.monotonic() >= deadline and not (hold is not None and hold()):
             return
         yield delay
         delay = min(delay * 2, RETRY_BACKOFF_MAX_S)
 
 
-def _log_retry(height, code, msg, elapsed, delay, budget_s, attempts_left):
+def _log_retry(height, code, msg, elapsed, delay, budget_s, attempts_left, holding=False):
     """One line per retry, but only once the waits get long enough to matter (RETRY_QUIET_S).
 
     A 15 minute budget with no output is indistinguishable from a hang, and the failure code has
@@ -176,7 +193,9 @@ def _log_retry(height, code, msg, elapsed, delay, budget_s, attempts_left):
     if delay < RETRY_QUIET_S:
         return
     detail = f": {msg}" if msg else ""
-    if budget_s:
+    if holding:
+        giving_up = "blockdb's write queue for the target is full; waiting for it to drain"
+    elif budget_s:
         mins = int(budget_s // 60)
         giving_up = (f"giving up after {mins} minute{'' if mins == 1 else 's'}" if mins
                      else f"giving up after {int(budget_s)}s")
@@ -185,6 +204,11 @@ def _log_retry(height, code, msg, elapsed, delay, budget_s, attempts_left):
     print(f"[update] height {height:,} failed ({code}{detail}); retrying for "
           f"{_fmt_duration(elapsed)} so far, next attempt in {delay}s "
           f"({giving_up})", flush=True)
+
+
+def _holding(budget_s, elapsed, msg) -> bool:
+    """Whether a retry is past its budget and only still going because the write queue is full."""
+    return bool(budget_s) and elapsed >= budget_s and is_write_queue_full(msg)
 
 
 # The sync version serves the realtime per-block path (run_one_block), the async one serves
@@ -198,10 +222,13 @@ def _run_one_block(triple, trigger_sources, make_handler, retry, timeout, budget
     last_code, last_msg = "UNKNOWN", ""
     t0 = time.monotonic()
     stop = _Deterministic(budget_s)
-    for attempt, delay in enumerate(_retry_delays(retry, budget_s)):
+    queue_full = lambda: is_write_queue_full(last_msg)   # noqa: E731 -- reads the latest failure
+    for attempt, delay in enumerate(_retry_delays(retry, budget_s, hold=queue_full)):
         if delay:
-            _log_retry(height, last_code, last_msg, time.monotonic() - t0, delay,
-                       stop.shown_budget(budget_s), retry + 1 - attempt)
+            elapsed = time.monotonic() - t0
+            _log_retry(height, last_code, last_msg, elapsed, delay,
+                       stop.shown_budget(budget_s), retry + 1 - attempt,
+                       holding=_holding(budget_s, elapsed, last_msg))
             time.sleep(delay)
         deterministic = False
         try:
@@ -242,10 +269,13 @@ async def _run_one_block_async(triple, trigger_sources, make_handler, retry, tim
     last_code, last_msg = "UNKNOWN", ""
     t0 = time.monotonic()
     stop = _Deterministic(budget_s)
-    for attempt, delay in enumerate(_retry_delays(retry, budget_s)):
+    queue_full = lambda: is_write_queue_full(last_msg)   # noqa: E731 -- reads the latest failure
+    for attempt, delay in enumerate(_retry_delays(retry, budget_s, hold=queue_full)):
         if delay:
-            _log_retry(height, last_code, last_msg, time.monotonic() - t0, delay,
-                       stop.shown_budget(budget_s), retry + 1 - attempt)
+            elapsed = time.monotonic() - t0
+            _log_retry(height, last_code, last_msg, elapsed, delay,
+                       stop.shown_budget(budget_s), retry + 1 - attempt,
+                       holding=_holding(budget_s, elapsed, last_msg))
             await asyncio.sleep(delay)
         if pacer is None:
             ok, code, msg, written, deterministic = await _attempt_async(

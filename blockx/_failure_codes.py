@@ -11,6 +11,8 @@ Sources: blockx internal/plugin/callbuilder/types/errors.go (BUILDER_* / BUNDLE_
 internal/worker/core/types.go (WORKER_SHUTDOWN) and the CALL_FAILED of the dispatcher.
 """
 
+import re
+
 _RERUN = "Rerun these heights."
 _REPORT = "Report the source table and bundle number to whoever maintains that table."
 
@@ -53,14 +55,42 @@ _MEANINGS = {
 }
 
 
-def meaning(code) -> str:
-    """The plain-words meaning of a failure code, or "" for one we have nothing to say about."""
+# CALL_FAILED covers every exception raised while the function ran, including the ones raised by
+# a node RPC the function made. Those are not bugs in the function, and telling the user to "fix the
+# function" sends them the wrong way, so the message is checked for them first.
+_NODE_UNAVAILABLE = re.compile(
+    r"noderpc: http status 5\d\d|gateway timeout|bad gateway|service unavailable", re.IGNORECASE)
+_BLOCK_NOT_CANONICAL = re.compile(r"-39007|block 0x[0-9a-f]+ is invalid", re.IGNORECASE)
+
+_CALL_FAILED_BY_MESSAGE = (
+    (_BLOCK_NOT_CANONICAL,
+     "the chain node rejected this block as not on the canonical chain: the source table still "
+     "holds a block at this height that was reorged out. This is not a bug in your function; "
+     "report the height to whoever maintains the source table, and rerun it once the table has "
+     "the canonical block."),
+    (_NODE_UNAVAILABLE,
+     "a chain node RPC your function made failed on the server side (gateway timeout / 5xx). This "
+     "is not a bug in your function; " + _RERUN[0].lower() + _RERUN[1:-1] + " once the node "
+     "recovers."),
+)
+
+
+def meaning(code, message="") -> str:
+    """The plain-words meaning of a failure code, or "" for one we have nothing to say about.
+
+    `message` (the failure message) refines CALL_FAILED: a node RPC failing on the server side, or
+    a block the node says is not canonical, gets its own explanation instead of "fix the function".
+    """
+    if code == "CALL_FAILED" and message:
+        for pattern, text in _CALL_FAILED_BY_MESSAGE:
+            if pattern.search(str(message)):
+                return text
     return _MEANINGS.get(code or "", "")
 
 
-def with_meaning(code) -> str:
+def with_meaning(code, message="") -> str:
     """`CODE (meaning)` when there is one, else the bare code."""
-    m = meaning(code)
+    m = meaning(code, message)
     return f"{code} ({m})" if m else str(code)
 
 
