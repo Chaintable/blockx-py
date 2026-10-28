@@ -7,8 +7,12 @@ nothing to do with how many slots the backend can hand out. Coroutines have no s
 **Who decides concurrency:** when no slot can be reserved the coordinator returns
 `RESOURCE_EXHAUSTED` (or an empty slot_id) and the SDK keeps backing off and retrying (see
 task_async.reserve_slot). So the in-flight count = the number of slots the backend can currently
-hand out; it rises and falls with backend scaling, and the client neither needs nor should pin
-a concurrency number on top.
+hand out; it rises and falls with backend scaling, up to MAX_IN_FLIGHT (see below).
+
+**Why there is still a hard ceiling (MAX_IN_FLIGHT):** the proxy opens its own connection to the
+worker for every in-flight task (no reuse), so one file descriptor per task on each side. When the
+backend has slots to spare, an unbounded run exhausts the proxy's fd limit and every submit fails
+with `too many open files`.
 
 **Why SlotGate is still needed:** without the thread ceiling, thousands of coroutines would
 reserve at once -- each retrying every 0.1s, so a few thousand of them means tens of thousands
@@ -39,6 +43,11 @@ RESERVE_GATE = max(1, int(os.environ.get("BLOCKX_RESERVE_GATE", "8")))
 # above the backend's total slot count, so it never becomes the bottleneck; an explicit
 # concurrency wins (see map_submit).
 SPAWN_WINDOW = max(1, int(os.environ.get("BLOCKX_SPAWN_WINDOW", "4096")))
+
+# Hard upper bound on in-flight tasks per map_submit call, applied on top of everything else (an
+# explicit concurrency above it is clamped too): each in-flight task holds a proxy-to-worker
+# connection, see the module docstring.
+MAX_IN_FLIGHT = max(1, int(os.environ.get("BLOCKX_MAX_IN_FLIGHT", "500")))
 
 STALL_WARN_S = 300       # report the per-stage counts if nothing completes for this long (a stall must not be silent)
 
@@ -201,7 +210,7 @@ def map_submit(items, run_one, *, concurrency=None, label="task",
                      (aborting the whole run).
         concurrency: upper bound on coroutines alive at once. None = SPAWN_WINDOW (a memory guard,
                      not a concurrency limit); real concurrency is decided by backend slots, see
-                     the module docstring.
+                     the module docstring. Either way it is clamped to MAX_IN_FLIGHT.
         reserve_gate: how many coroutines may reserve a slot at once, see RESERVE_GATE.
 
     Wrap this generator in contextlib.closing when the caller may break out or raise, so the
@@ -214,6 +223,7 @@ def map_submit(items, run_one, *, concurrency=None, label="task",
     engine = _LoopThread.get()
     gate = SlotGate(reserve_gate)
     window = max(1, int(concurrency)) if concurrency else SPAWN_WINDOW
+    window = min(window, MAX_IN_FLIGHT)
 
     # The first item runs alone before the rest are spread out: callers treat it as a "trial run"
     # (a config error aborts everything, see abort_if_first_fails), and since nothing else has

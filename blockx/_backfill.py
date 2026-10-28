@@ -7,7 +7,7 @@ Strategy (see the SDK design notes under docs/block_bundle/):
      carries no bundle of its own -- the worker reads it off the call config);
   2. submit one coroutine per bundle concurrently (see blockx/_async_engine.py), retrying a
      failed bundle twice by default; how much concurrency there is depends on whether the
-     backend still hands out slots, and the client sets no ceiling;
+     backend still hands out slots, capped at _async_engine.MAX_IN_FLIGHT;
   3. return a BackfillSummary reporting the failures once everything is done.
 
 The config only reports tableId + bundle number and the backend locates the data files itself
@@ -242,7 +242,8 @@ def _check_handler(handler):
 
 
 def _check_concurrency(concurrency):
-    """None -> no ceiling (real concurrency comes from backend slot backpressure); <1 raises.
+    """None -> no caller ceiling (real concurrency comes from backend slot backpressure, capped at
+    _async_engine.MAX_IN_FLIGHT); <1 raises.
     Returns the normalised value."""
     if concurrency is None:
         return None
@@ -293,7 +294,7 @@ def run_bundle_ids(
         return await _run_one(n, config, handler, r, timeout, gate)
 
     # Run concurrently: one coroutine per bundle, no threads; how many run at once depends on
-    # whether the backend still hands out slots
+    # whether the backend still hands out slots, capped at MAX_IN_FLIGHT
     runs = map_submit(bundle_ids, _one, concurrency=concurrency, label="backfill")
     explained = set()
     with closing(runs):
@@ -382,7 +383,9 @@ def backfill_block_bundles(
                   bundle identity of its own -- the worker takes it from the call config); for
                   normal-table writes pass a NormalTableWriteHandler.
         concurrency: [DEPRECATED, to be removed] in-flight task ceiling. **Default None = no
-                  ceiling**: one coroutine per bundle (no threads), and failing to reserve a slot
+                  caller ceiling** (the SDK still caps in-flight tasks at 500, override with
+                  BLOCKX_MAX_IN_FLIGHT; an explicit value above it is clamped too): one coroutine
+                  per bundle (no threads), and failing to reserve a slot
                   (full / RESOURCE_EXHAUSTED) backs off **indefinitely** instead of failing -- so
                   real concurrency automatically equals "the number of slots the backend can hand
                   out right now" and follows backend scaling; users neither need to nor should set
