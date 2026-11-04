@@ -9,7 +9,7 @@ startup the executor injects a bridging channel via ``set_channel_factory`` (the
 protobuf is routed over a UDS binary sidecar back into the same-named backend inside the
 worker).
 
-Only usable inside the BlockX executor runtime.
+Router requires the BlockX executor runtime. Candidate and Encoder can be used standalone.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ import threading
 from collections import OrderedDict
 from typing import Any, Optional
 
+from blockx._encoder import Candidate, Encoder
 from blockx.function import _in_executor_runtime
 
 
@@ -230,7 +231,6 @@ _ENCODER_SINGLETON = None
 def _get_encoder():
     global _ENCODER_SINGLETON
     if _ENCODER_SINGLETON is None:
-        from blockx._encoder import Encoder
         _ENCODER_SINGLETON = Encoder(k=128, seed=42)
     return _ENCODER_SINGLETON
 
@@ -464,7 +464,6 @@ class Router:
             if _vec is None:
                 _vec = _FEATURE_VEC_LRU.get(code_hash)  # mem cache (refreshes recency)
                 if _vec is None:
-                    from blockx._encoder import Candidate
                     opcode_counter = _extract_dict_column(feature_row, "opcode_counter")
                     function_selectors = _extract_list_column(feature_row, "function_selectors")
                     event_selectors = _extract_list_column(feature_row, "event_selectors")
