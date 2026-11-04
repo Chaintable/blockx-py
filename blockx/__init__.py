@@ -39,9 +39,6 @@ from blockx.localtest import LocalTestService
 # `from blockx import Router` is unaffected either way.
 from blockx.router import Router
 
-# Explicit SDK imports for encoding. The executor audit tables mirror __all__.
-from blockx._encoder import Candidate, Encoder
-
 __all__ = [
     "__version__",
     "ROW",
