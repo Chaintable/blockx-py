@@ -742,8 +742,10 @@ class _HoleRepair:
     `chain.block`) is blocking, and realtime's main thread must do nothing but hand blocks to the
     event loop. The two share only the pacer (thread-safe) and `frontier`, an int realtime
     publishes (the lowest height it has not finished) so repair never touches what realtime is
-    still working on. Anything going wrong in here is logged and retried later; it never reaches
-    realtime.
+    still working on. While a fresh subscription has handed over nothing yet, `frontier` is None:
+    nobody knows where realtime will start, only that the replay begins at most `lookback` blocks
+    below the head, so repair keeps that far below the upstream consensus. Anything going wrong in
+    here is logged and retried later; it never reaches realtime.
 
     **It never gives a height up.** Realtime running proves the function and the pipeline work,
     so a height that keeps failing points at something else (blockdb briefly unable to read it,
@@ -754,12 +756,13 @@ class _HoleRepair:
     recover, and giving up would leave a hole long after it had.
     """
 
-    def __init__(self, target, chain, origin, upstream_names, clock=time.monotonic):
+    def __init__(self, target, chain, origin, upstream_names, clock=time.monotonic, lookback=0):
         self.target = target
         self.chain = chain
         self.origin = origin
         self.upstream_names = upstream_names
-        self.frontier = None               # published by realtime: the lowest height it has not finished
+        self.lookback = lookback           # how far below the head a fresh subscription replays from
+        self.frontier = None               # published by realtime: the lowest height it has not finished (None: not known yet)
         self._clock = clock
         self._last_scan = clock()          # the first scan comes one interval after realtime starts (catch-up just ran)
         self._ranges = []                  # holes still to feed, ascending [(lo, hi), ...]
@@ -854,17 +857,22 @@ class _HoleRepair:
 
     # ---- finding holes ----
     def scan(self, frontier, interval_s, rate_for=None):
-        """Find the holes below `frontier` (the lowest height realtime has not finished), queue
-        them all lowest first and announce the ones too big for their speed (`rate_for(age_s)`,
-        blocks/s -- the pacer's). A failing read skips this round with one line."""
+        """Find the holes below `frontier` (the lowest height realtime has not finished; None while
+        a fresh subscription has handed over nothing), queue them all lowest first and announce
+        the ones too big for their speed (`rate_for(age_s)`, blocks/s -- the pacer's). A failing
+        read skips this round with one line."""
         self._last_scan = self._clock()
         self._failed_this_scan.clear()
         settle = (math.ceil(REPAIR_SETTLE_S / interval_s) if interval_s
                   else REPAIR_SETTLE_FALLBACK_BLOCKS)
         try:
             ready = min(_upstream_heights(self.upstream_names, wait_out_throttle=False).values())
-            top = ready if frontier is None else min(ready, frontier - 1)
-            top -= settle
+            if frontier is None:
+                # The subscription replays from `lookback - 1` below each table's chain head, and
+                # the head is at or above `ready`: everything up to `ready - lookback` is clear of it.
+                top = ready - max(settle, self.lookback)
+            else:
+                top = min(ready, frontier - 1) - settle
             self._head, self._interval_s = ready, interval_s
             if top < self.origin:
                 return
@@ -2146,7 +2154,10 @@ class Pipeline:
         the fill-blocks phase because it is behind.** Holes left behind are filled slowly on the
         side by `repair` (a _HoleRepair running on its own thread; None = none, as for an L1
         target). All this loop does for it is publish `repair.frontier`, the lowest height
-        realtime has not finished, so repair never touches a height realtime is still working on.
+        realtime has not finished, so repair never touches a height realtime is still working on
+        -- or None while this subscription has handed over nothing, rather than the previous
+        subscription's: a fresh one waiting on a lagging `requires` table can deliver nothing for
+        an hour, and a stale frontier would keep repair off a hole it could already fill.
 
         True is returned in exactly one case: max_blocks was reached (used by tests). False means
         the subscription side ended for good (closed, or the reader thread raised), so the caller
@@ -2278,8 +2289,7 @@ class Pipeline:
                         unfinished.append(low)
                     if last_height is not None:
                         unfinished.append(last_height + 1)
-                    if unfinished:
-                        repair.frontier = min(unfinished)
+                    repair.frontier = min(unfinished) if unfinished else None
                 if len(running) >= pacer.limit:
                     # every place is taken: wait for one to free up instead of queueing more
                     # coroutines behind the pacer (that is what burned a core on hood)
@@ -2423,7 +2433,7 @@ class Pipeline:
                 chain = None
             if chain is not None:
                 repair = _DroppedRepair(self.target, chain, self._origin_height(),
-                                        self._upstream_names())
+                                        self._upstream_names(), lookback=lookback)
                 repair.start(pacer, self._trigger_sources(), make_handler)
             watch = _BacklogWatch(self.target, self._source_names(), self.requires, repair,
                                   has_height=False)
@@ -2444,7 +2454,8 @@ class Pipeline:
         pacer = self._make_pacer()       # one for both phases: the block interval and task latency carry over
         self._warn_if_upstream_diverges(pacer)
         self._catch_up(chain, trigger_sources, make_handler, pacer)   # filled once, at startup only
-        repair = _HoleRepair(self.target, chain, origin, self._upstream_names())   # kept across resubscribes
+        repair = _HoleRepair(self.target, chain, origin, self._upstream_names(),
+                             lookback=lookback)   # kept across resubscribes
         repair.start(pacer, trigger_sources, make_handler)
         deferred = _Deferred()           # kept across resubscribes: nothing queued is lost
         watch = _BacklogWatch(self.target, self._source_names(), self.requires)   # dropped heights: found by repair in `_height`
