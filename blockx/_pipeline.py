@@ -378,8 +378,49 @@ def _start_height(table_name) -> int:
     return h
 
 
+_chain_block_table_cache = {}
+
+
+def _chain_block_table(chain, *, wait_out_throttle=True):
+    """The block table of `chain`, as BlockDB's chain registry (ChainMetaService) names it.
+
+    The registry is the authority on which table holds a chain's blocks; `chain.block.<chain>` is
+    only the naming convention it follows today. An unregistered chain raises instead of falling
+    back to that convention: a guessed name would hide a chain that was never set up. The
+    registry is maintained by hand and rarely changes, so the answer is cached for the process.
+    """
+    table = _chain_block_table_cache.get(chain)
+    if table:
+        return table
+    import grpc
+    from blockdb._grpc_client.blockdb import get_chain  # internal meta entry point
+
+    try:
+        meta = _retry_read(f"look up chain {chain} in the chain registry",
+                           lambda: get_chain(chain), wait_out_throttle=wait_out_throttle)
+    except grpc.RpcError as e:
+        if e.code() == grpc.StatusCode.NOT_FOUND:
+            raise RuntimeError(
+                f"chain {chain!r} is not in BlockDB's chain registry, so its block table is "
+                f"unknown. The chain comes from the source table's chain_id; check that it is "
+                f"right, or ask BlockDB to register the chain.") from e
+        raise
+    table = meta.get("block_tid")
+    if not table:
+        raise RuntimeError(f"BlockDB's chain registry names no block table for chain {chain!r}")
+    _chain_block_table_cache[chain] = table
+    return table
+
+
+def _chain_block_label(chain):
+    """The block table's name for messages. Never looks it up: some of these messages report
+    that the lookup itself failed."""
+    return _chain_block_table_cache.get(chain) or f"chain.block.{chain}"
+
+
 def _fetch_block_triples(chain, start, end, *, wait_out_throttle=True):
-    """scan `chain.block.<chain>` for the block triples in [start, end] (inclusive), ascending.
+    """scan the chain's block table (`_chain_block_table`) for the block triples in [start, end]
+    (inclusive), ascending.
 
     Per-block catch-up submission needs `{id, height, timestamp}` triples; one scan fetches a small
     batch here (the caller splits by BATCH, do not pull too much at once). scan constraints:
@@ -390,7 +431,7 @@ def _fetch_block_triples(chain, start, end, *, wait_out_throttle=True):
     """
     from blockdb import NormalTable  # lazy import: a runtime dependency on blockdb-py
 
-    table = f"chain.block.{chain}"
+    table = _chain_block_table(chain, wait_out_throttle=wait_out_throttle)
     sql = (
         f"SELECT block_id, block_height, block_timestamp FROM `{table}` "
         f"WHERE block_height >= {int(start)} AND block_height <= {int(end)}"
@@ -446,7 +487,8 @@ CHAIN_BLOCK_MISSING = "CHAIN_BLOCK_MISSING"   # failure code for a height chain.
 
 
 def _missing_msg(chain):
-    return f"chain.block.{chain} has no row for this height, so there is no block id to submit"
+    return (f"{_chain_block_label(chain)} has no row for this height, so there is no block id "
+            f"to submit")
 
 
 def _batch_or_gap(chain, start, end, wait_s):
@@ -962,7 +1004,8 @@ class _HoleRepair:
             try:
                 triples = _fetch_block_triples(self.chain, lo, top, wait_out_throttle=False)
             except Exception as e:  # noqa: BLE001 -- skip this round, the next scan finds it again
-                print(f"[update][repair] could not read chain.block.{self.chain} [{lo:,}, {top:,}] "
+                print(f"[update][repair] could not read {_chain_block_label(self.chain)} "
+                      f"[{lo:,}, {top:,}] "
                       f"({type(e).__name__}: {e}); retrying next scan", flush=True)
                 self._ranges = []
                 return None
@@ -971,7 +1014,7 @@ class _HoleRepair:
             for h in range(lo, top + 1):
                 if h not in found and h not in skip:
                     self._record_failure(
-                        h, "NO_BLOCK", f"chain.block.{self.chain} has no block at this height "
+                        h, "NO_BLOCK", f"{_chain_block_label(self.chain)} has no block at this height "
                         f"although upstream reports it processed -- upstream is missing data there, "
                         f"or it is a reorg orphan")
             self._buffer = [t for t in triples if t["height"] not in skip]
@@ -1874,9 +1917,11 @@ class Pipeline:
         """
         names = [self.target] + self._upstream_names()
         try:
-            names.append(f"chain.block.{self._chain()}")
+            chain = self._chain()
         except RuntimeError:
-            pass      # the source is not a block table (an L1 pipeline), which never scans per block anyway
+            chain = None  # the source is not a block table (an L1 pipeline), which never scans per block anyway
+        if chain is not None:
+            names.append(_chain_block_table(chain))
         origin = max(_start_height(n) for n in names)
 
         if origin and not self._warned_low_target_start:
@@ -1909,7 +1954,8 @@ class Pipeline:
         throttled probe just keeps the previous interval (BlockPacer swallows the error) instead
         of stalling realtime for minutes."""
         chain = self._chain()
-        covered = _covered_intervals(f"chain.block.{chain}", wait_out_throttle=False)
+        covered = _covered_intervals(_chain_block_table(chain, wait_out_throttle=False),
+                                     wait_out_throttle=False)
         top = covered[-1][1] if covered else 0
         if top <= 0:
             return None
@@ -2008,7 +2054,7 @@ class Pipeline:
                     if not triples:
                         # chain.block should have no holes: empty = a broken scan or missing upstream blocks, do not stop silently
                         raise RuntimeError(
-                            f"catch-up: chain.block.{chain} has no block at {cursor + 1} after "
+                            f"catch-up: {_chain_block_label(chain)} has no block at {cursor + 1} after "
                             f"waiting {CHAIN_BLOCK_WAIT_S}s (source latest={latest}); a broken scan "
                             f"or missing upstream blocks")
                     top = triples[-1]["height"]   # only what chain.block already shows; the rest next batch
