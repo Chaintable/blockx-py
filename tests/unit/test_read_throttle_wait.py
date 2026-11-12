@@ -187,6 +187,7 @@ def test_catch_ups_first_scan_survives_the_window(monkeypatch, slept):
     monkeypatch.setitem(sys.modules, "blockdb",
                         type(sys)("blockdb"))   # the lazy `from blockdb import NormalTable`
     sys.modules["blockdb"].NormalTable = FakeTable
+    monkeypatch.setitem(_pipeline._chain_block_table_cache, "op", "chain.block.op")
 
     triples = _pipeline._fetch_block_triples("op", 157221610, 157221909)
     assert [t["height"] for t in triples] == [157221610]
