@@ -14,6 +14,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from blockx import _pipeline as P
+from conftest import REAL_ONLINE_START_HEIGHT
 
 ONLINE_START = 5001          # a bundle's first block, as the server always sets it
 
@@ -32,9 +33,10 @@ def pipe(monkeypatch):
         ran.append(("block", triples[0]["height"], triples[-1]["height"]))
         return len(triples), [], 0
 
-    def meta(name):
+    def meta(name, **k):
         return {"id": name, "online_start_height": online.get(name, 0)}
 
+    monkeypatch.setattr(P, "_online_start_height", REAL_ONLINE_START_HEIGHT)
     monkeypatch.setattr(P, "_block_table_meta", meta)
     monkeypatch.setattr(P, "backfill_block_bundles", bundles)
     monkeypatch.setattr(P, "run_blocks", run_blocks)
@@ -123,7 +125,7 @@ def test_no_online_start_means_no_limit(pipe):
 
 def test_older_blockdb_py_without_the_field_means_no_limit(pipe, monkeypatch):
     p, ran, _ = pipe
-    monkeypatch.setattr(P, "_block_table_meta", lambda name: {"id": name, "start_height": 0})
+    monkeypatch.setattr(P, "_block_table_meta", lambda name, **k: {"id": name, "start_height": 0})
     p.backfill(1, 1001)
     assert ran == [("bundle", 1, 1), ("block", 1001, 1001)]
 

@@ -220,7 +220,6 @@ def tail(monkeypatch):
     monkeypatch.setattr(P, "_assert_table_exists", lambda *a: None)
     monkeypatch.setattr(P, "_target_kind", lambda t: "block")
     monkeypatch.setattr(P.Pipeline, "_origin_height", lambda self: 0)
-    monkeypatch.setattr(P, "_online_start_height", lambda name: 0)
     monkeypatch.setattr(P.Pipeline, "_chain", lambda self: "eth")
     monkeypatch.setattr(P, "CHAIN_BLOCK_WAIT_S", 0)
     monkeypatch.setattr(P, "RETRY_WAIT_S", 0)
