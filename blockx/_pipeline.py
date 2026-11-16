@@ -278,7 +278,7 @@ def _upstream_positions(sources, requires, seen=None) -> dict:
     return out
 
 
-def _block_table_meta(table_name):
+def _block_table_meta(table_name, *, wait_out_throttle=True):
     """Check whether a table is an L2 block table; if so return its block_table meta, else None.
 
     Returns `{id, type, chain_id, start_height}` for an L2 block table (type is one of
@@ -297,7 +297,8 @@ def _block_table_meta(table_name):
 
     try:
         meta = _retry_read(f"query the block table meta of {table_name}",
-                           lambda: get_block_table(table_name))
+                           lambda: get_block_table(table_name),
+                           wait_out_throttle=wait_out_throttle)
     except grpc.RpcError as e:  # noqa: PERF203
         if e.code() == grpc.StatusCode.NOT_FOUND:
             return None  # not a block table -> a plain L1 table
@@ -376,6 +377,85 @@ def _start_height(table_name) -> int:
         h = int(meta.get("start_height") or 0)
     _start_height_cache[table_name] = h
     return h
+
+
+def _online_start_height(table_name, *, wait_out_throttle=True) -> int:
+    """Where a table's [online window] starts: **blocks below it can only be read a whole bundle
+    at a time**. The server refuses to read them one block at a time (OutOfRange), so a block
+    task whose source or required table has such a height fails every time.
+
+    Only a chain's trace and event base tables have one. Everything else -> 0 = no such limit:
+    other block tables, a plain L1 table, and an older blockdb-py that does not return the field
+    (the server then refuses the blocks itself, as it did before this check existed).
+
+    **Not cached**, unlike `_start_height`: the server moves it forward every few minutes (always
+    to a bundle start), so it is asked again by every backfill, catch-up round and repair scan.
+    """
+    meta = _block_table_meta(table_name, wait_out_throttle=wait_out_throttle)
+    return int((meta or {}).get("online_start_height") or 0)
+
+
+def _upstream_online_start(names, *, wait_out_throttle=True):
+    """The highest online start height among `names`, and the table it belongs to: (0, None)
+    when none of them has one. A block is bundle-only as soon as one table it reads says so."""
+    best, table = 0, None
+    for n in names:
+        h = _online_start_height(n, wait_out_throttle=wait_out_throttle)
+        if h > best:
+            best, table = h, n
+    return best, table
+
+
+# How the server words its refusal of a block read below the online start height. The failure
+# reaches a block task as BUILDER_IO_FAILED with this in the message; no code of its own.
+BUNDLE_ONLY_REFUSAL = "below online start height"
+
+
+def _is_bundle_only(msg) -> bool:
+    """Did a block task fail because its block is below the online start height? Rerunning it
+    as a block task can never succeed; only a bundle backfill computes that height."""
+    return BUNDLE_ONLY_REFUSAL in str(msg or "")
+
+
+def _split_at_online_start(ranges, online_start):
+    """Split height ranges into (bundle_only, per_block): the parts below `online_start` and the
+    parts at or above it."""
+    old, live = [], []
+    for lo, hi in ranges:
+        if lo < online_start:
+            old.append((lo, min(hi, online_start - 1)))
+        if hi >= online_start:
+            live.append((max(lo, online_start), hi))
+    return old, live
+
+
+def _backfill_calls(ranges, online_start, limit=5):
+    """The `pipe.backfill(...)` calls that fill `ranges`, each widened to whole bundles below
+    `online_start` and merged where they touch. At most `limit`, then a count of the rest."""
+    merged = []
+    for lo, hi in sorted(_bundle_aligned_range(lo, hi, online_start) for lo, hi in ranges):
+        if merged and lo <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    calls = [f"pipe.backfill({lo}, {hi})" for lo, hi in merged[:limit]]
+    if len(merged) > limit:
+        calls.append(f"... and {len(merged) - limit:,} more")
+    return calls
+
+
+def _bundle_aligned_range(start, end, online_start):
+    """Widen [start, end] so that neither end sits mid-bundle below `online_start`.
+
+    Returns (start, end) unchanged when nothing has to move. Blocks below `online_start` only run
+    as whole bundles, so a start below it must be a bundle's first block and an end below it a
+    bundle's last block; at or above it any height is fine (those blocks run one at a time).
+    """
+    if start < online_start:
+        start = bundle_height_range(_bundle_of(start))[0]
+    if end < online_start:
+        end = bundle_height_range(_bundle_of(end))[1]
+    return start, end
 
 
 _chain_block_table_cache = {}
@@ -814,6 +894,8 @@ class _HoleRepair:
         self._slow = {}                    # height -> clock time of its next retry (failed REPAIR_SLOW_AFTER_SCANS scans in a row)
         self._big_blocks = None            # big-hole block count at the last notice/scan
         self._big_quiet = 0                # scans since the big holes last shrank or were announced
+        self._old_blocks = None            # hole blocks below the online start height at the last notice
+        self._old_quiet = 0                # scans since that notice
         self._announced = 0                # hole blocks at the last "filling ..." line (only new holes are announced)
         self._head = None                  # upstream height at the last scan, to tell a hole's age
         self._interval_s = None            # block interval at the last scan
@@ -919,12 +1001,16 @@ class _HoleRepair:
             if top < self.origin:
                 return
             holes = self._find_holes(top)
+            online_start, online_table = _upstream_online_start(
+                self.upstream_names, wait_out_throttle=False)
+            old, holes = _split_at_online_start(holes, online_start)
         except Exception as e:  # noqa: BLE001 -- a failed look must not take anything down
             print(f"[update][repair] could not scan {self.target}._height this round "
                   f"({type(e).__name__}: {e}); trying again in {int(REPAIR_SCAN_S // 60)} minutes",
                   flush=True)
             return
 
+        self._notice_bundle_only(old, online_start, online_table)
         # heights on the slow schedule stay out of the queue until their retry is due
         self._ranges = [r for lo, hi in holes for r in self._without_waiting(lo, hi)]
         flying = set(self._flying.values())
@@ -966,6 +1052,27 @@ class _HoleRepair:
             cur = h + 1
         if cur <= hi:
             yield (cur, hi)
+
+    def _notice_bundle_only(self, old, online_start, table):
+        """Say which holes repair leaves alone: the ones below the online start height, where a
+        block task is refused every time. Once per change, repeated every REPAIR_RENOTICE_SCANS
+        scans while they stay, since they pin the consensus height until a backfill fills them."""
+        blocks = sum(hi - lo + 1 for lo, hi in old)
+        if not blocks:
+            self._old_blocks, self._old_quiet = None, 0
+            return
+        if blocks == self._old_blocks:
+            self._old_quiet += 1
+            if self._old_quiet < REPAIR_RENOTICE_SCANS:
+                return
+        self._old_blocks, self._old_quiet = blocks, 0
+        print(f"[update][repair] ⚠ {blocks:,} unprocessed blocks are below the online start "
+              f"height {online_start:,} of {table} (older than about a week). They can only be "
+              f"computed a whole bundle at a time, so update leaves them alone, and the "
+              f"consensus height of {self.target} stays below them until they are filled. "
+              f"Run a bundle backfill:", flush=True)
+        for call in _backfill_calls(old, online_start):
+            print(f"[update][repair]     {call}", flush=True)
 
     def _notice_big(self, big, seconds_for):
         """Announce holes too big for this pace; stay quiet while they shrink, repeat when they
@@ -1673,6 +1780,9 @@ class Pipeline:
           (consensus) height raises ValueError and submits no task at all. Heights where upstream
           is not ready must not be backfilled, or the downstream table gets written empty and
           marked processed.
+        - **Old blocks only run as whole bundles**: below the sources' online start height (about
+          a week back, trace and event base tables only) a start or end in the middle of a bundle
+          raises ValueError, naming the range to use instead. See _online_start_height.
 
         Returns a BackfillResult (the bundle stage's BackfillSummary + the head/tail block stage's
         statistics) for callers that want to inspect ok / written_rows programmatically.
@@ -1729,6 +1839,29 @@ class Pipeline:
                 f"latest automatically)."
             )
 
+        # Below the online start height the server reads whole bundles only, so the leftovers a
+        # mid-bundle start or end would leave there cannot run as block tasks: every one of them
+        # is refused, after the bundles have already been computed. Raise before submitting.
+        online_start, table = _upstream_online_start(self._upstream_names())
+        aligned = _bundle_aligned_range(start, end, online_start)
+        if aligned != (start, end):
+            if aligned[0] < origin:
+                # Widening would only be clamped back to the start height; begin one bundle later.
+                aligned = (bundle_height_range(_bundle_of(start))[1] + 1, aligned[1])
+            if aligned[0] > aligned[1]:
+                use = (f"That leaves nothing to backfill here: the range has to cover at least "
+                       f"one whole bundle below {online_start:,}.")
+            else:
+                use = f"Use pipe.backfill({aligned[0]}, {aligned[1]}) instead."
+            raise ValueError(
+                f"the backfill range [{start:,}, {end:,}] starts or ends in the middle of a "
+                f"bundle below the online start height {online_start:,} of {table}. "
+                f"Blocks below that height (older than about a week) can only be computed a "
+                f"whole bundle at a time, so there a start must be a bundle's first block "
+                f"(1, 1,001, 2,001, ...) and an end a bundle's last block (1,000, 2,000, ...); "
+                f"from {online_start:,} up any height works. {use} "
+                f"Recomputing a few extra blocks is harmless: writes are idempotent.")
+
         # The target table must exist. _block_table_meta alone is not enough: it returns None both
         # for an L1 table and for "no such table", so a mistyped name would run as an L1 table and
         # then hit PLUGIN_FAILED on every block.
@@ -1776,6 +1909,7 @@ class Pipeline:
         tail_failures = []
         tail_written = 0
         failed_triples = {}   # height -> triple, kept for the final retries (rescanning is not worth it)
+        bundle_only = {}      # height -> failure refused below the online start height: never retried
         missing = set()       # heights chain.block had no row for: no block id, so nothing to submit
         chain = None
         if block_ranges:
@@ -1808,8 +1942,11 @@ class Pipeline:
                     tail_failures += f
                     tail_written += w
                     by_height = {t["height"]: t for t in triples}
-                    for h, _c, _m in f:
-                        failed_triples[h] = by_height[h]
+                    for h, c, m in f:
+                        if _is_bundle_only(m):
+                            bundle_only[h] = (h, c, m)
+                        else:
+                            failed_triples[h] = by_height[h]
                     cursor = triples[-1]["height"]
                     _print_tail_progress(tail_done + len(tail_failures), total_tail, t0)
 
@@ -1846,12 +1983,16 @@ class Pipeline:
                                      retry=0, fail_fast=False)
                 tail_done += d
                 tail_written += w
+                # the online start height may have moved past a block since the first try
+                bundle_only.update({h: (h, c, m) for h, c, m in f if _is_bundle_only(m)})
+                f = [x for x in f if x[0] not in bundle_only]
                 still = {h for h, _c, _m in f}
                 failed_triples = {h: t for h, t in failed_triples.items() if h in still}
             else:
                 f = []
-            tail_failures = list(f) + [(h, CHAIN_BLOCK_MISSING, _missing_msg(chain))
-                                       for h in sorted(missing)]
+            tail_failures = (list(f) + [(h, CHAIN_BLOCK_MISSING, _missing_msg(chain))
+                                        for h in sorted(missing)]
+                             + [bundle_only[h] for h in sorted(bundle_only)])
             left = ((len(bundle_summary.failed_bundles) if bundle_summary else 0) * BUNDLE_SIZE
                     + len(failed_triples) + len(missing))
             retry_recovered += n_bad - left
@@ -1863,6 +2004,15 @@ class Pipeline:
                 print(f"[backfill] round {rnd}/{RETRY_ROUNDS} done: recovered {n_bad:,} blocks, "
                       f"everything filled ✓", flush=True)
                 break
+
+        if bundle_only:
+            # Not retried above: the server refuses these blocks every time, so waiting out the
+            # retry rounds would only delay the same answer. The range check at the top lets
+            # them through only when the online start height moves past them during the run.
+            calls = _backfill_calls([(h, h) for h in bundle_only], max(bundle_only) + 1)
+            print(f"[backfill] {len(bundle_only):,} blocks were refused for being below the "
+                  f"online start height and were not retried: by now they can only be computed "
+                  f"a whole bundle at a time. Run: {'; '.join(calls)}", flush=True)
 
         result = BackfillResult(
             bundle_summary=bundle_summary, tail_done=tail_done,
@@ -2043,6 +2193,22 @@ class Pipeline:
                 print(f"[update][fill] caught up with the source (height {latest:,}, judged by what "
                       f"`_height` actually records, not by a local cursor) -> switching to [realtime]", flush=True)
                 return
+            # Asked every round: it moves forward while a long catch-up runs.
+            online_start, online_table = _upstream_online_start(self._upstream_names())
+            old, _live = _split_at_online_start(holes, online_start)
+            if old:
+                # Filling these block by block fails on every block, after the retry budget.
+                # Unlike a slow catch-up there is nothing to carry on with: the lowest hole is
+                # the one that pins consensus, and only a bundle backfill can fill it.
+                calls = _backfill_calls(
+                    [(lo, hi) for lo, hi in holes if lo < online_start], online_start)
+                raise RuntimeError(
+                    f"update cannot fill {sum(hi - lo + 1 for lo, hi in old):,} unprocessed "
+                    f"blocks of {self.target}: they are below the online start height "
+                    f"{online_start:,} of {online_table} (older than about a week), where blocks "
+                    f"can only be computed a whole bundle at a time, not one by one. "
+                    f"Run a bundle backfill first, then start update again: "
+                    f"{'; '.join(calls)}")
             todo = sum(hi - lo + 1 for lo, hi in holes)
             round_done = 0                       # filled during this round, against `todo`
             deadline = time.monotonic() + RESCAN_S
