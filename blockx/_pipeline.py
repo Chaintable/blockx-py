@@ -378,6 +378,36 @@ def _start_height(table_name) -> int:
     return h
 
 
+def _online_start_height(table_name) -> int:
+    """Where a table's [online window] starts: **blocks below it can only be read a whole bundle
+    at a time**. The server refuses to read them one block at a time (OutOfRange), so a block
+    task whose source or required table has such a height fails every time.
+
+    Only a chain's trace and event base tables have one. Everything else -> 0 = no such limit:
+    other block tables, a plain L1 table, and an older blockdb-py that does not return the field
+    (the server then refuses the blocks itself, as it did before this check existed).
+
+    **Not cached**, unlike `_start_height`: the server moves it forward every few minutes (always
+    to a bundle start), and it is asked once per backfill.
+    """
+    meta = _block_table_meta(table_name)
+    return int((meta or {}).get("online_start_height") or 0)
+
+
+def _bundle_aligned_range(start, end, online_start):
+    """Widen [start, end] so that neither end sits mid-bundle below `online_start`.
+
+    Returns (start, end) unchanged when nothing has to move. Blocks below `online_start` only run
+    as whole bundles, so a start below it must be a bundle's first block and an end below it a
+    bundle's last block; at or above it any height is fine (those blocks run one at a time).
+    """
+    if start < online_start:
+        start = bundle_height_range(_bundle_of(start))[0]
+    if end < online_start:
+        end = bundle_height_range(_bundle_of(end))[1]
+    return start, end
+
+
 _chain_block_table_cache = {}
 
 
@@ -1673,6 +1703,9 @@ class Pipeline:
           (consensus) height raises ValueError and submits no task at all. Heights where upstream
           is not ready must not be backfilled, or the downstream table gets written empty and
           marked processed.
+        - **Old blocks only run as whole bundles**: below the sources' online start height (about
+          a week back, trace and event base tables only) a start or end in the middle of a bundle
+          raises ValueError, naming the range to use instead. See _online_start_height.
 
         Returns a BackfillResult (the bundle stage's BackfillSummary + the head/tail block stage's
         statistics) for callers that want to inspect ok / written_rows programmatically.
@@ -1728,6 +1761,31 @@ class Pipeline:
                 f"Lower end to at most {source_ready:,}, or leave it out (to follow the "
                 f"latest automatically)."
             )
+
+        # Below the online start height the server reads whole bundles only, so the leftovers a
+        # mid-bundle start or end would leave there cannot run as block tasks: every one of them
+        # is refused, after the bundles have already been computed. Raise before submitting.
+        online = {n: _online_start_height(n) for n in self._upstream_names()}
+        online_start = max(online.values(), default=0)
+        aligned = _bundle_aligned_range(start, end, online_start)
+        if aligned != (start, end):
+            table = next(n for n, h in online.items() if h == online_start)
+            if aligned[0] < origin:
+                # Widening would only be clamped back to the start height; begin one bundle later.
+                aligned = (bundle_height_range(_bundle_of(start))[1] + 1, aligned[1])
+            if aligned[0] > aligned[1]:
+                use = (f"That leaves nothing to backfill here: the range has to cover at least "
+                       f"one whole bundle below {online_start:,}.")
+            else:
+                use = f"Use pipe.backfill({aligned[0]}, {aligned[1]}) instead."
+            raise ValueError(
+                f"the backfill range [{start:,}, {end:,}] starts or ends in the middle of a "
+                f"bundle below the online start height {online_start:,} of {table}. "
+                f"Blocks below that height (older than about a week) can only be computed a "
+                f"whole bundle at a time, so there a start must be a bundle's first block "
+                f"(1, 1,001, 2,001, ...) and an end a bundle's last block (1,000, 2,000, ...); "
+                f"from {online_start:,} up any height works. {use} "
+                f"Recomputing a few extra blocks is harmless: writes are idempotent.")
 
         # The target table must exist. _block_table_meta alone is not enough: it returns None both
         # for an L1 table and for "no such table", so a mistyped name would run as an L1 table and

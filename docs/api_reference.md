@@ -73,6 +73,7 @@ pipe.update()                                     # 实时，长驻不退出
 - 整个 bundle 的部分走 bundle 任务（快），首尾不满一个 bundle 的部分逐块跑（慢但精确）。
 - `end` 超过上游已就绪的高度直接 `ValueError`，一个任务都不提交（不然下游会被写成空、标记已处理）。
 - `start` 低于表的起始高度会被抬到起始高度，并打印一行说明。
+- 范围落到上游表的 `online_start_height`（链的 trace、event 表才有，大约一周前）以下时，`start` 必须是 bundle 的第一个块、`end` 必须是 bundle 的最后一个块，否则 `ValueError`，一个任务都不提交，报错里给出对齐后的范围。那以下的块服务端只让整个 bundle 读，逐块任务必失败。
 - 中途失败不重试，整段跑完后统一再扫两轮；仍失败的列在汇总里，附可直接重跑的 `pipe.backfill(start=..., end=...)`。
 - 首尾逐块段如果 `chain.block.<链>` 缺某个高度，记为 `CHAIN_BLOCK_MISSING` 失败（不会被悄悄跳过）。
 - 进度和汇总自动打印，返回值给程序化判断用。
