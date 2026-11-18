@@ -1,9 +1,9 @@
 """update and the backfill retry sweep below the online start height (blockx/_pipeline.py).
 
 Blocks below a trace or event table's online start height are refused when read one at a time,
-so nothing that runs block tasks can fill them: the startup catch-up stops and names the bundle
-backfill to run, the hole repair leaves them alone and says so, and a backfill does not wait
-out its retry rounds for a block refused this way.
+so nothing that runs block tasks can fill them: the startup catch-up and the hole repair leave
+them alone, name the bundle backfill to run and carry on with the rest, and a backfill does not
+wait out its retry rounds for a block refused this way.
 """
 
 import sys
@@ -79,18 +79,31 @@ def catch_up(monkeypatch):
     return run
 
 
-def test_catch_up_stops_at_a_hole_below_the_online_start(online, catch_up):
+def test_catch_up_names_a_hole_below_the_online_start_instead_of_raising(online, catch_up, capsys):
     submitted, err = catch_up([(0, 1499), (2600, 5600)], 5600)
+    assert err is None
     assert submitted == [], "no block task may be sent for a height that is always refused"
-    assert "1,100 unprocessed blocks" in err and "5,001 of chain.trace.eth" in err
-    assert "pipe.backfill(1001, 3000)" in err
+    out = capsys.readouterr().out
+    assert "1,100 unprocessed blocks are below the online start height 5,001 of chain.trace.eth" in out
+    assert "pipe.backfill(1001, 3000)" in out
+    assert "apart from the blocks below the online start height" in out
 
 
-def test_catch_up_names_a_backfill_up_to_the_holes_end_when_it_reaches_the_window(online, catch_up):
+def test_catch_up_fills_the_part_of_a_hole_above_the_online_start(online, catch_up, capsys):
     submitted, err = catch_up([(0, 4499)], 5600)
-    assert submitted == []
-    assert "501 unprocessed blocks" in err          # only the part below the line is counted
-    assert "pipe.backfill(4001, 5600)" in err
+    assert err is None
+    assert (submitted[0][0], submitted[-1][1]) == (L, 5600)
+    out = capsys.readouterr().out
+    assert "501 unprocessed blocks" in out          # only the part below the line is counted
+    assert "pipe.backfill(4001, 5000)" in out       # update fills the rest itself
+
+
+def test_catch_up_names_the_old_holes_once_per_run(online, catch_up, monkeypatch, capsys):
+    monkeypatch.setattr(P, "RESCAN_S", 0)           # a rescan after every batch
+    monkeypatch.setattr(P, "BATCH", 100)
+    submitted, _ = catch_up([(0, 1499), (2600, 4999)], 5600)
+    assert len(submitted) > 1, "several rounds, each rescanning the holes"
+    assert capsys.readouterr().out.count("unprocessed blocks are below the online start height") == 1
 
 
 def test_catch_up_fills_holes_inside_the_online_window(online, catch_up):

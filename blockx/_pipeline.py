@@ -444,6 +444,20 @@ def _backfill_calls(ranges, online_start, limit=5):
     return calls
 
 
+def _print_bundle_only_holes(prefix, target, old, online_start, table):
+    """Say that the holes `old`, below the online start height, are left for a bundle backfill.
+
+    Block tasks there are refused every time, so update does not fill them; it carries on with the
+    rest instead of stopping, but they pin the target's consensus height until they are filled."""
+    blocks = sum(hi - lo + 1 for lo, hi in old)
+    print(f"{prefix} ⚠ {blocks:,} unprocessed blocks are below the online start height "
+          f"{online_start:,} of {table} (older than about a week). They can only be computed a "
+          f"whole bundle at a time, so update leaves them alone, and the consensus height of "
+          f"{target} stays below them until they are filled. Run a bundle backfill:", flush=True)
+    for call in _backfill_calls(old, online_start):
+        print(f"{prefix}     {call}", flush=True)
+
+
 def _bundle_aligned_range(start, end, online_start):
     """Widen [start, end] so that neither end sits mid-bundle below `online_start`.
 
@@ -1066,13 +1080,7 @@ class _HoleRepair:
             if self._old_quiet < REPAIR_RENOTICE_SCANS:
                 return
         self._old_blocks, self._old_quiet = blocks, 0
-        print(f"[update][repair] ⚠ {blocks:,} unprocessed blocks are below the online start "
-              f"height {online_start:,} of {table} (older than about a week). They can only be "
-              f"computed a whole bundle at a time, so update leaves them alone, and the "
-              f"consensus height of {self.target} stays below them until they are filled. "
-              f"Run a bundle backfill:", flush=True)
-        for call in _backfill_calls(old, online_start):
-            print(f"[update][repair]     {call}", flush=True)
+        _print_bundle_only_holes("[update][repair]", self.target, old, online_start, table)
 
     def _notice_big(self, big, seconds_for):
         """Announce holes too big for this pace; stay quiet while they shrink, repeat when they
@@ -2172,6 +2180,7 @@ class Pipeline:
         self_done = []                           # ranges filled during this round (anti-spin, see the docstring)
         origin = self._origin_height()           # start height: holes are only looked for above it (queried once, never changes)
         hinted = False                           # the backfill suggestion is printed once per run
+        old_noticed = False                      # the holes below the online start are named once per run
         while True:
             latest = self._ready_height()   # how far upstream (requires included) got; it keeps rising, so reread every round
             # When latest < origin, `_missing_ranges` naturally returns nothing (the range is empty), no special case needed
@@ -2189,26 +2198,22 @@ class Pipeline:
                 print(f"[update][fill] (more precisely: upstream has not reached the start height "
                       f"{origin:,} yet, only {latest:,}, and no height exists in between)", flush=True)
                 return
+            old = []
+            if holes:
+                # Asked every round: it moves forward while a long catch-up runs. Holes below it
+                # are refused block by block, so they are named and skipped; the rest still runs.
+                online_start, online_table = _upstream_online_start(self._upstream_names())
+                old, holes = _split_at_online_start(holes, online_start)
+                if old and not old_noticed:
+                    old_noticed = True
+                    _print_bundle_only_holes("[update][fill]", self.target, old, online_start,
+                                             online_table)
             if not holes:                        # no holes = caught up with upstream -> catch-up ends
+                left = " apart from the blocks below the online start height above" if old else ""
                 print(f"[update][fill] caught up with the source (height {latest:,}, judged by what "
-                      f"`_height` actually records, not by a local cursor) -> switching to [realtime]", flush=True)
+                      f"`_height` actually records, not by a local cursor){left} -> switching to "
+                      f"[realtime]", flush=True)
                 return
-            # Asked every round: it moves forward while a long catch-up runs.
-            online_start, online_table = _upstream_online_start(self._upstream_names())
-            old, _live = _split_at_online_start(holes, online_start)
-            if old:
-                # Filling these block by block fails on every block, after the retry budget.
-                # Unlike a slow catch-up there is nothing to carry on with: the lowest hole is
-                # the one that pins consensus, and only a bundle backfill can fill it.
-                calls = _backfill_calls(
-                    [(lo, hi) for lo, hi in holes if lo < online_start], online_start)
-                raise RuntimeError(
-                    f"update cannot fill {sum(hi - lo + 1 for lo, hi in old):,} unprocessed "
-                    f"blocks of {self.target}: they are below the online start height "
-                    f"{online_start:,} of {online_table} (older than about a week), where blocks "
-                    f"can only be computed a whole bundle at a time, not one by one. "
-                    f"Run a bundle backfill first, then start update again: "
-                    f"{'; '.join(calls)}")
             todo = sum(hi - lo + 1 for lo, hi in holes)
             round_done = 0                       # filled during this round, against `todo`
             deadline = time.monotonic() + RESCAN_S
