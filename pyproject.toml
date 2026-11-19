@@ -28,11 +28,8 @@ dependencies = [
     # is fine.
     "numpy>=1.24",
 ]
-# blockdb-py is also needed at runtime: the Pipeline (the high-level wrapper) reads _height,
-# opens subscriptions, queries meta and scans through blockdb-py. It is deliberately not pinned
-# here -- both SDKs are installed together by git tag from notebook-runtime/requirements.txt (see
-# the release process), and every blockdb import in the code is lazy, so `import blockx` itself
-# does not depend on it.
+# blockdb-py is required by Router and Pipeline. The release workflow installs
+# both SDKs together via notebook-runtime/requirements.txt.
 
 # All extras were dropped: pyiceberg / s3fs / boto3 were only needed when the SDK resolved bundle
 # files itself (iceberg) and submitted spark pre-filtering, and both of those paths are retired --
