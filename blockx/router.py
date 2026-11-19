@@ -18,7 +18,10 @@ import json
 import os
 import threading
 from collections import OrderedDict
+from string import hexdigits
 from typing import Any, Optional
+
+from blockdb import C, NormalTable
 
 from blockx._encoder import Candidate, Encoder
 from blockx.function import _in_executor_runtime
@@ -224,7 +227,7 @@ _MIN_SCORE = 0.8
 # router_config table, see source_mysql.go). The Encoder is stateless (the MinHash (a, b)
 # coefficients and the opcode vocabulary are frozen at construction), so sharing one instance
 # across Router instances and requests matches the Go side's "build at startup" shape and
-# avoids rerunning the 607-step LFG init (~545us) on every _encode().
+# avoids rerunning the 607-step LFG init (~545us) on every _encode_contract().
 _ENCODER_SINGLETON = None
 
 
@@ -233,6 +236,15 @@ def _get_encoder():
     if _ENCODER_SINGLETON is None:
         _ENCODER_SINGLETON = Encoder(k=128, seed=42)
     return _ENCODER_SINGLETON
+
+
+def _is_prefixed_hex(value) -> bool:
+    return (
+        isinstance(value, str)
+        and value[:2].lower() == "0x"
+        and len(value) % 2 == 0
+        and all(char in hexdigits for char in value[2:])
+    )
 
 
 class Router:
@@ -244,7 +256,7 @@ class Router:
 
     The business-facing entry point is ``find_functions(chain_id, feature_object)``: it
     dispatches by router ``type``, encodes the contract's feature vector in-process (via the
-    private ``_encode``) and hands it to the backend as an already-encoded ``query``,
+    private ``_encode_contract``) and hands it to the backend as an already-encoded ``query``,
     shielding the caller from the encode / HNSW / wire-detail machinery.
     """
 
@@ -290,18 +302,13 @@ class Router:
         """Public entry point: find function_ids similar to a feature object.
 
         Dispatches by ``self.type`` to the matching ``find_{type}_functions`` handler.
-        Only ``contract`` is implemented today; ``trace``/``event`` raise
-        ``NotImplementedError`` as placeholders.
+        Supports contract records and Trace call records.
 
         Args:
             chain_id: chain name (e.g. ``"eth"``); used to read the contract feature
                 table ``contract.contract.{chain_id}`` during encoding.
-            feature_object: a contract record dict (with ``id`` = 0x contract address,
-                and typically ``code_hash``); the encoding reads the address from
-                ``feature_object["id"]``. When it carries a valid ``code_hash`` (a
-                32-char MD5 hex string) that hash is used directly and the blockdb
-                archive re-read is skipped; otherwise the code_hash is re-read from
-                blockdb.
+            feature_object: a contract record with ``id`` and optional ``code_hash``,
+                or a Trace call with ``to_addr`` and ``selector``.
 
         Returns:
             list[str]: the matching function_ids whose score >= ``_MIN_SCORE`` (0.8),
@@ -319,7 +326,7 @@ class Router:
     def find_contract_functions(self, chain_id: str, feature_object: dict) -> list[str]:
         """Find contract functions similar to ``feature_object``.
 
-        Encodes the contract's feature vector in-process (private ``_encode``), then passes
+        Encodes the contract's feature vector in-process (private ``_encode_contract``), then passes
         it to the router service as the ``query`` key of ``FindFunctionsWithScores`` -- the
         backend searches HNSW directly. Returns only the function_ids whose score is at
         least ``_MIN_SCORE`` (0.8), with scores filtered out.
@@ -332,15 +339,15 @@ class Router:
         Returns:
             list[str]: the matching function_ids in hit order (score >= ``_MIN_SCORE``).
             ``[]`` (no functions) is returned as a normal, non-erroring skip for either of
-            two cases signalled by ``_encode``:
+            two cases signalled by ``_encode_contract``:
 
-            - self-destructed contract: no ``code_hash`` (``_encode`` returns ``code_hash``
+            - self-destructed contract: no ``code_hash`` (``_encode_contract`` returns ``code_hash``
               ``None``);
-            - featureless contract: no event/function selectors (``_encode`` returns
+            - featureless contract: no event/function selectors (``_encode_contract`` returns
               ``vector`` ``None``) -- it may still carry a real ``code_hash``, but there is
               nothing to build a selector fingerprint from.
         """
-        encoded = self._encode(chain_id, feature_object)  # -> {"vector": [...], "code_hash": ...}
+        encoded = self._encode_contract(chain_id, feature_object)  # -> {"vector": [...], "code_hash": ...}
         if encoded["code_hash"] is None:
             # Self-destructed contract: no code_hash to encode against. Treat as normal --
             # skip the lookup and return no matching functions rather than failing the task.
@@ -365,22 +372,45 @@ class Router:
         return [s.function_id for s in resp.scores if s.score >= _MIN_SCORE]
 
     def find_trace_functions(self, chain_id: str, feature_object: dict) -> list[str]:
-        raise NotImplementedError("trace router type not implemented yet")
+        """Find functions for a Trace call using its target contract and selector."""
+        _require_executor_runtime()
+        selector = feature_object.get("selector")
+        if selector in (None, "") or feature_object.get("type") not in (None, "", "call"):
+            return []
+        if not _is_prefixed_hex(selector) or len(selector) > 10:
+            raise ValueError("Trace selector must be a 0x-prefixed four-byte function selector")
+        if len(selector) < 10:
+            return []
+
+        to_addr = feature_object.get("to_addr")
+        if not _is_prefixed_hex(to_addr) or len(to_addr) != 42:
+            raise ValueError("Trace to_addr must be a 0x-prefixed contract address")
+
+        vector = self._encode_contract(chain_id, {"id": to_addr.lower()})["vector"]
+        if not vector:
+            return []
+
+        req = _pb2().FindFunctionsRequest()
+        req.params.update({
+            "router_id": self._router_id,
+            "selector": selector.lower(),
+            "query": json.dumps(vector),
+        })
+        resp = _stub().FindFunctionsWithScores(req)
+        return [s.function_id for s in resp.scores if s.score >= _MIN_SCORE]
 
     def find_event_functions(self, chain_id: str, feature_object: dict) -> list[str]:
         raise NotImplementedError("event router type not implemented yet")
 
-    def _encode(self, chain_id: str, feature_object: dict) -> dict:
-        """Encode a feature object into a vector + code_hash (private).
+    def _encode_contract(self, chain_id: str, contract: dict) -> dict:
+        """Encode a contract record into a vector and code hash.
 
-        Branches by ``self.type``; only ``contract`` is implemented today.
-
-        ``contract`` read path:
-          1. ``code_hash``: if ``feature_object`` carries a plausibly valid ``code_hash``
+        Contract read path:
+          1. ``code_hash``: if ``contract`` carries a plausibly valid ``code_hash``
              (a 32-char MD5 hex string, as produced by ``hash_md5().hexdigest()``), it is
              used directly and the blockdb archive query is skipped. Otherwise the hash is
              re-read from blockdb ``contract.contract.{chain_id}._archive`` (latest row by
-             ``block_height``, filtered on ``original_id`` = ``feature_object["id"]``; the
+             ``block_height``, filtered on ``original_id`` = ``contract["id"]``; the
              archive row ``id`` is a 32-byte hash, so it is keyed by ``original_id``, not
              the address);
           2. blockdb ``contract.code_features`` -> run by ``id`` = code_hash; if the row
@@ -413,75 +443,68 @@ class Router:
         """
         _require_executor_runtime()
 
-        if self.type == "contract":
-            contract_id = feature_object["id"]  # 0x contract address, blockdb original_id filter
-            # Import blockdb lazily so `import blockx` does not hard-depend on blockdb-py
-            from blockdb import NormalTable as _BlockdbTable
+        contract_id = contract["id"]  # 0x contract address, blockdb original_id filter
 
-            # 1) code_hash: prefer the caller-provided value when it is plausibly valid
-            #    (32-char MD5 hex); only fall back to a blockdb archive query otherwise.
-            code_hash = _extract_code_hash(feature_object)
-            if not _is_valid_code_hash(code_hash):
-                # contract.contract.{chain_id}._archive: latest code_hash by original_id.
-                #    The archive row id is a 32-byte hash while the address lives in original_id,
-                #    so filter on original_id and take the highest block_height (mirrors blockdb's
-                #    L2 state-till semantics).
-                archive_rows = _BlockdbTable(f"contract.contract.{chain_id}._archive").find(
-                    filters=f"original_id = '{contract_id}'",
-                    order_by="block_height DESC",
-                    limit=1,
-                )
-                contract_row = archive_rows[0] if archive_rows else None
-                if contract_row is None:
-                    raise LookupError(
-                        "contract.contract."
-                        f"{chain_id}._archive has no row for original_id={contract_id}"
-                    )
-                code_hash = _extract_code_hash(contract_row)
-                if not code_hash:
-                    # Self-destructed contract: the archive row carries no usable code_hash.
-                    # Never query contract.code_features with an empty id -- blockdb rejects a
-                    # 0-byte HASH ("invalid HASH value length: got 0, want 32"). Signal "no
-                    # result" so the caller skips the request instead of failing the task.
-                    return {"vector": [], "code_hash": None}
-
-            # 2) contract.code_features: id = code_hash -> opcode/selectors
-            feature_row = _BlockdbTable("contract.code_features").get(code_hash)
-            if feature_row is None:
+        # 1) code_hash: prefer the caller-provided value when it is plausibly valid
+        #    (32-char MD5 hex); only fall back to a blockdb archive query otherwise.
+        code_hash = _extract_code_hash(contract)
+        if not _is_valid_code_hash(code_hash):
+            # contract.contract.{chain_id}._archive: latest code_hash by original_id.
+            #    The archive row id is a 32-byte hash while the address lives in original_id,
+            #    so filter on original_id and take the highest block_height (mirrors blockdb's
+            #    L2 state-till semantics).
+            archive_rows = (
+                NormalTable(f"contract.contract.{chain_id}._archive")
+                .filter(C.original_id == contract_id)
+                .query(order_by="block_height DESC", limit=1)
+            )
+            contract_row = archive_rows[0] if archive_rows else None
+            if contract_row is None:
                 raise LookupError(
-                    f"contract.code_features has no row for id={code_hash}"
+                    "contract.contract."
+                    f"{chain_id}._archive has no row for original_id={contract_id}"
                 )
+            code_hash = _extract_code_hash(contract_row)
+            if not code_hash:
+                # Self-destructed contract: the archive row carries no usable code_hash.
+                # Never query contract.code_features with an empty id -- blockdb rejects a
+                # 0-byte HASH ("invalid HASH value length: got 0, want 32"). Signal "no
+                # result" so the caller skips the request instead of failing the task.
+                return {"vector": [], "code_hash": None}
 
-            # 3) Resolve the query vector: db feature_vector -> mem LRU -> in-process encode.
-            #
-            #    note: get_row on code_features is always read above (db-first), so the db's
-            #    precomputed feature_vector is naturally available when present. Only when it
-            #    is absent do we fall through to the mem LRU, and only when that misses do we
-            #    encode in-process. Whatever we resolved is written back to the LRU so the
-            #    next lookup for this code_hash is served from memory (no re-read, no
-            #    re-encode -- the "db has no write-back" gap).
-            _vec = _extract_vector_column(feature_row, "feature_vector")
+        # 2) contract.code_features: id = code_hash -> opcode/selectors
+        feature_row = NormalTable("contract.code_features").get(code_hash)
+        if feature_row is None:
+            raise LookupError(
+                f"contract.code_features has no row for id={code_hash}"
+            )
+
+        # 3) Resolve the query vector: db feature_vector -> mem LRU -> in-process encode.
+        #
+        #    note: get_row on code_features is always read above (db-first), so the db's
+        #    precomputed feature_vector is naturally available when present. Only when it
+        #    is absent do we fall through to the mem LRU, and only when that misses do we
+        #    encode in-process. Whatever we resolved is written back to the LRU so the
+        #    next lookup for this code_hash is served from memory (no re-read, no
+        #    re-encode -- the "db has no write-back" gap).
+        _vec = _extract_vector_column(feature_row, "feature_vector")
+        if _vec is None:
+            _vec = _FEATURE_VEC_LRU.get(code_hash)  # mem cache (refreshes recency)
             if _vec is None:
-                _vec = _FEATURE_VEC_LRU.get(code_hash)  # mem cache (refreshes recency)
-                if _vec is None:
-                    opcode_counter = _extract_dict_column(feature_row, "opcode_counter")
-                    function_selectors = _extract_list_column(feature_row, "function_selectors")
-                    event_selectors = _extract_list_column(feature_row, "event_selectors")
-                    if not function_selectors and not event_selectors:
-                        return {"vector": None, "code_hash": code_hash}  # no selectors -> no functions
-                    cand = Candidate(
-                        id=code_hash,
-                        opcode_counter=opcode_counter,
-                        function_selectors=function_selectors,
-                        event_selectors=event_selectors,
-                    )
-                    _vec = _get_encoder().encode(cand)
-                _FEATURE_VEC_LRU.put(code_hash, _vec)  # write back (encode result or mem hit)
-            return {
-                "vector": _vec,
-                "code_hash": code_hash,
-            }
-
-        # Non-contract router types are placeholders for future selector/data-driven
-        # encoding (e.g. trace/event routers); not implemented today.
-        raise NotImplementedError(f"_encode not implemented for router type {self.type!r}")
+                opcode_counter = _extract_dict_column(feature_row, "opcode_counter")
+                function_selectors = _extract_list_column(feature_row, "function_selectors")
+                event_selectors = _extract_list_column(feature_row, "event_selectors")
+                if not function_selectors and not event_selectors:
+                    return {"vector": None, "code_hash": code_hash}  # no selectors -> no functions
+                cand = Candidate(
+                    id=code_hash,
+                    opcode_counter=opcode_counter,
+                    function_selectors=function_selectors,
+                    event_selectors=event_selectors,
+                )
+                _vec = _get_encoder().encode(cand)
+            _FEATURE_VEC_LRU.put(code_hash, _vec)  # write back (encode result or mem hit)
+        return {
+            "vector": _vec,
+            "code_hash": code_hash,
+        }
