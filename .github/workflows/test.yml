@@ -19,26 +19,29 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      # blockdb-py is private. Same token setup as blockdb / blockx CI: a GitHub App token that
-      # can read Chaintable repositories.
-      - uses: tibdex/github-app-token@v1
-        id: chaintable-app-token
+      - name: Create read-only dependency token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        id: dependency-token
         with:
-          app_id: ${{ secrets.RELEASE_MANAGER_APP_ID }}
-          private_key: ${{ secrets.RELEASE_MANAGER_APP_SECRET }}
-
-      - name: Configure private repository access
-        env:
-          CHAINTABLE_REPO_TOKEN: ${{ steps.chaintable-app-token.outputs.token }}
-        run: git config --global url."https://x-access-token:${CHAINTABLE_REPO_TOKEN}@github.com/Chaintable/".insteadOf "https://github.com/Chaintable/"
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: Chaintable
+          repositories: blockdb-py
+          permission-contents: read
 
       # blockdb-py from main: the Pipeline tests import it, and both SDKs ship together.
       - name: Install
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ steps.dependency-token.outputs.token }}@github.com/Chaintable/blockdb-py.git.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/Chaintable/blockdb-py.git
         run: pip install -e . pytest "blockdb-py @ git+https://github.com/Chaintable/blockdb-py.git@main"
 
       - name: Run unit tests
