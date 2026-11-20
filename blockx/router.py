@@ -302,13 +302,14 @@ class Router:
         """Public entry point: find function_ids similar to a feature object.
 
         Dispatches by ``self.type`` to the matching ``find_{type}_functions`` handler.
-        Supports contract records and Trace call records.
+        Supports contract records, Trace calls, and Event records.
 
         Args:
             chain_id: chain name (e.g. ``"eth"``); used to read the contract feature
                 table ``contract.contract.{chain_id}`` during encoding.
             feature_object: a contract record with ``id`` and optional ``code_hash``,
-                or a Trace call with ``to_addr`` and ``selector``.
+                a Trace call with ``to_addr`` and ``selector``, or an Event
+                record with ``contract_id`` and the full event ``selector``.
 
         Returns:
             list[str]: the matching function_ids whose score >= ``_MIN_SCORE`` (0.8),
@@ -386,7 +387,25 @@ class Router:
         if not _is_prefixed_hex(to_addr) or len(to_addr) != 42:
             raise ValueError("Trace to_addr must be a 0x-prefixed contract address")
 
-        vector = self._encode_contract(chain_id, {"id": to_addr.lower()})["vector"]
+        return self._find_contract_selector_functions(chain_id, to_addr, selector)
+
+    def find_event_functions(self, chain_id: str, feature_object: dict) -> list[str]:
+        """Find functions for an Event using the emitting contract and event signature."""
+        _require_executor_runtime()
+        selector = feature_object.get("selector")
+        if selector in (None, "", "0x", "0X"):
+            return []
+        if not _is_prefixed_hex(selector) or len(selector) != 66:
+            raise ValueError("Event selector must be a 0x-prefixed 32-byte event signature")
+
+        contract_id = feature_object.get("contract_id")
+        if not _is_prefixed_hex(contract_id) or len(contract_id) != 42:
+            raise ValueError("Event contract_id must be a 0x-prefixed contract address")
+
+        return self._find_contract_selector_functions(chain_id, contract_id, selector)
+
+    def _find_contract_selector_functions(self, chain_id: str, address: str, selector: str) -> list[str]:
+        vector = self._encode_contract(chain_id, {"id": address.lower()})["vector"]
         if not vector:
             return []
 
@@ -398,9 +417,6 @@ class Router:
         })
         resp = _stub().FindFunctionsWithScores(req)
         return [s.function_id for s in resp.scores if s.score >= _MIN_SCORE]
-
-    def find_event_functions(self, chain_id: str, feature_object: dict) -> list[str]:
-        raise NotImplementedError("event router type not implemented yet")
 
     def _encode_contract(self, chain_id: str, contract: dict) -> dict:
         """Encode a contract record into a vector and code hash.
