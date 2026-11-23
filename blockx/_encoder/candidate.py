@@ -9,14 +9,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 
-# Matches chaintable/router/encoder/types.go:90-102: events are repeated 3 times and
-# functions 7 times. MinHash is order-independent, so these two magic numbers are named
-# and kept in the source; changing either requires the same change on the Go side plus a
-# rerun of the parity tests.
-EVENT_REPEAT: int = 3
-FUNCTION_REPEAT: int = 7
-
-
 @dataclass
 class Candidate:
     """Feature fingerprint of a single contract.
@@ -36,15 +28,8 @@ class Candidate:
     opcode_counter: dict[str, int] = field(default_factory=dict)
 
     def selectors(self) -> list[str]:
-        """Merge events + functions into the token list for the MinHash signature.
+        """Return event and function selectors for MinHash signing.
 
-        Matches chaintable/router/encoder/types.go:90-102: events are repeated
-        ``EVENT_REPEAT`` times and functions ``FUNCTION_REPEAT`` times. MinHash is
-        order-independent.
+        Repeating a selector cannot change the minimum hash in any dimension.
         """
-        out: list[str] = []
-        for _ in range(EVENT_REPEAT):
-            out.extend(self.event_selectors)
-        for _ in range(FUNCTION_REPEAT):
-            out.extend(self.function_selectors)
-        return out
+        return [*self.event_selectors, *self.function_selectors]

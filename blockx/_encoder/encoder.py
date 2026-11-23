@@ -1,7 +1,7 @@
 """Encoder — contract feature vector encoder (1:1 with chaintable/router/encoder.Encoder).
 
 Algorithm:
-  1. MinHash facet: the merged selectors (events x3 + functions x7) are turned into a
+  1. MinHash facet: event and function selectors are combined and hashed into a
      MinHash signature of length k.
   2. Opcode facet: a fixed-vocabulary count vector of length len(vocab); **only this part**
      is L2-normalised.
