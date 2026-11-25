@@ -401,7 +401,6 @@ class Router:
         calldata = feature_object.get("data") or feature_object.get("input")
         if isinstance(calldata, str) and calldata:
             req.params["input"] = calldata
-            req.params["min_contract_score"] = str(_MIN_SCORE)
             return list(stub.FindFunctions(req).functions)
 
         resp = stub.FindFunctionsWithScores(req)

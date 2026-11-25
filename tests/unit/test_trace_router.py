@@ -76,7 +76,7 @@ def test_trace_routes_with_the_contract_vector(
     }
     if expected_input:
         assert result == ["trace.other", "trace.transfer"]
-        expected_params.update(input=expected_input, min_contract_score="0.8")
+        expected_params["input"] = expected_input
         assert queries == [("unscored", expected_params)]
     else:
         assert result == ["trace.transfer"]
