@@ -387,7 +387,18 @@ class Router:
         if not _is_prefixed_hex(to_addr) or len(to_addr) != 42:
             raise ValueError("Trace to_addr must be a 0x-prefixed contract address")
 
-        return self._find_contract_selector_functions(chain_id, to_addr, selector)
+        vector = self._encode_contract(chain_id, {"id": to_addr.lower()})["vector"]
+        if not vector:
+            return []
+
+        req = _pb2().FindFunctionsRequest()
+        req.params.update({
+            "router_id": self._router_id,
+            "selector": selector.lower(),
+            "query": json.dumps(vector),
+        })
+        resp = _stub().FindFunctionsWithScores(req)
+        return [s.function_id for s in resp.scores if s.score >= _MIN_SCORE]
 
     def find_event_functions(self, chain_id: str, feature_object: dict) -> list[str]:
         """Find functions for an Event using the emitting contract and event signature."""
@@ -402,10 +413,7 @@ class Router:
         if not _is_prefixed_hex(contract_id) or len(contract_id) != 42:
             raise ValueError("Event contract_id must be a 0x-prefixed contract address")
 
-        return self._find_contract_selector_functions(chain_id, contract_id, selector)
-
-    def _find_contract_selector_functions(self, chain_id: str, address: str, selector: str) -> list[str]:
-        vector = self._encode_contract(chain_id, {"id": address.lower()})["vector"]
+        vector = self._encode_contract(chain_id, {"id": contract_id.lower()})["vector"]
         if not vector:
             return []
 
