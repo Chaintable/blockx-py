@@ -221,6 +221,33 @@ _FEATURE_VEC_LRU = _LruCache(_lru_capacity_from_env())
 # Minimum similarity score (1-distance) for a HNSW hit to be returned to the caller.
 # find_functions only returns matching function_ids whose score >= _MIN_SCORE.
 _MIN_SCORE = 0.8
+_BASE_RESULTS = 3
+_MAX_RESULTS = 10
+_DEFAULT_SCORE_GAP = 0.02
+
+
+def _validate_score_gap(score_gap: float) -> None:
+    if (
+        isinstance(score_gap, bool)
+        or not isinstance(score_gap, (int, float))
+        or not 0 <= score_gap <= 1
+    ):
+        raise ValueError("score_gap must be a number between 0 and 1")
+
+
+def _ranked_function_ids(scores, score_gap: float) -> list[str]:
+    """Keep eligible hits in backend order and extend near ties from third place."""
+    eligible = [hit for hit in scores if hit.score >= _MIN_SCORE]
+    selected = eligible[:_BASE_RESULTS]
+    if len(eligible) > _BASE_RESULTS:
+        # The RPC rounds each score to float32. Allow for that rounding at the
+        # inclusive boundary, while keeping a zero gap strict.
+        cutoff = selected[-1].score - score_gap - min(2 ** -24, score_gap)
+        for hit in eligible[_BASE_RESULTS:_MAX_RESULTS]:
+            if hit.score < cutoff:
+                break
+            selected.append(hit)
+    return [hit.function_id for hit in selected]
 
 # Production defaults are k=128, seed=42 (matching debugK=128 / debugSeed=42 in
 # chaintable/router go/source_debug.go; in production k/seed come from the MySQL
@@ -298,7 +325,9 @@ class Router:
         # Do not surface it as an instance attribute; the ^find_functions^ flow does
         # not use config at all.
 
-    def find_functions(self, chain_id: str, feature_object: dict) -> list[str]:
+    def find_functions(
+        self, chain_id: str, feature_object: dict, *, score_gap: float = _DEFAULT_SCORE_GAP,
+    ) -> list[str]:
         """Public entry point: find function_ids similar to a feature object.
 
         Dispatches by ``self.type`` to the matching ``find_{type}_functions`` handler.
@@ -309,10 +338,12 @@ class Router:
                 table ``contract.contract.{chain_id}`` during encoding.
             feature_object: a contract record with ``id`` and optional ``code_hash``,
                 or a Trace call with ``to_addr`` and ``selector``.
+            score_gap: maximum absolute drop from the third score for later hits.
+                Defaults to 0.02 (inclusive). Zero extends exact ties only.
 
         Returns:
-            list[str]: the matching function_ids whose score >= ``_MIN_SCORE`` (0.8),
-            in hit order. Scores are filtered out -- callers only get the ids.
+            The first three eligible function IDs in hit order, plus any near ties
+            up to ten IDs in total. Only hits scoring at least 0.8 are eligible.
         """
         _require_executor_runtime()
         handler = getattr(self, f"find_{self.type}_functions", None)
@@ -321,9 +352,11 @@ class Router:
                 f"router type {self.type!r} has no find dispatcher "
                 f"(router_id={self._router_id!r})"
             )
-        return handler(chain_id, feature_object)
+        return handler(chain_id, feature_object, score_gap=score_gap)
 
-    def find_contract_functions(self, chain_id: str, feature_object: dict) -> list[str]:
+    def find_contract_functions(
+        self, chain_id: str, feature_object: dict, *, score_gap: float = _DEFAULT_SCORE_GAP,
+    ) -> list[str]:
         """Find contract functions similar to ``feature_object``.
 
         Encodes the contract's feature vector in-process (private ``_encode_contract``), then passes
@@ -347,6 +380,7 @@ class Router:
               ``vector`` ``None``) -- it may still carry a real ``code_hash``, but there is
               nothing to build a selector fingerprint from.
         """
+        _validate_score_gap(score_gap)
         encoded = self._encode_contract(chain_id, feature_object)  # -> {"vector": [...], "code_hash": ...}
         if encoded["code_hash"] is None:
             # Self-destructed contract: no code_hash to encode against. Treat as normal --
@@ -369,11 +403,14 @@ class Router:
         for k, v in params.items():
             req.params[k] = v
         resp = _stub().FindFunctionsWithScores(req)
-        return [s.function_id for s in resp.scores if s.score >= _MIN_SCORE]
+        return _ranked_function_ids(resp.scores, score_gap)
 
-    def find_trace_functions(self, chain_id: str, feature_object: dict) -> list[str]:
+    def find_trace_functions(
+        self, chain_id: str, feature_object: dict, *, score_gap: float = _DEFAULT_SCORE_GAP,
+    ) -> list[str]:
         """Find functions for a Trace call using its target contract and selector."""
         _require_executor_runtime()
+        _validate_score_gap(score_gap)
         selector = feature_object.get("selector")
         if selector in (None, "") or feature_object.get("type") not in (None, "", "call"):
             return []
@@ -397,9 +434,11 @@ class Router:
             "query": json.dumps(vector),
         })
         resp = _stub().FindFunctionsWithScores(req)
-        return [s.function_id for s in resp.scores if s.score >= _MIN_SCORE]
+        return _ranked_function_ids(resp.scores, score_gap)
 
-    def find_event_functions(self, chain_id: str, feature_object: dict) -> list[str]:
+    def find_event_functions(
+        self, chain_id: str, feature_object: dict, *, score_gap: float = _DEFAULT_SCORE_GAP,
+    ) -> list[str]:
         raise NotImplementedError("event router type not implemented yet")
 
     def _encode_contract(self, chain_id: str, contract: dict) -> dict:
