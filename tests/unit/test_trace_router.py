@@ -8,10 +8,17 @@ from blockx import router as router_module
 
 
 @pytest.mark.parametrize("has_vector", [True, False])
-def test_trace_routes_with_the_contract_vector(monkeypatch, has_vector):
+@pytest.mark.parametrize("calldata_fields, expected_input", [
+    ({}, None),
+    ({"data": "0xac9650d81234", "input": "0xac9650d85678"}, "0xac9650d81234"),
+    ({"data": "", "input": "0xac9650d85678"}, "0xac9650d85678"),
+])
+def test_trace_routes_with_the_contract_vector(
+    monkeypatch, has_vector, calldata_fields, expected_input,
+):
     address = "0x" + "a" * 40
     code_hash = "b" * 32
-    selector = "0xa9059cbb"
+    selector = "0xac9650d8"
     vector = [0.25] * 384
     queries = []
     api = router_module._pb2()
@@ -28,15 +35,20 @@ def test_trace_routes_with_the_contract_vector(monkeypatch, has_vector):
         return {"feature_vector": vector} if has_vector else {"id": code_hash}
 
     def find_with_scores(request):
-        queries.append(dict(request.params))
+        queries.append(("scored", dict(request.params)))
         return api.FindFunctionsWithScoresResponse(scores=[
             api.FunctionScore(function_id="trace.transfer", score=0.9),
             api.FunctionScore(function_id="trace.other", score=0.7),
         ])
 
+    def find(request):
+        queries.append(("unscored", dict(request.params)))
+        return api.FindFunctionsResponse(functions=["trace.other", "trace.transfer"])
+
     stub = SimpleNamespace(
         GetRouter=lambda req: api.GetRouterResponse(id=req.router_id, type="trace"),
         FindFunctionsWithScores=find_with_scores,
+        FindFunctions=find,
     )
     monkeypatch.setattr(blockdb_client, "filter_rows", filter_rows)
     monkeypatch.setattr(blockdb_client, "get_row", get_row)
@@ -49,11 +61,23 @@ def test_trace_routes_with_the_contract_vector(monkeypatch, has_vector):
         "selector": selector.upper(),
         "type": "call",
         "block_height": "ignored",
+        **calldata_fields,
     })
 
-    assert result == (["trace.transfer"] if has_vector else [])
-    assert queries == ([{
+    if not has_vector:
+        assert result == []
+        assert queries == []
+        return
+
+    expected_params = {
         "router_id": "trace.test",
         "selector": selector,
         "query": json.dumps(vector),
-    }] if has_vector else [])
+    }
+    if expected_input:
+        assert result == ["trace.other", "trace.transfer"]
+        expected_params.update(input=expected_input, min_contract_score="0.8")
+        assert queries == [("unscored", expected_params)]
+    else:
+        assert result == ["trace.transfer"]
+        assert queries == [("scored", expected_params)]

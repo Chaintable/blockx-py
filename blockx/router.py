@@ -308,11 +308,12 @@ class Router:
             chain_id: chain name (e.g. ``"eth"``); used to read the contract feature
                 table ``contract.contract.{chain_id}`` during encoding.
             feature_object: a contract record with ``id`` and optional ``code_hash``,
-                or a Trace call with ``to_addr`` and ``selector``.
+                or a Trace call with ``to_addr``, ``selector`` and optional calldata in ``data``.
 
         Returns:
-            list[str]: the matching function_ids whose score >= ``_MIN_SCORE`` (0.8),
-            in hit order. Scores are filtered out -- callers only get the ids.
+            list[str]: matching function IDs in hit order. Contract similarity must meet
+            ``_MIN_SCORE`` (0.8) for contract-ranked results. Trace calldata results
+            follow the router's ranking.
         """
         _require_executor_runtime()
         handler = getattr(self, f"find_{self.type}_functions", None)
@@ -372,7 +373,7 @@ class Router:
         return [s.function_id for s in resp.scores if s.score >= _MIN_SCORE]
 
     def find_trace_functions(self, chain_id: str, feature_object: dict) -> list[str]:
-        """Find functions for a Trace call using its target contract and selector."""
+        """Find functions for a Trace call using its target contract, selector and calldata."""
         _require_executor_runtime()
         selector = feature_object.get("selector")
         if selector in (None, "") or feature_object.get("type") not in (None, "", "call"):
@@ -396,7 +397,14 @@ class Router:
             "selector": selector.lower(),
             "query": json.dumps(vector),
         })
-        resp = _stub().FindFunctionsWithScores(req)
+        stub = _stub()
+        calldata = feature_object.get("data") or feature_object.get("input")
+        if isinstance(calldata, str) and calldata:
+            req.params["input"] = calldata
+            req.params["min_contract_score"] = str(_MIN_SCORE)
+            return list(stub.FindFunctions(req).functions)
+
+        resp = stub.FindFunctionsWithScores(req)
         return [s.function_id for s in resp.scores if s.score >= _MIN_SCORE]
 
     def find_event_functions(self, chain_id: str, feature_object: dict) -> list[str]:
