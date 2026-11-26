@@ -221,6 +221,23 @@ _FEATURE_VEC_LRU = _LruCache(_lru_capacity_from_env())
 # Minimum similarity score (1-distance) for a HNSW hit to be returned to the caller.
 # find_functions only returns matching function_ids whose score >= _MIN_SCORE.
 _MIN_SCORE = 0.8
+_BASE_RESULTS = 3
+_MAX_RESULTS = 10
+_SCORE_GAP = 0.02
+
+
+def _ranked_function_ids(scores) -> list[str]:
+    """Keep eligible hits in backend order and extend near ties from third place."""
+    eligible = [hit for hit in scores if hit.score >= _MIN_SCORE]
+    selected = eligible[:_BASE_RESULTS]
+    if len(eligible) > _BASE_RESULTS:
+        # Each RPC score is rounded to float32. Allow one ULP at the inclusive boundary.
+        cutoff = selected[-1].score - _SCORE_GAP - 2 ** -24
+        for hit in eligible[_BASE_RESULTS:_MAX_RESULTS]:
+            if hit.score < cutoff:
+                break
+            selected.append(hit)
+    return [hit.function_id for hit in selected]
 
 # Production defaults are k=128, seed=42 (matching debugK=128 / debugSeed=42 in
 # chaintable/router go/source_debug.go; in production k/seed come from the MySQL
@@ -312,8 +329,8 @@ class Router:
                 record with ``contract_id`` and the full event ``selector``.
 
         Returns:
-            list[str]: the matching function_ids whose score >= ``_MIN_SCORE`` (0.8),
-            in hit order. Scores are filtered out -- callers only get the ids.
+            The first three eligible IDs in rank order, plus later hits scoring within
+            0.02 of third place, up to ten IDs total. Hits must score at least 0.8.
         """
         _require_executor_runtime()
         handler = getattr(self, f"find_{self.type}_functions", None)
@@ -370,7 +387,7 @@ class Router:
         for k, v in params.items():
             req.params[k] = v
         resp = _stub().FindFunctionsWithScores(req)
-        return [s.function_id for s in resp.scores if s.score >= _MIN_SCORE]
+        return _ranked_function_ids(resp.scores)
 
     def find_trace_functions(self, chain_id: str, feature_object: dict) -> list[str]:
         """Find functions for a Trace call using its target contract and selector."""
@@ -398,7 +415,7 @@ class Router:
             "query": json.dumps(vector),
         })
         resp = _stub().FindFunctionsWithScores(req)
-        return [s.function_id for s in resp.scores if s.score >= _MIN_SCORE]
+        return _ranked_function_ids(resp.scores)
 
     def find_event_functions(self, chain_id: str, feature_object: dict) -> list[str]:
         """Find functions for an Event using the emitting contract and event signature."""
