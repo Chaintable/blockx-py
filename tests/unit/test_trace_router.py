@@ -95,14 +95,18 @@ def test_trace_ranks_allowlisted_calldata_before_contract_lookup(trace_router, s
     assert trace_router.blockdb_reads == []
 
 
-def test_ordinary_trace_requests_share_cache_key(trace_router):
-    for amount in ("00000001", "00000002"):
+def test_ordinary_trace_forwards_calldata_with_contract_query(trace_router):
+    amounts = ("00000001", "00000002")
+    for amount in amounts:
         assert trace_call(trace_router, TRANSFER, data=TRANSFER + amount) == [
             "trace.1", "trace.2", "trace.3", "trace.4",
         ]
 
-    params = expected_params(TRANSFER, query=json.dumps(trace_router.vector))
-    assert trace_router.queries == [("scored", params), ("scored", params)]
+    query = json.dumps(trace_router.vector)
+    assert trace_router.queries == [
+        ("scored", expected_params(TRANSFER, query=query, input=TRANSFER + amount))
+        for amount in amounts
+    ]
 
 
 @pytest.mark.parametrize("fields", [
