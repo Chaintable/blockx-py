@@ -221,6 +221,26 @@ _FEATURE_VEC_LRU = _LruCache(_lru_capacity_from_env())
 # Minimum similarity score (1-distance) for a HNSW hit to be returned to the caller.
 # find_functions only returns matching function_ids whose score >= _MIN_SCORE.
 _MIN_SCORE = 0.8
+_BASE_RESULTS = 3
+_MAX_RESULTS = 10
+_SCORE_GAP = 0.02
+
+# Keep in sync with multicallSelectors in chaintable/router/router/trace_input.go.
+_TRACE_CALLDATA_SELECTORS = frozenset({"0xac9650d8", "0x3593564c"})
+
+
+def _ranked_function_ids(scores) -> list[str]:
+    """Keep eligible hits in backend order and extend near ties from third place."""
+    eligible = [hit for hit in scores if hit.score >= _MIN_SCORE]
+    selected = eligible[:_BASE_RESULTS]
+    if len(eligible) > _BASE_RESULTS:
+        # Each RPC score is rounded to float32. Allow one ULP at the inclusive boundary.
+        cutoff = selected[-1].score - _SCORE_GAP - 2 ** -24
+        for hit in eligible[_BASE_RESULTS:_MAX_RESULTS]:
+            if hit.score < cutoff:
+                break
+            selected.append(hit)
+    return [hit.function_id for hit in selected]
 
 # Production defaults are k=128, seed=42 (matching debugK=128 / debugSeed=42 in
 # chaintable/router go/source_debug.go; in production k/seed come from the MySQL
@@ -245,6 +265,10 @@ def _is_prefixed_hex(value) -> bool:
         and len(value) % 2 == 0
         and all(char in hexdigits for char in value[2:])
     )
+
+
+class _ContractFeaturesMissing(LookupError):
+    """The target contract or its code features have no BlockDB row."""
 
 
 class Router:
@@ -302,18 +326,19 @@ class Router:
         """Public entry point: find function_ids similar to a feature object.
 
         Dispatches by ``self.type`` to the matching ``find_{type}_functions`` handler.
-        Supports contract records and Trace call records.
+        Supports contract records, Trace calls, and Event records.
 
         Args:
             chain_id: chain name (e.g. ``"eth"``); used to read the contract feature
                 table ``contract.contract.{chain_id}`` during encoding.
             feature_object: a contract record with ``id`` and optional ``code_hash``,
-                or a Trace call with ``to_addr``, ``selector`` and optional calldata in ``data``.
+                a ``chain.trace.<chain>`` call with ``selector``, ``to_addr`` for
+                contract fallback, and ``data`` for eligible calldata matches, or
+                an Event record with ``contract_id`` and the full event ``selector``.
 
         Returns:
-            list[str]: matching function IDs in hit order. Contract similarity must meet
-            ``_MIN_SCORE`` (0.8) for contract-ranked results. Trace calldata results
-            follow the router's ranking.
+            Up to three IDs for Trace calldata matches, in Router order. Contract-ranked
+            lookups must score at least 0.8 and may extend near ties from third place.
         """
         _require_executor_runtime()
         handler = getattr(self, f"find_{self.type}_functions", None)
@@ -370,10 +395,10 @@ class Router:
         for k, v in params.items():
             req.params[k] = v
         resp = _stub().FindFunctionsWithScores(req)
-        return [s.function_id for s in resp.scores if s.score >= _MIN_SCORE]
+        return _ranked_function_ids(resp.scores)
 
     def find_trace_functions(self, chain_id: str, feature_object: dict) -> list[str]:
-        """Find functions for a Trace call using its target contract, selector and calldata."""
+        """Rank eligible Trace calls by calldata, with contract lookup as a fallback."""
         _require_executor_runtime()
         selector = feature_object.get("selector")
         if selector in (None, "") or feature_object.get("type") not in (None, "", "call"):
@@ -382,12 +407,65 @@ class Router:
             raise ValueError("Trace selector must be a 0x-prefixed four-byte function selector")
         if len(selector) < 10:
             return []
+        selector = selector.lower()
+
+        params = {"router_id": self._router_id, "selector": selector}
+        calldata = None
+        if selector in _TRACE_CALLDATA_SELECTORS:
+            # Trace tables store calldata in data. Some callers supply the input alias.
+            for field in ("data", "input"):
+                value = feature_object.get(field)
+                if (
+                    isinstance(value, str)
+                    and len(value) > 10
+                    and value[:10].lower() == selector
+                    and _is_prefixed_hex(value)
+                ):
+                    calldata = value.lower()
+                    break
+            if calldata is not None:
+                request = _pb2().FindFunctionsRequest()
+                request.params.update(params)
+                request.params["input"] = calldata
+                matches = _stub().FindFunctions(request).functions
+                if matches:
+                    return list(matches)
 
         to_addr = feature_object.get("to_addr")
+        if calldata is not None and to_addr in (None, ""):
+            return []
         if not _is_prefixed_hex(to_addr) or len(to_addr) != 42:
             raise ValueError("Trace to_addr must be a 0x-prefixed contract address")
 
-        vector = self._encode_contract(chain_id, {"id": to_addr.lower()})["vector"]
+        try:
+            vector = self._encode_contract(chain_id, {"id": to_addr.lower()})["vector"]
+        except _ContractFeaturesMissing:
+            if calldata is None:
+                raise
+            return []
+        if not vector:
+            return []
+
+        request = _pb2().FindFunctionsRequest()
+        request.params.update(params)
+        request.params["query"] = json.dumps(vector)
+        response = _stub().FindFunctionsWithScores(request)
+        return _ranked_function_ids(response.scores)
+
+    def find_event_functions(self, chain_id: str, feature_object: dict) -> list[str]:
+        """Find functions for an Event using the emitting contract and event signature."""
+        _require_executor_runtime()
+        selector = feature_object.get("selector")
+        if selector in (None, "", "0x", "0X"):
+            return []
+        if not _is_prefixed_hex(selector) or len(selector) != 66:
+            raise ValueError("Event selector must be a 0x-prefixed 32-byte event signature")
+
+        contract_id = feature_object.get("contract_id")
+        if not _is_prefixed_hex(contract_id) or len(contract_id) != 42:
+            raise ValueError("Event contract_id must be a 0x-prefixed contract address")
+
+        vector = self._encode_contract(chain_id, {"id": contract_id.lower()})["vector"]
         if not vector:
             return []
 
@@ -397,17 +475,8 @@ class Router:
             "selector": selector.lower(),
             "query": json.dumps(vector),
         })
-        stub = _stub()
-        calldata = feature_object.get("data") or feature_object.get("input")
-        if isinstance(calldata, str) and calldata:
-            req.params["input"] = calldata
-            return list(stub.FindFunctions(req).functions)
-
-        resp = stub.FindFunctionsWithScores(req)
+        resp = _stub().FindFunctionsWithScores(req)
         return [s.function_id for s in resp.scores if s.score >= _MIN_SCORE]
-
-    def find_event_functions(self, chain_id: str, feature_object: dict) -> list[str]:
-        raise NotImplementedError("event router type not implemented yet")
 
     def _encode_contract(self, chain_id: str, contract: dict) -> dict:
         """Encode a contract record into a vector and code hash.
@@ -467,7 +536,7 @@ class Router:
             )
             contract_row = archive_rows[0] if archive_rows else None
             if contract_row is None:
-                raise LookupError(
+                raise _ContractFeaturesMissing(
                     "contract.contract."
                     f"{chain_id}._archive has no row for original_id={contract_id}"
                 )
@@ -482,7 +551,7 @@ class Router:
         # 2) contract.code_features: id = code_hash -> opcode/selectors
         feature_row = NormalTable("contract.code_features").get(code_hash)
         if feature_row is None:
-            raise LookupError(
+            raise _ContractFeaturesMissing(
                 f"contract.code_features has no row for id={code_hash}"
             )
 
