@@ -95,17 +95,24 @@ def test_trace_ranks_allowlisted_calldata_before_contract_lookup(trace_router, s
     assert trace_router.blockdb_reads == []
 
 
-def test_ordinary_trace_forwards_calldata_with_contract_query(trace_router):
-    amounts = ("00000001", "00000002")
-    for amount in amounts:
-        assert trace_call(trace_router, TRANSFER, data=TRANSFER + amount) == [
+@pytest.mark.parametrize(("selector", "bodies"), [
+    (TRANSFER, ("00000001", "00000002")),
+    ("0x18160ddd", ("",)),
+])
+def test_ordinary_trace_probes_calldata_and_falls_back_to_contract(trace_router, selector, bodies):
+    for body in bodies:
+        assert trace_call(trace_router, selector, data=selector + body) == [
             "trace.1", "trace.2", "trace.3", "trace.4",
         ]
 
     query = json.dumps(trace_router.vector)
     assert trace_router.queries == [
-        ("scored", expected_params(TRANSFER, query=query, input=TRANSFER + amount))
-        for amount in amounts
+        call
+        for body in bodies
+        for call in (
+            ("unscored", expected_params(selector, input=selector + body)),
+            ("scored", expected_params(selector, query=query)),
+        )
     ]
 
 
@@ -145,6 +152,7 @@ def test_calldata_miss_without_contract_features_returns_empty(trace_router, fea
 
 def test_ordinary_trace_with_no_selectors_returns_empty(trace_router):
     trace_router.feature_state = "featureless"
+    calldata = TRANSFER + "1234"
 
-    assert trace_call(trace_router, TRANSFER, data=TRANSFER + "1234") == []
-    assert trace_router.queries == []
+    assert trace_call(trace_router, TRANSFER, data=calldata) == []
+    assert trace_router.queries == [("unscored", expected_params(TRANSFER, input=calldata))]

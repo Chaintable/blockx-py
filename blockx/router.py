@@ -225,9 +225,6 @@ _BASE_RESULTS = 3
 _MAX_RESULTS = 10
 _SCORE_GAP = 0.02
 
-# Keep in sync with multicallSelectors in chaintable/router/router/trace_input.go.
-_TRACE_INPUT_ONLY_SELECTORS = frozenset({"0xac9650d8", "0x3593564c"})
-
 
 def _ranked_function_ids(scores) -> list[str]:
     """Keep eligible hits in backend order and extend near ties from third place."""
@@ -411,15 +408,12 @@ class Router:
 
         params = {"router_id": self._router_id, "selector": selector}
         calldata = feature_object.get("data")
-        allows_input_only = selector in _TRACE_INPUT_ONLY_SELECTORS
-        try_input_only = (
-            allows_input_only
-            and isinstance(calldata, str)
-            and len(calldata) > 10
+        has_calldata = (
+            isinstance(calldata, str)
             and calldata[:10].lower() == selector
             and _is_prefixed_hex(calldata)
         )
-        if try_input_only:
+        if has_calldata:
             request = _pb2().FindFunctionsRequest()
             request.params.update(params)
             request.params["input"] = calldata.lower()
@@ -428,7 +422,7 @@ class Router:
                 return list(matches)
 
         to_addr = feature_object.get("to_addr")
-        if try_input_only and to_addr in (None, ""):
+        if has_calldata and to_addr in (None, ""):
             return []
         if not _is_prefixed_hex(to_addr) or len(to_addr) != 42:
             raise ValueError("Trace to_addr must be a 0x-prefixed contract address")
@@ -436,7 +430,7 @@ class Router:
         try:
             vector = self._encode_contract(chain_id, {"id": to_addr.lower()})["vector"]
         except _ContractFeaturesMissing:
-            if not try_input_only:
+            if not has_calldata:
                 raise
             return []
         if not vector:
@@ -445,8 +439,6 @@ class Router:
         request = _pb2().FindFunctionsRequest()
         request.params.update(params)
         request.params["query"] = json.dumps(vector)
-        if not allows_input_only and isinstance(calldata, str) and calldata:
-            request.params["input"] = calldata
         response = _stub().FindFunctionsWithScores(request)
         return _ranked_function_ids(response.scores)
 
