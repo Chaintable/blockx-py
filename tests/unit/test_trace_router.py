@@ -82,18 +82,16 @@ def expected_params(selector, **params):
     return {"router_id": "trace.test", "selector": selector, **params}
 
 
-@pytest.mark.parametrize(("selector", "fields", "calldata"), [
-    (MULTICALL, {"data": "0XAC9650D81234", "input": MULTICALL + "5678"}, MULTICALL + "1234"),
-    ("0x3593564c", {"data": "0x3593564c1234"}, "0x3593564c1234"),
-    (MULTICALL, {"data": "0x", "input": MULTICALL + "5678"}, MULTICALL + "5678"),
-    (MULTICALL, {"data": MULTICALL + "zz", "input": MULTICALL + "ab"}, MULTICALL + "ab"),
+@pytest.mark.parametrize(("selector", "data"), [
+    (MULTICALL, "0XAC9650D81234"),
+    ("0x3593564c", "0x3593564c1234"),
 ])
-def test_trace_ranks_allowlisted_calldata_before_contract_lookup(trace_router, selector, fields, calldata):
+def test_trace_ranks_allowlisted_calldata_before_contract_lookup(trace_router, selector, data):
     trace_router.calldata_matches = ["trace.3", "trace.2", "trace.1"]
     trace_router.feature_state = "no_features"
 
-    assert trace_call(trace_router, selector, to_addr=None, **fields) == trace_router.calldata_matches
-    assert trace_router.queries == [("unscored", expected_params(selector, input=calldata))]
+    assert trace_call(trace_router, selector, to_addr=None, data=data) == trace_router.calldata_matches
+    assert trace_router.queries == [("unscored", expected_params(selector, input=data.lower()))]
     assert trace_router.blockdb_reads == []
 
 
@@ -107,7 +105,13 @@ def test_ordinary_trace_requests_share_cache_key(trace_router):
     assert trace_router.queries == [("scored", params), ("scored", params)]
 
 
-@pytest.mark.parametrize("fields", [{}, {"data": TRANSFER + "1234"}, {"data": MULTICALL + "a"}])
+@pytest.mark.parametrize("fields", [
+    {},
+    {"data": TRANSFER + "1234"},
+    {"data": MULTICALL + "a"},
+    {"data": MULTICALL + "zz"},
+    {"input": MULTICALL + "1234"},
+])
 def test_trace_with_no_valid_calldata_uses_contract_scores(trace_router, fields):
     assert trace_call(trace_router, **fields) == ["trace.1", "trace.2", "trace.3", "trace.4"]
     assert trace_router.queries == [

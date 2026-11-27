@@ -410,29 +410,23 @@ class Router:
         selector = selector.lower()
 
         params = {"router_id": self._router_id, "selector": selector}
-        calldata = None
-        if selector in _TRACE_CALLDATA_SELECTORS:
-            # Trace tables store calldata in data. Some callers supply the input alias.
-            for field in ("data", "input"):
-                value = feature_object.get(field)
-                if (
-                    isinstance(value, str)
-                    and len(value) > 10
-                    and value[:10].lower() == selector
-                    and _is_prefixed_hex(value)
-                ):
-                    calldata = value.lower()
-                    break
-            if calldata is not None:
-                request = _pb2().FindFunctionsRequest()
-                request.params.update(params)
-                request.params["input"] = calldata
-                matches = _stub().FindFunctions(request).functions
-                if matches:
-                    return list(matches)
+        calldata = feature_object.get("data") if selector in _TRACE_CALLDATA_SELECTORS else None
+        has_calldata = (
+            isinstance(calldata, str)
+            and len(calldata) > 10
+            and calldata[:10].lower() == selector
+            and _is_prefixed_hex(calldata)
+        )
+        if has_calldata:
+            request = _pb2().FindFunctionsRequest()
+            request.params.update(params)
+            request.params["input"] = calldata.lower()
+            matches = _stub().FindFunctions(request).functions
+            if matches:
+                return list(matches)
 
         to_addr = feature_object.get("to_addr")
-        if calldata is not None and to_addr in (None, ""):
+        if has_calldata and to_addr in (None, ""):
             return []
         if not _is_prefixed_hex(to_addr) or len(to_addr) != 42:
             raise ValueError("Trace to_addr must be a 0x-prefixed contract address")
@@ -440,7 +434,7 @@ class Router:
         try:
             vector = self._encode_contract(chain_id, {"id": to_addr.lower()})["vector"]
         except _ContractFeaturesMissing:
-            if calldata is None:
+            if not has_calldata:
                 raise
             return []
         if not vector:
