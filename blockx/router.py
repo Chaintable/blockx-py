@@ -264,10 +264,6 @@ def _is_prefixed_hex(value) -> bool:
     )
 
 
-class _ContractFeaturesMissing(LookupError):
-    """The target contract or its code features have no BlockDB row."""
-
-
 class Router:
     """Router capability backend: discover matching function names for a contract, and turn a
     contract address into a feature vector.
@@ -329,13 +325,13 @@ class Router:
             chain_id: chain name (e.g. ``"eth"``); used to read the contract feature
                 table ``contract.contract.{chain_id}`` during encoding.
             feature_object: a contract record with ``id`` and optional ``code_hash``,
-                a ``chain.trace.<chain>`` call with ``selector``, ``to_addr`` for
-                contract fallback, and ``data`` for eligible calldata matches, or
-                an Event record with ``contract_id`` and the full event ``selector``.
+                a Trace call with ``to_addr``, ``selector`` and optional calldata in
+                ``data``, or an Event record with ``contract_id`` and the full event
+                ``selector``.
 
         Returns:
-            Up to three IDs for Trace calldata matches, in Router order. Contract-ranked
-            lookups must score at least 0.8 and may extend near ties from third place.
+            The first three eligible IDs in rank order, plus later hits scoring within
+            0.02 of third place, up to ten IDs total. Hits must score at least 0.8.
         """
         _require_executor_runtime()
         handler = getattr(self, f"find_{self.type}_functions", None)
@@ -395,7 +391,7 @@ class Router:
         return _ranked_function_ids(resp.scores)
 
     def find_trace_functions(self, chain_id: str, feature_object: dict) -> list[str]:
-        """Rank eligible Trace calls by calldata, with contract lookup as a fallback."""
+        """Find functions for a Trace call using its target contract and selector."""
         _require_executor_runtime()
         selector = feature_object.get("selector")
         if selector in (None, "") or feature_object.get("type") not in (None, "", "call"):
@@ -404,43 +400,26 @@ class Router:
             raise ValueError("Trace selector must be a 0x-prefixed four-byte function selector")
         if len(selector) < 10:
             return []
-        selector = selector.lower()
-
-        params = {"router_id": self._router_id, "selector": selector}
-        calldata = feature_object.get("data")
-        has_calldata = (
-            isinstance(calldata, str)
-            and calldata[:10].lower() == selector
-            and _is_prefixed_hex(calldata)
-        )
-        if has_calldata:
-            request = _pb2().FindFunctionsRequest()
-            request.params.update(params)
-            request.params["input"] = calldata.lower()
-            matches = _stub().FindFunctions(request).functions
-            if matches:
-                return list(matches)
 
         to_addr = feature_object.get("to_addr")
-        if has_calldata and to_addr in (None, ""):
-            return []
         if not _is_prefixed_hex(to_addr) or len(to_addr) != 42:
             raise ValueError("Trace to_addr must be a 0x-prefixed contract address")
 
-        try:
-            vector = self._encode_contract(chain_id, {"id": to_addr.lower()})["vector"]
-        except _ContractFeaturesMissing:
-            if not has_calldata:
-                raise
-            return []
+        vector = self._encode_contract(chain_id, {"id": to_addr.lower()})["vector"]
         if not vector:
             return []
 
-        request = _pb2().FindFunctionsRequest()
-        request.params.update(params)
-        request.params["query"] = json.dumps(vector)
-        response = _stub().FindFunctionsWithScores(request)
-        return _ranked_function_ids(response.scores)
+        req = _pb2().FindFunctionsRequest()
+        req.params.update({
+            "router_id": self._router_id,
+            "selector": selector.lower(),
+            "query": json.dumps(vector),
+        })
+        calldata = feature_object.get("data")
+        if _is_prefixed_hex(calldata) and calldata[:10].lower() == req.params["selector"]:
+            req.params["input"] = calldata
+        resp = _stub().FindFunctionsWithScores(req)
+        return _ranked_function_ids(resp.scores)
 
     def find_event_functions(self, chain_id: str, feature_object: dict) -> list[str]:
         """Find functions for an Event using the emitting contract and event signature."""
@@ -526,7 +505,7 @@ class Router:
             )
             contract_row = archive_rows[0] if archive_rows else None
             if contract_row is None:
-                raise _ContractFeaturesMissing(
+                raise LookupError(
                     "contract.contract."
                     f"{chain_id}._archive has no row for original_id={contract_id}"
                 )
@@ -541,7 +520,7 @@ class Router:
         # 2) contract.code_features: id = code_hash -> opcode/selectors
         feature_row = NormalTable("contract.code_features").get(code_hash)
         if feature_row is None:
-            raise _ContractFeaturesMissing(
+            raise LookupError(
                 f"contract.code_features has no row for id={code_hash}"
             )
 
