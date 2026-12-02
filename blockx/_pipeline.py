@@ -43,6 +43,10 @@ from blockx._handler import (
 
 # -- update orchestration constants (see docs/pipeline-plan.md §1/§3; tunable after proxy measurements) --
 BATCH = 300                       # heights per catch-up batch (= scan batch = submission granularity)
+# backfill: a whole bundle ending within this many blocks of where upstream is ready runs block by
+# block instead. BlockDB leaves a table's newest heights unmerged (single-height `_height` rows,
+# open to a reorg), so their bundle is not settled yet.
+BUNDLE_HEAD_MARGIN = 10
 RESCAN_S = 60                     # how often to rescan the target `_height` while backfilling blocks (to see how far others got)
 # Look-back is a **number of blocks** now, not seconds: that is what Subscribe takes, and it is
 # resolved per table against that table's own chain, so one number means the same thing whatever
@@ -395,15 +399,18 @@ def _online_start_height(table_name, *, wait_out_throttle=True) -> int:
     return int((meta or {}).get("online_start_height") or 0)
 
 
-def _upstream_online_start(names, *, wait_out_throttle=True):
-    """The highest online start height among `names`, and the table it belongs to: (0, None)
-    when none of them has one. A block is bundle-only as soon as one table it reads says so."""
-    best, table = 0, None
-    for n in names:
-        h = _online_start_height(n, wait_out_throttle=wait_out_throttle)
-        if h > best:
-            best, table = h, n
-    return best, table
+def _chain_online_start(chain, *, wait_out_throttle=True):
+    """The online start height of `chain`, and the table it was read from: below it, the
+    pipeline only computes whole bundles.
+
+    The height is a property of the chain, the same for all its tables, but BlockDB only reports
+    it on the chain's trace, event and error_trace tables, so it is read from the trace table.
+    Taking it from the pipeline's own upstream tables would see 0 whenever those are all user
+    tables, and per-block work would then crawl through blocks older than a week, which only a
+    bundle backfill should compute.
+    """
+    table = _chain_trace_table(chain, wait_out_throttle=wait_out_throttle)
+    return _online_start_height(table, wait_out_throttle=wait_out_throttle), table
 
 
 # How the server words its refusal of a block read below the online start height. The failure
@@ -472,18 +479,74 @@ def _bundle_aligned_range(start, end, online_start):
     return start, end
 
 
-_chain_block_table_cache = {}
+def _widen_to_bundles(start, end, online_start, online_table, origin, ready, heights, auto_end):
+    """The backfill range [start, end] with each end below `online_start` moved to its bundle's
+    edge, printing what moved and why. Unchanged when nothing has to move.
 
+    Below the online start height only whole bundles can be computed, and the leftovers a mid-bundle
+    start or end would leave there could never run as block tasks. Widening instead of refusing:
+    the user does not have to know about bundles, and the extra blocks at the ends (999 at most on
+    each side) are only computed again.
 
-def _chain_block_table(chain, *, wait_out_throttle=True):
-    """The block table of `chain`, as BlockDB's chain registry (ChainMetaService) names it.
-
-    The registry is the authority on which table holds a chain's blocks; `chain.block.<chain>` is
-    only the naming convention it follows today. An unregistered chain raises instead of falling
-    back to that convention: a guessed name would hide a chain that was never set up. The
-    registry is maintained by hand and rarely changes, so the answer is cached for the process.
+    Two cases cannot simply widen:
+    - the pipeline's start height `origin` sits mid-bundle, so widening the start would only be
+      clamped back to it: the range begins one bundle later instead;
+    - the widened end lies beyond `ready`, where upstream has no data yet: an automatic end
+      (`auto_end`) stops at the last whole bundle instead, an end the user gave raises ValueError
+      (backfilling there would write the target empty and mark it processed).
+    ValueError too when nothing is left to backfill.
     """
-    table = _chain_block_table_cache.get(chain)
+    lo, hi = _bundle_aligned_range(start, end, online_start)
+    if (lo, hi) == (start, end):
+        return start, end
+    notes = []
+    if lo < origin:
+        lo = bundle_height_range(_bundle_of(start))[1] + 1
+        notes.append(f"{start:,} to {lo - 1:,} are left out: they share a bundle with heights "
+                     f"below the start height {origin:,}, so that bundle cannot run")
+    if hi > ready:
+        if not auto_end:
+            slow = ", ".join(n for n, h in heights.items() if h == ready)
+            bundle_lo = bundle_height_range(_bundle_of(end))[0]
+            raise ValueError(
+                f"the backfill range [{start:,}, {end:,}] ends in the middle of a bundle below the "
+                f"online start height {online_start:,} of {online_table} (older than about a "
+                f"week), where only whole bundles can be computed, but that bundle ends at "
+                f"{hi:,} while {slow} is only ready up to {ready:,}. "
+                f"Backfill up to {bundle_lo - 1:,} for now; the bundle from {bundle_lo:,} can run "
+                f"once upstream reaches {hi:,}.")
+        hi = bundle_height_range(_bundle_of(end))[0] - 1
+        notes.append(f"the end stops at {hi:,}, the last whole bundle upstream has ready")
+    if lo > hi:
+        raise ValueError(
+            f"nothing to backfill in [{start:,}, {end:,}]: below the online start height "
+            f"{online_start:,} of {online_table} (older than about a week) only whole bundles "
+            f"can be computed, and this range does not hold one that can run.")
+    extra = (start - lo if lo < start else 0) + (hi - end if hi > end else 0)
+    more = f" (+{extra:,} blocks)" if extra else ""
+    print(f"[backfill] range widened from [{start:,}, {end:,}] to [{lo:,}, {hi:,}]{more}: "
+          f"below the online start height {online_start:,} of {online_table} (older than about "
+          f"a week) only whole bundles of {BUNDLE_SIZE:,} blocks can be computed, so the range is "
+          f"moved to bundle edges. The extra blocks at the ends are simply computed again."
+          + "".join(f" Note: {n}." for n in notes), flush=True)
+    return lo, hi
+
+
+_chain_block_table_cache = {}
+_chain_trace_table_cache = {}
+
+
+def _chain_registry_table(chain, field, what, cache, *, wait_out_throttle=True):
+    """The `field` table of `chain` (e.g. block_tid), as BlockDB's chain registry
+    (ChainMetaService) names it.
+
+    The registry is the authority on which tables hold a chain's data; `chain.block.<chain>` and
+    the like are only the naming convention it follows today. An unregistered chain raises
+    instead of falling back to that convention: a guessed name would hide a chain that was never
+    set up. The registry is maintained by hand and rarely changes, so the answer is cached for
+    the process.
+    """
+    table = cache.get(chain)
     if table:
         return table
     import grpc
@@ -495,15 +558,27 @@ def _chain_block_table(chain, *, wait_out_throttle=True):
     except grpc.RpcError as e:
         if e.code() == grpc.StatusCode.NOT_FOUND:
             raise RuntimeError(
-                f"chain {chain!r} is not in BlockDB's chain registry, so its block table is "
+                f"chain {chain!r} is not in BlockDB's chain registry, so its {what} table is "
                 f"unknown. The chain comes from the source table's chain_id; check that it is "
                 f"right, or ask BlockDB to register the chain.") from e
         raise
-    table = meta.get("block_tid")
+    table = meta.get(field)
     if not table:
-        raise RuntimeError(f"BlockDB's chain registry names no block table for chain {chain!r}")
-    _chain_block_table_cache[chain] = table
+        raise RuntimeError(f"BlockDB's chain registry names no {what} table for chain {chain!r}")
+    cache[chain] = table
     return table
+
+
+def _chain_block_table(chain, *, wait_out_throttle=True):
+    """The block table of `chain`, from the chain registry (see `_chain_registry_table`)."""
+    return _chain_registry_table(chain, "block_tid", "block", _chain_block_table_cache,
+                                 wait_out_throttle=wait_out_throttle)
+
+
+def _chain_trace_table(chain, *, wait_out_throttle=True):
+    """The trace table of `chain`, from the chain registry (see `_chain_registry_table`)."""
+    return _chain_registry_table(chain, "trace_tid", "trace", _chain_trace_table_cache,
+                                 wait_out_throttle=wait_out_throttle)
 
 
 def _chain_block_label(chain):
@@ -810,6 +885,35 @@ def _split_bundle_range(start, end):
     return (first_full, last_full), block_ranges
 
 
+def _split_for_backfill(start, end, ready, online_start):
+    """`_split_bundle_range`, except that the whole bundles ending within BUNDLE_HEAD_MARGIN
+    blocks of `ready` (how far upstream is ready) go to the block ranges instead.
+
+    The newest heights of a table are not merged into its bundle yet, so a bundle ending there is
+    not settled. Only bundles at or above `online_start` move: below it a block task is refused,
+    so a bundle there stays a bundle.
+
+    E.g. ready = end = 6,005: the bundle 5,001-6,000 ends 5 blocks short of it and runs block by
+    block together with 6,001-6,005; with ready = end = 6,100 only 6,001-6,100 does.
+    """
+    full, ranges = _split_bundle_range(start, end)
+    if full is None:
+        return full, ranges
+    first, last = full
+    while last >= first:
+        lo, hi = bundle_height_range(last)
+        if hi <= ready - BUNDLE_HEAD_MARGIN or lo < online_start:
+            break
+        last -= 1
+    if last == full[1]:
+        return full, ranges
+    moved_lo = bundle_height_range(last + 1)[0]
+    head = [r for r in ranges if r[1] < moved_lo]    # the leftover before the first whole bundle
+    if head and head[-1][1] + 1 == moved_lo:         # no whole bundle left between them
+        return None, [(head[-1][0], end)]
+    return ((first, last) if last >= first else None), head + [(moved_lo, end)]
+
+
 class _Deferred:
     """Heights realtime was told about but has not handed over yet, kept as bare ints once the
     in-memory event queue already holds REALTIME_BACKLOG_MAX events.
@@ -1015,8 +1119,7 @@ class _HoleRepair:
             if top < self.origin:
                 return
             holes = self._find_holes(top)
-            online_start, online_table = _upstream_online_start(
-                self.upstream_names, wait_out_throttle=False)
+            online_start, online_table = _chain_online_start(self.chain, wait_out_throttle=False)
             old, holes = _split_at_online_start(holes, online_start)
         except Exception as e:  # noqa: BLE001 -- a failed look must not take anything down
             print(f"[update][repair] could not scan {self.target}._height this round "
@@ -1788,9 +1891,12 @@ class Pipeline:
           (consensus) height raises ValueError and submits no task at all. Heights where upstream
           is not ready must not be backfilled, or the downstream table gets written empty and
           marked processed.
-        - **Old blocks only run as whole bundles**: below the sources' online start height (about
-          a week back, trace and event base tables only) a start or end in the middle of a bundle
-          raises ValueError, naming the range to use instead. See _online_start_height.
+        - **Old blocks only run as whole bundles**: below the chain's online start height (about
+          a week back) a start or end in the middle of a bundle is widened to that bundle's edge,
+          and the widened range is printed. See _widen_to_bundles.
+        - **The newest bundles run block by block**: a whole bundle ending within
+          BUNDLE_HEAD_MARGIN blocks of where upstream is ready goes to the block stage. See
+          _split_for_backfill.
 
         Returns a BackfillResult (the bundle stage's BackfillSummary + the head/tail block stage's
         statistics) for callers that want to inspect ok / written_rows programmatically.
@@ -1807,7 +1913,8 @@ class Pipeline:
             raise ValueError(
                 f"upstream has nothing to backfill yet: {slow} has not processed a single block"
                 f" (the start height is {origin:,}). Backfill once upstream has data.")
-        if end is None:
+        auto_end = end is None
+        if auto_end:
             end = source_ready   # automatic mode: catch up to where every upstream is ready
         if end < origin:
             raise ValueError(
@@ -1847,28 +1954,11 @@ class Pipeline:
                 f"latest automatically)."
             )
 
-        # Below the online start height the server reads whole bundles only, so the leftovers a
-        # mid-bundle start or end would leave there cannot run as block tasks: every one of them
-        # is refused, after the bundles have already been computed. Raise before submitting.
-        online_start, table = _upstream_online_start(self._upstream_names())
-        aligned = _bundle_aligned_range(start, end, online_start)
-        if aligned != (start, end):
-            if aligned[0] < origin:
-                # Widening would only be clamped back to the start height; begin one bundle later.
-                aligned = (bundle_height_range(_bundle_of(start))[1] + 1, aligned[1])
-            if aligned[0] > aligned[1]:
-                use = (f"That leaves nothing to backfill here: the range has to cover at least "
-                       f"one whole bundle below {online_start:,}.")
-            else:
-                use = f"Use pipe.backfill({aligned[0]}, {aligned[1]}) instead."
-            raise ValueError(
-                f"the backfill range [{start:,}, {end:,}] starts or ends in the middle of a "
-                f"bundle below the online start height {online_start:,} of {table}. "
-                f"Blocks below that height (older than about a week) can only be computed a "
-                f"whole bundle at a time, so there a start must be a bundle's first block "
-                f"(1, 1,001, 2,001, ...) and an end a bundle's last block (1,000, 2,000, ...); "
-                f"from {online_start:,} up any height works. {use} "
-                f"Recomputing a few extra blocks is harmless: writes are idempotent.")
+        # Below the online start height only whole bundles can be computed, so a start or end in
+        # the middle of a bundle down there is widened to the bundle's edge, and said so.
+        online_start, online_table = _chain_online_start(self._chain())
+        start, end = _widen_to_bundles(start, end, online_start, online_table, origin,
+                                       source_ready, heights, auto_end)
 
         # The target table must exist. _block_table_meta alone is not enough: it returns None both
         # for an L1 table and for "no such table", so a mistyped name would run as an L1 table and
@@ -1878,7 +1968,7 @@ class Pipeline:
         t_all = time.monotonic()
         trigger_sources = self._trigger_sources()
         kind = _target_kind(self.target)   # queried once, used by both stages
-        full_bundles, block_ranges = _split_bundle_range(start, end)
+        full_bundles, block_ranges = _split_for_backfill(start, end, source_ready, online_start)
 
         n_batched = (full_bundles[1] - full_bundles[0] + 1) * BUNDLE_SIZE if full_bundles else 0
         n_tail = sum(hi - lo + 1 for lo, hi in block_ranges)
@@ -1888,6 +1978,9 @@ class Pipeline:
             how = f"{n_batched:,} blocks in bulk (fast), {n_tail:,} leftover blocks at the ends one at a time (slow)"
         else:
             how = f"all {n_batched:,} blocks in bulk (fast)"
+        if full_bundles != _split_bundle_range(start, end)[0]:
+            how += (f"; the newest whole bundle ends within {BUNDLE_HEAD_MARGIN} blocks of where "
+                    f"upstream is ready, so it goes one at a time too")
         origin_note = f", start height {origin:,}" if origin else ""
         print(f"[backfill] {self.target} <- {', '.join(self._source_names())}"
               f" (upstream ready up to {source_ready:,}{origin_note}) | "
@@ -2201,8 +2294,9 @@ class Pipeline:
             old = []
             if holes:
                 # Asked every round: it moves forward while a long catch-up runs. Holes below it
-                # are refused block by block, so they are named and skipped; the rest still runs.
-                online_start, online_table = _upstream_online_start(self._upstream_names())
+                # are left to a bundle backfill, so they are named and skipped; the rest still
+                # runs, and the user can backfill the old part at the same time.
+                online_start, online_table = _chain_online_start(chain)
                 old, holes = _split_at_online_start(holes, online_start)
                 if old and not old_noticed:
                     old_noticed = True
