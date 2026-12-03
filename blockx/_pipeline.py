@@ -479,7 +479,7 @@ def _bundle_aligned_range(start, end, online_start):
     return start, end
 
 
-def _widen_to_bundles(start, end, online_start, online_table, origin, ready, heights, auto_end):
+def _widen_to_bundles(start, end, online_start, online_table, origin, ready, heights):
     """The backfill range [start, end] with each end below `online_start` moved to its bundle's
     edge, printing what moved and why. Unchanged when nothing has to move.
 
@@ -492,10 +492,10 @@ def _widen_to_bundles(start, end, online_start, online_table, origin, ready, hei
     bundle's first block, below `origin`, so the bundle holding `origin` runs: BlockDB accepts a
     bundle write that reaches across a table's start height.
 
-    The widened end can lie beyond `ready`, where upstream has no data yet: an automatic end
-    (`auto_end`) stops at the last whole bundle instead, an end the user gave raises ValueError
-    (backfilling there would write the target empty and mark it processed). ValueError too when
-    nothing is left to backfill.
+    The widened end can lie beyond `ready`, where upstream has no data yet: running that bundle
+    would write the target empty there and mark it processed, so the end stops at the last whole
+    bundle upstream has ready instead, and the call that runs the rest later is printed. ValueError
+    when nothing is left to backfill.
     """
     lo, hi = _bundle_aligned_range(start, end, online_start)
     if (lo, hi) == (start, end):
@@ -504,30 +504,27 @@ def _widen_to_bundles(start, end, online_start, online_table, origin, ready, hei
     if lo < origin:
         notes.append(f"{lo:,} to {origin - 1:,} are below the start height {origin:,}; the "
                      f"bundle from {lo:,} runs whole so that {origin:,} is covered")
+    later = None
     if hi > ready:
-        if not auto_end:
-            slow = ", ".join(n for n, h in heights.items() if h == ready)
-            bundle_lo = bundle_height_range(_bundle_of(end))[0]
-            raise ValueError(
-                f"the backfill range [{start:,}, {end:,}] ends in the middle of a bundle below the "
-                f"online start height {online_start:,} of {online_table} (older than about a "
-                f"week), where only whole bundles can be computed, but that bundle ends at "
-                f"{hi:,} while {slow} is only ready up to {ready:,}. "
-                f"Backfill up to {bundle_lo - 1:,} for now; the bundle from {bundle_lo:,} can run "
-                f"once upstream reaches {hi:,}.")
-        hi = bundle_height_range(_bundle_of(end))[0] - 1
-        notes.append(f"the end stops at {hi:,}, the last whole bundle upstream has ready")
+        slow = ", ".join(n for n, h in heights.items() if h == ready)
+        bundle_lo = bundle_height_range(_bundle_of(end))[0]
+        later = (f"the bundle [{bundle_lo:,}, {hi:,}] needs upstream up to {hi:,}, while {slow} "
+                 f"is only ready up to {ready:,}; run pipe.backfill({bundle_lo}, {hi}) once it is")
+        hi = bundle_lo - 1
+        notes.append(f"the end stops at {hi:,}: {later}")
     if lo > hi:
         raise ValueError(
-            f"nothing to backfill in [{start:,}, {end:,}]: below the online start height "
+            f"nothing to backfill in [{start:,}, {end:,}] yet: below the online start height "
             f"{online_start:,} of {online_table} (older than about a week) only whole bundles "
-            f"can be computed, and this range does not hold one that can run.")
+            f"can be computed, and {later}.")
     extra = (start - lo if lo < start else 0) + (hi - end if hi > end else 0)
     more = f" (+{extra:,} blocks)" if extra else ""
-    print(f"[backfill] range widened from [{start:,}, {end:,}] to [{lo:,}, {hi:,}]{more}: "
+    how = "widened" if lo <= start and hi >= end else "changed"
+    again = " The extra blocks at the ends are simply computed again." if extra else ""
+    print(f"[backfill] range {how} from [{start:,}, {end:,}] to [{lo:,}, {hi:,}]{more}: "
           f"below the online start height {online_start:,} of {online_table} (older than about "
           f"a week) only whole bundles of {BUNDLE_SIZE:,} blocks can be computed, so the range is "
-          f"moved to bundle edges. The extra blocks at the ends are simply computed again."
+          f"moved to bundle edges.{again}"
           + "".join(f" Note: {n}." for n in notes), flush=True)
     return lo, hi
 
@@ -1913,8 +1910,7 @@ class Pipeline:
             raise ValueError(
                 f"upstream has nothing to backfill yet: {slow} has not processed a single block"
                 f" (the start height is {origin:,}). Backfill once upstream has data.")
-        auto_end = end is None
-        if auto_end:
+        if end is None:
             end = source_ready   # automatic mode: catch up to where every upstream is ready
         if end < origin:
             raise ValueError(
@@ -1958,7 +1954,7 @@ class Pipeline:
         # the middle of a bundle down there is widened to the bundle's edge, and said so.
         online_start, online_table = _chain_online_start(self._chain())
         start, end = _widen_to_bundles(start, end, online_start, online_table, origin,
-                                       source_ready, heights, auto_end)
+                                       source_ready, heights)
 
         # The target table must exist. _block_table_meta alone is not enough: it returns None both
         # for an L1 table and for "no such table", so a mistyped name would run as an L1 table and

@@ -73,7 +73,7 @@ pipe.update()                                     # 实时，长驻不退出
 - 整个 bundle 的部分走 bundle 任务（快），首尾不满一个 bundle 的部分逐块跑（慢但精确）。
 - `end` 超过上游已就绪的高度直接 `ValueError`，一个任务都不提交（不然下游会被写成空、标记已处理）。
 - `start` 低于表的起始高度会被抬到起始高度，并打印一行说明。
-- 范围落到链的 `online_start_height`（从链的 trace 表读，大约一周前）以下时，`start` 自动挪到所在 bundle 的第一个块、`end` 挪到所在 bundle 的最后一个块，并打印扩之后的范围。那以下的块只能整个 bundle 算，逐块任务必失败。管道起点在 bundle 中间时同样从这个 bundle 的第一个块开始，把起点覆盖进去（BlockDB 接受跨起点的 bundle 写入）。扩不了的只有一种：手动给的 `end` 扩完超过上游已就绪的高度时 `ValueError`（`end` 省略时改为停在上游已有的最后一个整 bundle）。
+- 范围落到链的 `online_start_height`（从链的 trace 表读，大约一周前）以下时，`start` 自动挪到所在 bundle 的第一个块、`end` 挪到所在 bundle 的最后一个块，并打印扩之后的范围。那以下的块只能整个 bundle 算，逐块任务必失败。管道起点在 bundle 中间时同样从这个 bundle 的第一个块开始，把起点覆盖进去（BlockDB 接受跨起点的 bundle 写入）。`end` 扩完超过上游已就绪的高度时，停在上游已有的最后一个整 bundle，并打印上游就绪后补剩下那个 bundle 要跑的 `pipe.backfill(...)`（硬跑会把目标表那一段写成空的并标记已处理，以后补不回来）。
 - 离上游已就绪高度不到 `BUNDLE_HEAD_MARGIN`（10）块的整 bundle 改成逐块跑：表最新的几个高度 BlockDB 还没合并进 bundle。线以下的 bundle 不受影响。
 - 中途失败不重试，整段跑完后统一再扫两轮（因低于 `online_start_height` 被拒的块不重试，重试也必失败）；仍失败的列在汇总里，附可直接重跑的 `pipe.backfill(start=..., end=...)`。
 - 首尾逐块段如果 `chain.block.<链>` 缺某个高度，记为 `CHAIN_BLOCK_MISSING` 失败（不会被悄悄跳过）。

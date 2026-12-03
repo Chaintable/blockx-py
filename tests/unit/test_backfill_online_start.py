@@ -183,19 +183,24 @@ def test_range_inside_the_bundle_holding_a_mid_bundle_start_height_runs(pipe, mo
 
 
 def test_nothing_left_once_widened_says_so(pipe, monkeypatch):
-    # the only bundle is not ready upstream yet and the end is automatic: nothing can run
+    # the only bundle is not ready upstream yet: nothing can run
     _, _, _, ready = pipe
     ready["height"] = 1900
     monkeypatch.setattr(P.Pipeline, "_origin_height", lambda self: 1500)
-    assert "nothing to backfill in [1,500, 1,900]" in _refused(pipe, 1500)
+    msg = _refused(pipe, 1500)
+    assert "nothing to backfill in [1,500, 1,900] yet" in msg
+    assert "run pipe.backfill(1001, 2000) once it is" in msg
 
 
-def test_widened_end_beyond_what_upstream_has_ready_is_refused(pipe):
-    _, _, _, ready = pipe
+def test_widened_end_beyond_what_upstream_has_ready_stops_at_the_last_whole_bundle(pipe, capsys):
+    # running the bundle to 4,000 would write the target empty above 3,500 and mark it processed
+    p, ran, _, ready = pipe
     ready["height"] = 3500
-    msg = _refused(pipe, 1, 3400)
-    assert "ends at 4,000" in msg and "ready up to 3,500" in msg
-    assert "Backfill up to 3,000 for now" in msg
+    p.backfill(1, 3400)
+    assert ran == [("bundle", 1, 3)]
+    out = capsys.readouterr().out
+    assert "the end stops at 3,000" in out
+    assert "is only ready up to 3,500; run pipe.backfill(3001, 4000) once it is" in out
 
 
 def test_automatic_end_stops_at_the_last_whole_bundle_upstream_has(pipe, capsys):
