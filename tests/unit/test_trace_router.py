@@ -8,17 +8,19 @@ from blockx import router as router_module
 
 
 @pytest.mark.parametrize("has_vector", [True, False])
-@pytest.mark.parametrize(("selector", "fields", "expected_input"), [
-    ("0xa9059cbb", {}, None),
-    ("0xa9059cbb", {"data": "0xa9059cbb00000001"}, "0xa9059cbb00000001"),
-    ("0xac9650d8", {"data": "0XAC9650D81234"}, "0XAC9650D81234"),
-    ("0x18160ddd", {"data": "0x18160ddd"}, "0x18160ddd"),
-    ("0xac9650d8", {"data": "0xa9059cbb1234"}, None),
-    ("0xac9650d8", {"data": "0xac9650d8zz"}, None),
-    ("0xac9650d8", {"input": "0xac9650d81234"}, None),
+@pytest.mark.parametrize(("selector", "advertised", "fields", "expected_input"), [
+    ("0xa9059cbb", False, {}, None),
+    ("0xa9059cbb", False, {"data": "0xa9059cbb00000001"}, None),
+    ("0xa9059cbb", True, {"data": "0xa9059cbb00000001"}, "0xa9059cbb00000001"),
+    ("0xac9650d8", False, {"data": "0xac9650d81234"}, None),
+    ("0xac9650d8", True, {"data": "0XAC9650D81234"}, "0XAC9650D81234"),
+    ("0xac9650d8", True, {"data": "0xac9650d8"}, "0xac9650d8"),
+    ("0xac9650d8", True, {"data": "0xa9059cbb1234"}, None),
+    ("0xac9650d8", True, {"data": "0xac9650d8zz"}, None),
+    ("0xac9650d8", True, {"input": "0xac9650d81234"}, None),
 ])
 def test_trace_routes_with_the_contract_vector(
-    monkeypatch, has_vector, selector, fields, expected_input,
+    monkeypatch, has_vector, selector, advertised, fields, expected_input,
 ):
     address = "0x" + "a" * 40
     code_hash = "b" * 32
@@ -45,7 +47,9 @@ def test_trace_routes_with_the_contract_vector(
         ])
 
     stub = SimpleNamespace(
-        GetRouter=lambda req: api.GetRouterResponse(id=req.router_id, type="trace"),
+        GetRouter=lambda req: api.GetRouterResponse(
+            id=req.router_id, type="trace", trace_input_selectors=[selector] if advertised else [],
+        ),
         FindFunctionsWithScores=find_with_scores,
     )
     monkeypatch.setattr(blockdb_client, "filter_rows", filter_rows)
@@ -54,7 +58,9 @@ def test_trace_routes_with_the_contract_vector(
     monkeypatch.setattr(router_module, "_in_executor_runtime", lambda: True)
     monkeypatch.setattr(router_module, "_stub", lambda: stub)
 
-    result = router_module.Router("trace.test").find_functions("eth", {
+    router = router_module.Router("trace.test")
+    assert router.needs_trace_calldata(selector.upper()) is advertised
+    result = router.find_functions("eth", {
         "to_addr": address.upper(),
         "selector": selector.upper(),
         "type": "call",

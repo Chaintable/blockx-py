@@ -39,4 +39,6 @@ message GetRouterResponse {
   bytes  config = 7;
   bytes  function_parameters = 8;   // raw JSON, as stored in the router row
   string function_return_type = 9;
+  // Allowlisted selectors with calldata samples in the currently loaded Trace index.
+  repeated string trace_input_selectors = 10;
 }
