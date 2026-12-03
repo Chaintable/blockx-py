@@ -1,9 +1,10 @@
 """update and the backfill retry sweep below the online start height (blockx/_pipeline.py).
 
-Blocks below a trace or event table's online start height are refused when read one at a time,
-so nothing that runs block tasks can fill them: the startup catch-up and the hole repair leave
-them alone, name the bundle backfill to run and carry on with the rest, and a backfill does not
-wait out its retry rounds for a block refused this way.
+Blocks below a chain's online start height are left to a bundle backfill: the startup catch-up
+and the hole repair leave them alone, name the bundle backfill to run and carry on with the rest,
+and a backfill does not wait out its retry rounds for a block refused there. The height is the
+chain's, read from its trace table, so it holds for a pipeline whose upstream tables are all user
+tables too.
 """
 
 import sys
@@ -13,10 +14,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+import blockdb._grpc_client.blockdb as bdb
 from blockx import _pipeline as P
+from conftest import REAL_CHAIN_TRACE_TABLE
 
 L = 5001                    # a bundle's first block, as the server always sets it
 SOURCE, TARGET = "chain.trace.eth", "chaintabledev.out"
+USER_SOURCE = "chaintabledev.src"   # a user table: reports no online start height of its own
 REFUSED = ("io error [param_error|grpc:OutOfRange]: block height 4999 is below online start "
            "height 5001 for table chain.trace.eth")
 
@@ -51,12 +55,29 @@ def test_backfill_call_for_a_hole_reaching_into_the_online_window_keeps_its_end(
     assert P._backfill_calls([(4500, 5200)], L) == ["pipe.backfill(4001, 5200)"]
 
 
+def test_the_chains_line_is_read_from_its_registered_trace_table(online, monkeypatch):
+    monkeypatch.setattr(P, "_chain_trace_table", REAL_CHAIN_TRACE_TABLE)
+    monkeypatch.setattr(P, "_chain_trace_table_cache", {})
+    monkeypatch.setattr(bdb, "get_chain", lambda chain: {"id": chain, "trace_tid": SOURCE},
+                        raising=False)
+    assert P._chain_online_start("eth") == (L, SOURCE)
+
+
+def test_a_chain_without_a_trace_table_in_the_registry_raises(monkeypatch):
+    monkeypatch.setattr(P, "_chain_trace_table", REAL_CHAIN_TRACE_TABLE)
+    monkeypatch.setattr(P, "_chain_trace_table_cache", {})
+    monkeypatch.setattr(bdb, "get_chain", lambda chain: {"id": chain, "trace_tid": ""},
+                        raising=False)
+    with pytest.raises(RuntimeError, match="no trace table for chain 'eth'"):
+        P._chain_online_start("eth")
+
+
 # ---------------------------------------------------------------- catch-up
 
 @pytest.fixture
 def catch_up(monkeypatch):
     """Run `_catch_up` over a target covered as given; returns the ranges it submitted."""
-    def run(covered, latest):
+    def run(covered, latest, source=SOURCE):
         submitted = []
         done = list(covered)
 
@@ -69,7 +90,7 @@ def catch_up(monkeypatch):
         monkeypatch.setattr(P, "_fetch_block_triples", lambda chain, lo, hi: _triples(lo, hi))
         monkeypatch.setattr(P, "run_blocks", run_blocks)
         monkeypatch.setattr(P, "_start_height", lambda name: 0)
-        pipe = P.Pipeline(sources=[{"table_id": SOURCE}], target=TARGET)
+        pipe = P.Pipeline(sources=[{"table_id": source}], target=TARGET)
         pipe._ready_height = lambda: latest
         try:
             pipe._catch_up("eth", [], lambda blk: None)
@@ -110,6 +131,15 @@ def test_catch_up_fills_holes_inside_the_online_window(online, catch_up):
     submitted, err = catch_up([(0, 5099)], 5600)
     assert err is None
     assert (submitted[0][0], submitted[-1][1]) == (5100, 5600)
+
+
+def test_catch_up_from_user_tables_still_starts_at_the_chains_line(online, catch_up, capsys):
+    # the target is far behind and its upstream is a user table that can be read block by
+    # block below the line: update still starts at the line and leaves the rest to a backfill
+    submitted, err = catch_up([(0, 999)], 5600, source=USER_SOURCE)
+    assert err is None
+    assert (submitted[0][0], submitted[-1][1]) == (L, 5600)
+    assert "pipe.backfill(1, 5000)" in capsys.readouterr().out
 
 
 def test_catch_up_without_an_online_start_fills_from_the_bottom(catch_up):
@@ -159,6 +189,12 @@ def test_repair_notice_is_not_repeated_every_scan(online, repair, capsys):
     assert "online start height" not in capsys.readouterr().out
     repair.scan(9000, Pacer.interval_s, Pacer.rate_for)
     assert "pipe.backfill(2001, 4000)" in capsys.readouterr().out, "still there: said again"
+
+
+def test_repair_from_user_tables_still_leaves_old_holes_alone(online, repair, monkeypatch):
+    repair.upstream_names = [USER_SOURCE]
+    repair.scan(9000, Pacer.interval_s, Pacer.rate_for)
+    assert _queued(repair) == list(range(5100, 5200))
 
 
 def test_repair_without_an_online_start_queues_every_hole(repair, capsys):

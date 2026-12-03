@@ -79,11 +79,10 @@ pipe.backfill(start=25_000_001, end=25_100_000)   # 历史回填（整段 bundle
 **`func_id` 只收已注册的 function id**——block / bundle 两条 builder 不认内联代码；
 想临时试点东西用 `DirectCallConfig`，它保留了内联那条路。
 
-**回填老数据，`start` / `end` 要落在 bundle 边界上。** 链的 trace、event 表只有最近一周左右的块能逐块读，
-更早的只能整个 bundle（1000 块）读。所以范围落到这条线（表的 `online_start_height`）以下时，
-`start` 必须是 bundle 的第一个块（1、1001、2001…），`end` 必须是 bundle 的最后一个块（1000、2000…），
-否则 `backfill` 直接报错、一个任务都不发，报错里会给出对齐后的范围。线以上的高度不受限制，
-`end` 省略（追到最新）也不受影响。
+**回填老数据会自动扩到 bundle 边界。** 链上大约一周前的块只能整个 bundle（1000 块）算，
+这条线是链的 `online_start_height`（从链的 trace 表读）。范围落到线以下时，`backfill` 把 `start`
+挪到所在 bundle 的第一个块、`end` 挪到所在 bundle 的最后一个块，并打印扩之后的范围；两头多算的块只是重算一遍。
+线以上的高度不受限制。另外，离上游最新高度不到 10 块的那个整 bundle 也改成逐块跑（这些高度 BlockDB 还没合并）。
 
 目标是 L2 块表、时间表还是 L1 普通表自动判定，bundle 换算 / 集群路由 / 抢 slot / 多表对齐都不用管。
 参数细节见 [`docs/api_reference.md`](docs/api_reference.md)，或 docstring：`help(Pipeline.backfill)`。
