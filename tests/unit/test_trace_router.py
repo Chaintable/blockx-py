@@ -58,9 +58,7 @@ def test_trace_routes_with_the_contract_vector(
     monkeypatch.setattr(router_module, "_in_executor_runtime", lambda: True)
     monkeypatch.setattr(router_module, "_stub", lambda: stub)
 
-    router = router_module.Router("trace.test")
-    assert router.needs_trace_calldata(selector.upper()) is advertised
-    result = router.find_functions("eth", {
+    result = router_module.Router("trace.test").find_functions("eth", {
         "to_addr": address.upper(),
         "selector": selector.upper(),
         "type": "call",

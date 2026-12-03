@@ -391,7 +391,7 @@ class Router:
         resp = _stub().FindFunctionsWithScores(req)
         return _ranked_function_ids(resp.scores)
 
-    def needs_trace_calldata(self, selector: Optional[str]) -> bool:
+    def _needs_trace_calldata(self, selector: Optional[str]) -> bool:
         """Return whether the router advertised calldata ranking for this selector."""
         return isinstance(selector, str) and selector.lower() in self._trace_input_selectors
 
@@ -420,7 +420,7 @@ class Router:
             "selector": selector.lower(),
             "query": json.dumps(vector),
         })
-        if self.needs_trace_calldata(selector):
+        if self._needs_trace_calldata(selector):
             calldata = feature_object.get("data")
             if _is_prefixed_hex(calldata) and calldata[:10].lower() == req.params["selector"]:
                 req.params["input"] = calldata
