@@ -163,19 +163,31 @@ def test_an_upstream_tables_own_line_does_not_count(pipe):
 
 # ---------------------------------------------------------------- what cannot simply widen
 
-def test_start_clamped_to_a_mid_bundle_start_height_moves_forward_not_back(pipe, monkeypatch,
-                                                                           capsys):
-    # widening to 1001 would be clamped straight back to 1500, so the next bundle is taken
+def test_mid_bundle_start_height_runs_the_bundle_holding_it(pipe, monkeypatch, capsys):
+    # BlockDB accepts a bundle write reaching across the start height, so the bundle holding
+    # 1500 runs whole instead of leaving 1500..2000 out
     p, ran, _, _ = pipe
     monkeypatch.setattr(P.Pipeline, "_origin_height", lambda self: 1500)
     p.backfill(0, 4000)
-    assert ran == [("bundle", 3, 4)]
-    assert "1,500 to 2,000 are left out" in capsys.readouterr().out
+    assert ran == [("bundle", 2, 4)]
+    out = capsys.readouterr().out
+    assert "to [1,001, 4,000] (+499 blocks)" in out
+    assert "1,001 to 1,499 are below the start height 1,500" in out
+
+
+def test_range_inside_the_bundle_holding_a_mid_bundle_start_height_runs(pipe, monkeypatch):
+    p, ran, _, _ = pipe
+    monkeypatch.setattr(P.Pipeline, "_origin_height", lambda self: 1500)
+    p.backfill(1500, 1900)
+    assert ran == [("bundle", 2, 2)]
 
 
 def test_nothing_left_once_widened_says_so(pipe, monkeypatch):
+    # the only bundle is not ready upstream yet and the end is automatic: nothing can run
+    _, _, _, ready = pipe
+    ready["height"] = 1900
     monkeypatch.setattr(P.Pipeline, "_origin_height", lambda self: 1500)
-    assert "nothing to backfill in [1,500, 1,900]" in _refused(pipe, 1500, 1900)
+    assert "nothing to backfill in [1,500, 1,900]" in _refused(pipe, 1500)
 
 
 def test_widened_end_beyond_what_upstream_has_ready_is_refused(pipe):

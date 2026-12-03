@@ -488,22 +488,22 @@ def _widen_to_bundles(start, end, online_start, online_table, origin, ready, hei
     the user does not have to know about bundles, and the extra blocks at the ends (999 at most on
     each side) are only computed again.
 
-    Two cases cannot simply widen:
-    - the pipeline's start height `origin` sits mid-bundle, so widening the start would only be
-      clamped back to it: the range begins one bundle later instead;
-    - the widened end lies beyond `ready`, where upstream has no data yet: an automatic end
-      (`auto_end`) stops at the last whole bundle instead, an end the user gave raises ValueError
-      (backfilling there would write the target empty and mark it processed).
-    ValueError too when nothing is left to backfill.
+    When the pipeline's start height `origin` sits mid-bundle, the start still moves to that
+    bundle's first block, below `origin`, so the bundle holding `origin` runs: BlockDB accepts a
+    bundle write that reaches across a table's start height.
+
+    The widened end can lie beyond `ready`, where upstream has no data yet: an automatic end
+    (`auto_end`) stops at the last whole bundle instead, an end the user gave raises ValueError
+    (backfilling there would write the target empty and mark it processed). ValueError too when
+    nothing is left to backfill.
     """
     lo, hi = _bundle_aligned_range(start, end, online_start)
     if (lo, hi) == (start, end):
         return start, end
     notes = []
     if lo < origin:
-        lo = bundle_height_range(_bundle_of(start))[1] + 1
-        notes.append(f"{start:,} to {lo - 1:,} are left out: they share a bundle with heights "
-                     f"below the start height {origin:,}, so that bundle cannot run")
+        notes.append(f"{lo:,} to {origin - 1:,} are below the start height {origin:,}; the "
+                     f"bundle from {lo:,} runs whole so that {origin:,} is covered")
     if hi > ready:
         if not auto_end:
             slow = ", ".join(n for n, h in heights.items() if h == ready)
