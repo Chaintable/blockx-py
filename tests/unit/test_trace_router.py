@@ -8,10 +8,22 @@ from blockx import router as router_module
 
 
 @pytest.mark.parametrize("has_vector", [True, False])
-def test_trace_routes_with_the_contract_vector(monkeypatch, has_vector):
+@pytest.mark.parametrize(("selector", "advertised", "fields", "expected_input"), [
+    ("0xa9059cbb", False, {}, None),
+    ("0xa9059cbb", False, {"data": "0xa9059cbb00000001"}, None),
+    ("0xa9059cbb", True, {"data": "0xa9059cbb00000001"}, "0xa9059cbb00000001"),
+    ("0xac9650d8", False, {"data": "0xac9650d81234"}, None),
+    ("0xac9650d8", True, {"data": "0XAC9650D81234"}, "0XAC9650D81234"),
+    ("0xac9650d8", True, {"data": "0xac9650d8"}, "0xac9650d8"),
+    ("0xac9650d8", True, {"data": "0xa9059cbb1234"}, None),
+    ("0xac9650d8", True, {"data": "0xac9650d8zz"}, None),
+    ("0xac9650d8", True, {"input": "0xac9650d81234"}, None),
+])
+def test_trace_routes_with_the_contract_vector(
+    monkeypatch, has_vector, selector, advertised, fields, expected_input,
+):
     address = "0x" + "a" * 40
     code_hash = "b" * 32
-    selector = "0xa9059cbb"
     vector = [0.25] * 384
     queries = []
     api = router_module._pb2()
@@ -35,7 +47,9 @@ def test_trace_routes_with_the_contract_vector(monkeypatch, has_vector):
         ])
 
     stub = SimpleNamespace(
-        GetRouter=lambda req: api.GetRouterResponse(id=req.router_id, type="trace"),
+        GetRouter=lambda req: api.GetRouterResponse(
+            id=req.router_id, type="trace", trace_input_selectors=[selector] if advertised else [],
+        ),
         FindFunctionsWithScores=find_with_scores,
     )
     monkeypatch.setattr(blockdb_client, "filter_rows", filter_rows)
@@ -49,11 +63,15 @@ def test_trace_routes_with_the_contract_vector(monkeypatch, has_vector):
         "selector": selector.upper(),
         "type": "call",
         "block_height": "ignored",
+        **fields,
     })
 
     assert result == (["trace.transfer"] if has_vector else [])
-    assert queries == ([{
+    expected_params = {
         "router_id": "trace.test",
         "selector": selector,
         "query": json.dumps(vector),
-    }] if has_vector else [])
+    }
+    if expected_input is not None:
+        expected_params["input"] = expected_input
+    assert queries == ([expected_params] if has_vector else [])

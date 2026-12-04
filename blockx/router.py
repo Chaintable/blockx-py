@@ -309,6 +309,7 @@ class Router:
         self.type = resp.type
         self.function_parameters = resp.function_parameters
         self.function_return_type = resp.function_return_type
+        self._trace_input_selectors = frozenset(getattr(resp, "trace_input_selectors", ()))
         # GetRouterResponse.config (bytes, field 7) is intentionally NOT consumed or
         # exposed: it is kept in the verbatim proto copy (matching router source-of-truth),
         # but it carries no client meaning here and SDK users never read or rely on it.
@@ -325,8 +326,9 @@ class Router:
             chain_id: chain name (e.g. ``"eth"``); used to read the contract feature
                 table ``contract.contract.{chain_id}`` during encoding.
             feature_object: a contract record with ``id`` and optional ``code_hash``,
-                a Trace call with ``to_addr`` and ``selector``, or an Event
-                record with ``contract_id`` and the full event ``selector``.
+                a Trace call with ``to_addr``, ``selector`` and optional calldata in
+                ``data``, or an Event record with ``contract_id`` and the full event
+                ``selector``.
 
         Returns:
             The first three eligible IDs in rank order, plus later hits scoring within
@@ -389,6 +391,10 @@ class Router:
         resp = _stub().FindFunctionsWithScores(req)
         return _ranked_function_ids(resp.scores)
 
+    def _needs_trace_calldata(self, selector: Optional[str]) -> bool:
+        """Return whether the router advertised calldata ranking for this selector."""
+        return isinstance(selector, str) and selector.lower() in self._trace_input_selectors
+
     def find_trace_functions(self, chain_id: str, feature_object: dict) -> list[str]:
         """Find functions for a Trace call using its target contract and selector."""
         _require_executor_runtime()
@@ -414,6 +420,10 @@ class Router:
             "selector": selector.lower(),
             "query": json.dumps(vector),
         })
+        if self._needs_trace_calldata(selector):
+            calldata = feature_object.get("data")
+            if _is_prefixed_hex(calldata) and calldata[:10].lower() == req.params["selector"]:
+                req.params["input"] = calldata
         resp = _stub().FindFunctionsWithScores(req)
         return _ranked_function_ids(resp.scores)
 
