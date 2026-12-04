@@ -73,6 +73,22 @@ def _normalize_condition(condition):
     return {"column": column, "policy": _normalize_policy(policy)}
 
 
+DIRECT = "direct"
+IF_CHANGED = "if_changed"
+VERIFY_ONLY = "verify_only"
+_WRITE_MODES = (DIRECT, IF_CHANGED, VERIFY_ONLY)
+
+
+def _normalize_mode(mode) -> str:
+    """None / "" -> "direct"; anything outside the three modes raises."""
+    if mode is None or mode == "":
+        return DIRECT
+    if mode not in _WRITE_MODES:
+        raise ValueError(
+            f"mode must be one of {', '.join(_WRITE_MODES)} (or None for direct), got {mode!r}")
+    return mode
+
+
 class BlockTableWriteHandler:
     """Maps to a task's resultHandler.type = "BlockTableWriteHandler".
 
@@ -81,22 +97,34 @@ class BlockTableWriteHandler:
     internal/worker/app/app.go newPluginRegistry): the block cluster writes one block, the bundle
     cluster writes a whole bundle.
 
-    wire: {"target": str}
+    wire: {"target": str, "mode"?: str, "debug"?: true}
 
     **It carries no block or bundle of its own.** The writer reads the anchor off the same task's
     call config -- `BlockCallConfig.blockId` or `BundleCallConfig.bundleId` -- so the two cannot
     disagree, and which cluster the task belongs on is decided once, by the call config. Pairing
     it with a `DirectCallConfig` leaves no anchor to read and is rejected before the task is sent.
+
+    mode (bundle tasks only):
+      - "direct" (default, None): write the bundle as is.
+      - "if_changed": compare with what the target table holds for the bundle and write only when
+        it differs; the handler result carries `is_matched`.
+      - "verify_only": compare and never write; the handler result carries `is_matched`.
+    "direct" is left off the wire, so a default handler sends exactly what it always did. The
+    block cluster ignores the mode, which would turn verify_only into a real write, so any other
+    mode paired with a `BlockCallConfig` is rejected before the task is sent.
     """
 
-    def __init__(self, target=None, debug=None):
+    def __init__(self, target=None, debug=None, mode=None):
         self.target = getattr(target, "name", target) if target else ""
         self.debug = _env_debug() if debug is None else bool(debug)
+        self.mode = _normalize_mode(mode)
 
     def to_dict(self) -> dict:
         if not self.target:
             raise ValueError("BlockTableWriteHandler needs a target table")
         d = {"target": self.target}
+        if self.mode != DIRECT:
+            d["mode"] = self.mode
         if self.debug:
             d["debug"] = True
         return d

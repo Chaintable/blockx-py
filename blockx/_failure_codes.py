@@ -49,6 +49,10 @@ _MEANINGS = {
         "chain.block has no row for these heights, so there is no block id to submit them with "
         "(nothing was run). Usually chain.block has a hole there or has not caught up yet; rerun "
         "these heights once it has them.",
+    "WRITE_MODE_UNSUPPORTED":
+        "the worker does not support write modes yet: it ignored mode and wrote the bundle as a "
+        "direct write, so nothing was compared. Use the default mode until the bundle cluster "
+        "supports write modes.",
     "BUILDER_INVALID_CONFIG":
         "the sources were rejected as configured; check each source's table_id, func_id and "
         "args.",
