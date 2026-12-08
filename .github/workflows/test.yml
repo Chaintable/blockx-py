@@ -26,22 +26,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Create read-only dependency token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        id: dependency-token
-        with:
-          client-id: ${{ vars.APP_CLIENT_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: Chaintable
-          repositories: blockdb-py
-          permission-contents: read
-
       # blockdb-py from main: the Pipeline tests import it, and both SDKs ship together.
       - name: Install
-        env:
-          GIT_CONFIG_COUNT: '1'
-          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ steps.dependency-token.outputs.token }}@github.com/Chaintable/blockdb-py.git.insteadOf
-          GIT_CONFIG_VALUE_0: https://github.com/Chaintable/blockdb-py.git
         run: pip install -e . pytest "blockdb-py @ git+https://github.com/Chaintable/blockdb-py.git@main"
 
       - name: Run unit tests
