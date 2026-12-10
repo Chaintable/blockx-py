@@ -1,56 +1,22 @@
-"""Function — the Function service is not ready yet, so for now the code is inlined into the
-task and shipped along for execution.
+"""function — synchronous calls into a registered function (sync-invoker).
 
-**The block and bundle call configs take a registered `func_id` only** -- their builders do not
-accept inline code. `DirectCallConfig` still does, which is where a Function goes:
+    from blockx import function
+    function.call("space.name", 1, 2, 3)
 
-    fn = Function(source_code='''
-def _(record, code_hash):
-    ...
-''')
-    DirectCallConfig(func_id=fn, args_list=[[record, code_hash]])
-
-Once the function service exists, mode='remote' will be added:
-    Function(name='trace_to_contract', mode='remote') -- functionId assigned by the service.
+Every way of running a function names it by its registered id: nothing in the SDK ships source
+code to the server, which refuses inline code outside its dedicated function-testing deployment.
 """
 
 import json
 import os
 import time
-from typing import Any, Optional
+from typing import Any
 
 # Default timeout (seconds) for a plain call; the gRPC RPC deadline leaves a little more
 # buffer than the business deadline. Note: the blockx sync-invoker currently caps the
 # business deadline at 5s, so keep the default at or below that.
 _DEFAULT_TIMEOUT = 5.0
 _RPC_TIMEOUT_BUFFER = 5.0
-
-
-class Function:
-    def __init__(self,
-                 source_code: Optional[str] = None,
-                 function_id: str = "",
-                 name: str = "",
-                 mode: str = "inline"):
-        # mode only allows inline for now; other values raise NotImplementedError as a hint
-        # that this is where future modes plug in
-        if mode not in ("inline",):
-            raise NotImplementedError(
-                f"blockx.Function mode={mode!r} not implemented; only 'inline' supported in v1.0"
-            )
-        if not source_code and not function_id:
-            raise ValueError("Function needs source_code (inline mode) or function_id (remote mode)")
-        self.source_code = source_code or ""
-        self.function_id = function_id or ""
-        self.name = name
-        self.mode = mode
-
-    def to_trigger_dict(self) -> dict:
-        """Render the combined functionId / code fields of a triggerSources[i] entry."""
-        d = {"functionId": self.function_id}
-        if self.source_code:
-            d["code"] = {"sourceCode": self.source_code}
-        return d
 
 
 # ===========================================================================
@@ -160,7 +126,7 @@ def call(function_id: str, *args, timeout: float = _DEFAULT_TIMEOUT) -> Any:
     if _in_executor_runtime():
         return _executor_subcall(function_id, args)
 
-    import grpc  # noqa: F401  # deferred to call time so importing Function stays cheap
+    import grpc  # noqa: F401  # deferred to call time so importing blockx stays cheap
     from blockx._grpc_client.blockx import sync_invoker
 
     args_json = _encode_args(args)
