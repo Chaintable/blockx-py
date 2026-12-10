@@ -71,11 +71,11 @@ def test_bundle_call_config_payload():
 
 
 def test_direct_call_config_keeps_the_server_payload_keys():
-    """The type was renamed; the payload keys were not (function / code / callList)."""
+    """The type was renamed; the payload keys were not (function / callList). The server's
+    optional `code` key is never sent, not even as an empty placeholder."""
     c = DirectCallConfig(func_id="demo.add", args_list=[[1, 2], [3, 4]])
     assert wire(c) == {
         "function": "demo.add",
-        "code": {"sourceCode": ""},
         "callList": [[1, 2], [3, 4]],
     }
 
@@ -155,14 +155,43 @@ def test_scan_sources_need_a_table_id():
         BlockCallConfig(block_id="0x1", sources=[{"func_id": "f"}]).to_dict()
 
 
-def test_direct_call_config_still_takes_a_callable():
-    """Inline code is still accepted by DirectCallConfig, the one for trying things out."""
+def test_direct_call_config_rejects_a_callable():
+    """The server refuses inline code on DirectCallConfig too, so it is turned away before
+    submitting, with the reason, instead of coming back as INVALID_ARGUMENT."""
     def _(a, b):
         return a + b
 
-    got = wire(DirectCallConfig(func_id=_, args_list=[[1, 2]]))
-    assert got["function"] == ""
-    assert "def _(a, b):" in got["code"]["sourceCode"]
+    c = DirectCallConfig(func_id=_, args_list=[[1, 2]])
+    with pytest.raises(TypeError, match="registered.*Inline code is not accepted"):
+        c.to_dict()
+
+
+def test_submitting_a_callable_fails_before_any_rpc(monkeypatch):
+    import blockx._task as task_mod
+
+    def no_rpc(*args, **kwargs):
+        raise AssertionError("a task carrying inline code reached the network")
+
+    monkeypatch.setattr(task_mod._client, "submit_and_wait", no_rpc)
+    task = task_mod.TaskBuilder.build(
+        DirectCallConfig(func_id=lambda x: x, args_list=[[1]]), ReturnValueHandler())
+    with pytest.raises(TypeError, match="registered"):
+        task.submit(timeout=5)
+
+
+def test_direct_call_config_needs_a_func_id():
+    with pytest.raises(ValueError, match="func_id"):
+        DirectCallConfig(args_list=[[1]]).to_dict()
+
+
+def test_no_inline_function_object_is_exported():
+    """`Function` only existed to carry source code into DirectCallConfig."""
+    import blockx
+    import blockx.function
+
+    assert "Function" not in blockx.__all__
+    assert not hasattr(blockx, "Function")
+    assert not hasattr(blockx.function, "Function")
 
 
 # ---------------------------------------------------------------- handlers carry no anchor

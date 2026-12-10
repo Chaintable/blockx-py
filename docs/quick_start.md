@@ -123,22 +123,19 @@ for event in Subscribe(tables=trace).listen():          # 每个高度一次
 
 ---
 
-## 示例 4：先试一下函数（不注册、不读链上数据）
+## 示例 4：直接给参数批量调用（不读链上数据）
 
-`DirectCallConfig` 收内联函数和现成的参数，结果直接拿回来，不写表：
+`DirectCallConfig` 拿已注册的函数和现成的参数，结果直接拿回来，不写表：
 
 ```python
 from blockx import DirectCallConfig, ReturnValueHandler, TaskBuilder
 
-def add(a, b):
-    return {"sum": a + b}
-
-task = TaskBuilder.build(DirectCallConfig(func_id=add, args_list=[[1, 2], [3, 4]]),
+task = TaskBuilder.build(DirectCallConfig(func_id="space.add", args_list=[[1, 2], [3, 4]]),
                          ReturnValueHandler())
 print(task.submit().handler_result)
 ```
 
-内联函数的函数体不能引用模块级的名字，用到的模块要在函数体内 import。
+`func_id` 只收已注册的 function id，不收内联函数。
 
 ---
 

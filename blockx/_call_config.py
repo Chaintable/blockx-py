@@ -15,20 +15,16 @@ A `sources` entry:
         "operator":  Operator | dict,    # optional filter / dedup plan from blockdb.operator
     }
 
-**The scan configs take a registered `func_id` only** -- inline source code is not accepted by
-the worker's block/bundle builders. `DirectCallConfig` still takes a callable or source text,
-which is what makes it the one to reach for when trying something out.
+**Every config takes a registered `func_id` only.** The server refuses inline source code
+everywhere outside its dedicated function-testing deployment, so a callable is turned away here,
+with that reason, before the task is sent.
 
 The anchor lives here and nowhere else: a write handler reads the block id / bundle id off the
 task's call config rather than carrying its own copy, so the two can no longer disagree.
 """
 
 import datetime as _dt
-import inspect
 import json
-import textwrap
-
-from blockx.function import Function
 
 
 class _Row(str):
@@ -89,37 +85,26 @@ def _json_dumps(d) -> bytes:
     return json.dumps(d, ensure_ascii=False, default=_json_default).encode("utf-8")
 
 
-def _callable_to_source(func) -> str:
-    """Take a Python callable's source and append an `_ = <name>` alias line.
+def _registered_func_id(func_id, what: str) -> str:
+    """The registered function id every call config names its function by.
 
-    The server treats the function named `_` as the entry point (see the sample task in
-    docs/blockx-grpc-tutorial.md), so whatever the original function is called, an alias is
-    added pointing at it; a function already named `_` is left alone.
+    Inline code is not accepted anywhere: the server only runs it on a dedicated
+    function-testing deployment and refuses a task carrying source code, so a callable is
+    turned away here, before anything is sent, with the reason attached.
     """
-    src = inspect.getsource(func)
-    src = textwrap.dedent(src)
-    name = getattr(func, "__name__", "")
-    if name and name != "_":
-        src = src.rstrip() + f"\n\n_ = {name}\n"
-    return src
+    if callable(func_id):
+        raise TypeError(
+            f"func_id takes a **registered** function id (a string such as 'space.name'); {what} "
+            f"got {type(func_id).__name__}. Inline code is not accepted -- publish the function "
+            "on the platform first and pass its id.")
+    if not func_id:
+        raise ValueError(f"{what} needs a func_id (a registered function id such as 'space.name')")
+    return str(func_id)
 
 
 def _resolve_func_id(source: dict) -> str:
-    """A source's registered function id.
-
-    Inline code is deliberately not accepted here: the worker's block and bundle scan builders
-    take a registered id and nothing else, and a task carrying source code is rejected before any
-    call runs. `DirectCallConfig` is the one that still takes a callable or source text.
-    """
-    func_id = source.get("func_id")
-    if isinstance(func_id, Function) or callable(func_id):
-        raise TypeError(
-            "func_id takes a **registered** function id (a string); this source got "
-            f"{type(func_id).__name__}. The block and bundle builders do not accept inline code -- "
-            "publish the function first, or use DirectCallConfig, which does.")
-    if not func_id:
-        raise ValueError("every source needs a func_id (a registered function id)")
-    return str(func_id)
+    """A source's registered function id."""
+    return _registered_func_id(source.get("func_id"), "this source")
 
 
 def _source_to_dict(source: dict) -> dict:
@@ -233,14 +218,14 @@ class BundleCallConfigTemplate:
 
 
 class DirectCallConfig:
-    """Call one function over argument lists, with no chain data involved.
+    """Call one registered function over argument lists, with no chain data involved.
 
-    Each entry of `args_list` is one call's positional arguments. `func_id` takes a registered id,
-    and **unlike the scan configs also a callable or source text** -- the worker's direct builder
-    keeps its inline path, which is what makes this the one for trying something out.
+    Each entry of `args_list` is one call's positional arguments; `func_id` is a registered
+    function id, the same as in the scan configs.
 
-    wire: type `DirectCallConfig`, config `{"function": str, "code"?: {...}, "callList": [[...]]}`
-    (the payload keys are the server's existing ones; only the type name was renamed.)
+    wire: type `DirectCallConfig`, config `{"function": str, "callList": [[...]]}`
+    (the payload keys are the server's existing ones; only the type name was renamed. The
+    server's optional `code` key is never sent.)
     """
 
     def __init__(self, func_id=None, args_list=None):
@@ -248,19 +233,8 @@ class DirectCallConfig:
         self.args_list = list(args_list or [])
 
     def to_dict(self) -> dict:
-        function_id, code = "", {"sourceCode": ""}
-        f = self.func_id
-        if isinstance(f, Function):
-            resolved = f.to_trigger_dict()
-            function_id = resolved.get("functionId", "")
-            code = resolved.get("code") or code
-        elif callable(f):
-            code = {"sourceCode": _callable_to_source(f)}
-        elif f:
-            function_id = str(f)
         return {
-            "function": function_id,
-            "code": code,
+            "function": _registered_func_id(self.func_id, "DirectCallConfig"),
             "callList": [list(args) for args in self.args_list],
         }
 

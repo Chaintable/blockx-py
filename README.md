@@ -12,7 +12,7 @@ ChainTable blockX Python SDK —— 任务层。
     `TimeTableWriteHandler`（写时间表）/ `ReturnValueHandler`（不落库）。
     **都只填 `target=`**——写哪个块 / 哪个 bundle 由同一个 task 的 CallConfig 决定，
     handler 不再自带一份，两边也就不可能对不上
-  - 其它：`TaskBuilder` / `Task` / `TaskResult` / `Function` / `function.call`（子调用）/
+  - 其它：`TaskBuilder` / `Task` / `TaskResult` / `function.call`（子调用）/
     `backfill_block_bundles` / `BackfillSummary` / `bundle_height_range`
 - `blockx/_grpc_client/` —— 内部 gRPC 客户端（Coordinator + Worker），用户一般不直接 import
 
@@ -76,8 +76,7 @@ pipe.backfill(start=25_000_001, end=25_100_000)   # 历史回填（整段 bundle
 ```
 
 `sources` 的条目跟 CallConfig 的完全同形，所以两层读起来是一套东西。
-**`func_id` 只收已注册的 function id**——block / bundle 两条 builder 不认内联代码；
-想临时试点东西用 `DirectCallConfig`，它保留了内联那条路。
+**`func_id` 只收已注册的 function id**，所有 CallConfig 都一样，不收内联代码。
 
 **回填老数据会自动扩到 bundle 边界。** 链上大约一周前的块只能整个 bundle（1000 块）算，
 这条线是链的 `online_start_height`（从链的 trace 表读）。范围落到线以下时，`backfill` 把 `start`
@@ -197,11 +196,9 @@ def price_at(block):
 
 ## 已知约束 / 注意事项
 
-- **内联代码只有 `DirectCallConfig` 收**：`Pipeline` / `BlockCallConfig` / `BundleCallConfig` 的 `func_id`
-  只认已注册的 function id。`DirectCallConfig(func_id=<callable 或 Function(source_code=...)>)` 会用
-  `inspect.getsource` 抓函数体并自动加 `_ = <name>` 别名给 worker（worker 入口约定为 `_`）。函数体内
-  **不能引用模块全局名**，常量/辅助变量请直接内联，用到的模块要在函数体内重新 `import`。
-  `Function(mode='remote')` 暂不可用。
+- **不收内联代码**：`Pipeline` 和三种 CallConfig 的 `func_id` 都只认已注册的 function id，传函数对象
+  当场 `TypeError`。服务端正式集群拒绝执行请求里带的源码，测试运行函数代码请走平台的函数调试页面。
+  `Function` 类已删除。
 - **函数只管算，不管写**：返回 `dict` / `list[dict]`（`None` = 丢弃该行），由 ResultHandler 统一落库，别在函数里自己写表。
 - **数据列类型还原**：worker 当前把 `FLOAT` 等数值列以 `str` 传给函数，做比较 / 算术前需自行 `float()`。
 - **两套集群，由 CallConfig 单独决定**：`BlockCallConfig` / `DirectCallConfig` 走 block 集群，
