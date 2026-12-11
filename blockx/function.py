@@ -8,6 +8,7 @@ code to the server, which refuses inline code outside its dedicated function-tes
 """
 
 import json
+import math
 import os
 import time
 from typing import Any
@@ -45,12 +46,17 @@ class FunctionInvokeError(Exception):
     """
 
     def __init__(self, code: str, message: str, retryable: bool = False,
-                 call_id: str = "", origin: str = ""):
+                 call_id: str = "", origin: str = "", *, index=None, function_id: str = ""):
         self.code = code
         self.message = message
         self.retryable = retryable
         self.call_id = call_id
         self.origin = origin
+        self.index = index
+        self.function_id = function_id
+        if index is not None:
+            target = f" ({function_id})" if function_id else ""
+            message = f"call_many[{index}]{target}: {message}"
         suffix = f" (call_id={call_id})" if call_id else ""
         super().__init__(f"[{code}] {message}{suffix}")
 
@@ -152,3 +158,91 @@ def call(function_id: str, *args, timeout: float = _DEFAULT_TIMEOUT) -> Any:
             origin=sync_invoker.failure_origin_name(resp.failure.origin),
         )
     return _decode_result(resp.result_json)
+
+
+def call_many(calls, *, timeout=None, raise_on_error: bool = True) -> list:
+    """Run registered functions concurrently and return results in input order.
+
+    Each item is a (function_id, *args) tuple or list. timeout is a shared
+    deadline in seconds. With raise_on_error=False, failed slots contain
+    FunctionInvokeError instances.
+    """
+    if _in_executor_runtime():
+        from blockx_runtime.restricted import _subcall_call_many
+
+        return _subcall_call_many(calls, timeout=timeout, raise_on_error=raise_on_error)
+
+    if not isinstance(raise_on_error, bool):
+        raise TypeError("raise_on_error must be a bool")
+    if timeout is not None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise TypeError("timeout must be a positive number or None")
+        if not 0 < timeout <= (2**63 - 1) // 1000 or not math.isfinite(timeout):
+            raise ValueError("timeout must be a positive finite number")
+        deadline_ms = min(_deadline_ms(timeout), 2**63 - 1)
+    else:
+        deadline_ms = 0
+    if isinstance(calls, (str, bytes, bytearray, dict)):
+        raise TypeError("calls must be an iterable of (function_id, *args) tuples")
+
+    encoded = []
+    for index, entry in enumerate(calls):
+        if not isinstance(entry, (list, tuple)):
+            raise TypeError(f"call_many[{index}] must be a (function_id, *args) tuple or list")
+        if not entry or not isinstance(entry[0], str) or not entry[0].strip():
+            raise ValueError(f"call_many[{index}] must start with a non-empty function_id string")
+        if index == 256:
+            raise ValueError("call_many batch size exceeds 256")
+        encoded.append((entry[0], _encode_args(entry[1:])))
+    if not encoded:
+        return []
+
+    import grpc
+    from blockx._grpc_client.blockx import sync_invoker
+
+    try:
+        resp = sync_invoker.invoke_many(encoded, deadline_ms, raise_on_error, _rpc_timeout(timeout))
+    except grpc.RpcError as exc:
+        code = exc.code()
+        origin = {
+            grpc.StatusCode.INVALID_ARGUMENT: "USER",
+            grpc.StatusCode.RESOURCE_EXHAUSTED: "CAPACITY",
+            grpc.StatusCode.UNAVAILABLE: "SYSTEM",
+            grpc.StatusCode.INTERNAL: "SYSTEM",
+            grpc.StatusCode.UNIMPLEMENTED: "SYSTEM",
+        }.get(code, "UNKNOWN")
+        raise FunctionInvokeError(
+            code=code.name if code is not None else "RPC_ERROR",
+            message=exc.details() or str(exc),
+            retryable=_status_retryable(code),
+            call_id=sync_invoker.call_id_from_rpc_error(exc),
+            origin=origin,
+        ) from exc
+
+    if len(resp.items) != len(encoded) or any(item.index != i for i, item in enumerate(resp.items)):
+        raise FunctionInvokeError("CALL_FAILED", "invalid multicall response", origin="SYSTEM")
+
+    results = []
+    for item in resp.items:
+        if item.success:
+            results.append(_decode_result(item.result_json))
+        else:
+            failure = item.failure
+            results.append(FunctionInvokeError(
+                code=sync_invoker.failure_code_name(failure.code).split("FAILURE_CODE_")[-1],
+                message=failure.message,
+                retryable=failure.retryable,
+                call_id=item.call_id,
+                origin=sync_invoker.failure_origin_name(failure.origin).split("FAILURE_ORIGIN_")[-1] or "UNKNOWN",
+                index=item.index,
+                function_id=item.function_id,
+            ))
+    if raise_on_error:
+        if 0 <= resp.first_error_index < len(results):
+            exc = results[resp.first_error_index]
+            if isinstance(exc, FunctionInvokeError):
+                raise exc
+        for result in results:
+            if isinstance(result, FunctionInvokeError):
+                raise result
+    return results

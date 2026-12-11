@@ -106,6 +106,9 @@ def _retry_backoff(attempt: int) -> float:
 
 class _RetryInterceptor(grpc.UnaryUnaryClientInterceptor):
     def intercept_unary_unary(self, continuation, client_call_details, request):
+        # A transport failure can follow partial execution of an entire batch.
+        if client_call_details.method == "/syncinvoker.v1.SyncInvokerService/InvokeMany":
+            return continuation(client_call_details, request)
         response = None
         for attempt in range(_RETRY_MAX_ATTEMPTS):
             response = continuation(client_call_details, request)

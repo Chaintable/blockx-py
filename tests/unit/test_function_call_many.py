@@ -1,0 +1,75 @@
+import os
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
+import grpc
+
+from blockx import function
+from blockx._grpc_client.blockx import sync_invoker
+
+pb = sync_invoker.sync_invoker_pb2
+rpc = sync_invoker.sync_invoker_pb2_grpc
+
+
+class BatchService(rpc.SyncInvokerServiceServicer):
+    def __init__(self):
+        self.requests = []
+
+    def InvokeMany(self, request, context):
+        self.requests.append(request)
+        first, second = request.calls
+        if first.function_id == "transport_failed":
+            context.abort(grpc.StatusCode.UNAVAILABLE, "connection lost")
+        return pb.InvokeManyResponse(first_error_index=1, items=[
+            pb.InvokeManyItem(index=0, function_id=first.function_id, success=True, result_json=b"42"),
+            pb.InvokeManyItem(
+                index=1,
+                function_id=second.function_id,
+                call_id="test-2",
+                failure=pb.Failure(
+                    code=pb.FAILURE_CODE_CALL_FAILED,
+                    origin=pb.FAILURE_ORIGIN_USER,
+                    message="bad arguments",
+                ),
+            ),
+        ])
+
+
+class TestFunctionCallMany(unittest.TestCase):
+    def test_sdk_uses_one_batch_and_preserves_failures(self):
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor() as pool:
+            sock = os.path.join(tmp, "proxy.sock")
+            service = BatchService()
+            server = grpc.server(pool)
+            rpc.add_SyncInvokerServiceServicer_to_server(service, server)
+            server.add_insecure_port(f"unix:{sock}")
+            server.start()
+            try:
+                with patch.dict(os.environ, {"PROXY_SOCKET_PATH": sock, "BLOCKX_EXECUTOR_RUNTIME": "0"}):
+                    self.assertEqual(function.call_many([]), [])
+                    calls = [("space.first", 2**100), ("space.second",)]
+                    value, failure = function.call_many(calls, timeout=2, raise_on_error=False)
+                    self.assertEqual(value, 42)
+                    self.assertEqual(failure.origin, "USER")
+                    self.assertEqual(failure.index, 1)
+                    self.assertEqual(failure.function_id, "space.second")
+                    self.assertEqual(failure.call_id, "test-2")
+                    with self.assertRaisesRegex(function.FunctionInvokeError, r"call_many\[1\]"):
+                        function.call_many(calls)
+                    with self.assertRaises(function.FunctionInvokeError):
+                        function.call_many([("transport_failed",), ("unused",)])
+            finally:
+                server.stop(0).wait()
+
+        self.assertEqual(len(service.requests), 3)
+        first_request, second_request, _ = service.requests
+        self.assertEqual(first_request.calls[0].args_json, b"[1267650600228229401496703205376]")
+        self.assertGreater(first_request.deadline_unix_ms, 0)
+        self.assertFalse(first_request.fail_fast)
+        self.assertTrue(second_request.fail_fast)
+
+
+if __name__ == "__main__":
+    unittest.main()

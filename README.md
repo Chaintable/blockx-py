@@ -12,7 +12,7 @@ ChainTable blockX Python SDK —— 任务层。
     `TimeTableWriteHandler`（写时间表）/ `ReturnValueHandler`（不落库）。
     **都只填 `target=`**——写哪个块 / 哪个 bundle 由同一个 task 的 CallConfig 决定，
     handler 不再自带一份，两边也就不可能对不上
-  - 其它：`TaskBuilder` / `Task` / `TaskResult` / `function.call`（子调用）/
+  - 其它：`TaskBuilder` / `Task` / `TaskResult` / `function.call` / `function.call_many`（同步函数调用）/
     `backfill_block_bundles` / `BackfillSummary` / `bundle_height_range`
 - `blockx/_grpc_client/` —— 内部 gRPC 客户端（Coordinator + Worker），用户一般不直接 import
 
@@ -50,7 +50,23 @@ export PROXY_SOCKET_PATH=/tmp/chaintable-proxy.sock
 | `BLOCKDB_CLIENT_MODE=mock` | 离线 mock（也可运行时 `from blockx._grpc_client import mode; mode.set_mock(True)`） |
 | `BLOCKDB_DEBUG=1` | 调试模式：不落库，只把「会写什么」打进调试日志（与 blockdb-py 共用） |
 | `INSTANCE_ID` | notebook 实例 id，SDK 每次 RPC 透传给 blockx（`x-instance-id`），排查日志时按它捞 |
-| `BLOCKX_GRPC_MAX_RETRY` | 遇到 `UNAVAILABLE` 时单次 RPC 最多尝试几次（默认 3）。对所有非流式 RPC 生效，包括 `ReserveWorkerSlot` / `SubmitTask` |
+| `BLOCKX_GRPC_MAX_RETRY` | 遇到 `UNAVAILABLE` 时单次 RPC 最多尝试几次（默认 3）。适用于常规非流式 RPC，包括 `ReserveWorkerSlot` / `SubmitTask`。 `InvokeMany` 遇到传输错误时直接返回，避免重放已经执行的项 |
+
+## 并行调用已注册函数
+
+```python
+from blockx import function
+
+first, second = function.call_many([
+    ("space.fn1", a, b),
+    ("space.fn2", c),
+], timeout=5)
+```
+
+每批最多 256 项，共享一个以秒为单位的超时时间，按输入顺序返回。
+默认遇到首个失败就抛出 `FunctionInvokeError`，其中包含 `index`、`function_id` 和 `origin`。
+设置 `raise_on_error=False` 时，失败位置返回该错误对象，其余位置保留结果。
+Notebook 通过 proxy 的 `InvokeMany` RPC 调用，在 BlockX Function 内则由 Executor bridge 提交。
 
 ## 快速上手
 
@@ -223,7 +239,7 @@ def price_at(block):
 - `coordinator.proto` —— `coordinator.v1.CoordinatorService.ReserveWorkerSlot`，block 集群
 - `bundle_worker.proto` / `bundle_coordinator.proto` —— bundle 集群的同一套接口
   （`bundleworker.v1` / `bundlecoordinator.v1`，复用 worker.v1 的消息）
-- `sync_invoker.proto` —— `function.call` 子调用
+- `sync_invoker.proto` —— `function.call` 和 `function.call_many` 同步函数调用
 
 `make proto` 用 `grpcio-tools` 重新生成 `_generated/*_pb2*.py`。
 
