@@ -8,7 +8,8 @@ nothing added; the code and message are always kept as they were.
 
 Sources: blockx internal/plugin/callbuilder/types/errors.go (BUILDER_* / BUNDLE_HASH_* / TIMED_OUT
 / CANCELLED), internal/worker/adapters/orchestrator_phases.go (PLUGIN_FAILED ...),
-internal/worker/core/types.go (WORKER_SHUTDOWN) and the CALL_FAILED of the dispatcher.
+internal/worker/core/types.go (WORKER_SHUTDOWN), the CALL_FAILED of the dispatcher and the
+comparison messages of internal/plugin/event/blocktablewrite/bundle (PLUGIN_FAILED).
 """
 
 import re
@@ -49,6 +50,10 @@ _MEANINGS = {
         "chain.block has no row for these heights, so there is no block id to submit them with "
         "(nothing was run). Usually chain.block has a hole there or has not caught up yet; rerun "
         "these heights once it has them.",
+    "WRITE_MODE_UNSUPPORTED":
+        "the worker does not support write modes yet: it ignored mode and wrote the bundle as a "
+        "direct write, so nothing was compared. Use the default mode until the bundle cluster "
+        "supports write modes.",
     "BUILDER_INVALID_CONFIG":
         "the sources were rejected as configured; check each source's table_id, func_id and "
         "args.",
@@ -74,15 +79,42 @@ _CALL_FAILED_BY_MESSAGE = (
      "recovers."),
 )
 
+# The comparing write modes (if_changed / verify_only) report every failure of their own as
+# PLUGIN_FAILED, whose plain meaning ("the rows do not fit the target table") points the wrong
+# way for them; the worker's message is the only thing that tells them apart.
+_PLUGIN_FAILED_BY_MESSAGE = (
+    (re.compile(r"cannot compare", re.IGNORECASE),
+     "this table cannot be compared, so nothing was written: if_changed / verify_only only work "
+     "on an event or state table with a block_timestamp column and an id type the comparison "
+     "supports (the message names what is missing). A rerun will not help; use the default mode "
+     "for this table."),
+    (re.compile(r"hash bundle \d+ rows|bundle digest row \d+", re.IGNORECASE),
+     "hashing this bundle's rows for the comparison failed, so nothing was written. Usually a row "
+     "your function returned cannot be compared: it has no block_id to place it by, its block is "
+     "not in chain.block for this bundle, or one of its values cannot be hashed exactly. The "
+     "message names the row and the reason."),
+    (re.compile(r"get bundle digest|read blocks \d+\.\.\d+ of chain\.block", re.IGNORECASE),
+     "reading what BlockDB holds for this bundle (its stored digest, or the chain.block rows used "
+     "to fill in block columns) failed, so nothing was compared or written. " + _RERUN
+     + " If it keeps failing, the message says why."),
+)
+
+_BY_MESSAGE = {
+    "CALL_FAILED": _CALL_FAILED_BY_MESSAGE,
+    "PLUGIN_FAILED": _PLUGIN_FAILED_BY_MESSAGE,
+}
+
 
 def meaning(code, message="") -> str:
     """The plain-words meaning of a failure code, or "" for one we have nothing to say about.
 
-    `message` (the failure message) refines CALL_FAILED: a node RPC failing on the server side, or
-    a block the node says is not canonical, gets its own explanation instead of "fix the function".
+    `message` (the failure message) refines two codes. CALL_FAILED: a node RPC failing on the
+    server side, or a block the node says is not canonical, gets its own explanation instead of
+    "fix the function". PLUGIN_FAILED: the failures of the comparing write modes get theirs
+    instead of "the rows do not fit the target table".
     """
-    if code == "CALL_FAILED" and message:
-        for pattern, text in _CALL_FAILED_BY_MESSAGE:
+    if message:
+        for pattern, text in _BY_MESSAGE.get(code, ()):
             if pattern.search(str(message)):
                 return text
     return _MEANINGS.get(code or "", "")

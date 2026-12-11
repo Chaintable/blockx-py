@@ -30,14 +30,16 @@ def test_summary_lines_skip_unknown_codes_and_repeat_none():
 # ---------------------------------------------------------------- bundle backfill
 
 class _Result:
-    def __init__(self, success, code=""):
-        self.task_result = type("TR", (), {"success": success, "failure_code": code})()
+    def __init__(self, success, code="", message=""):
+        self.task_result = type("TR", (), {"success": success, "failure_code": code,
+                                           "failure_message": message})()
         self.handler_result = {"written_rows": 3} if success else None
 
 
 @pytest.fixture
 def codes(monkeypatch):
-    """codes[bundle_id] is the failure code that bundle comes back with (absent = success)."""
+    """codes[bundle_id] is the failure code that bundle comes back with, or (code, message)
+    (absent = success)."""
     codes = {}
 
     class _Task:
@@ -45,8 +47,9 @@ def codes(monkeypatch):
             self.bundle_id = bundle_id
 
         async def submit_async(self, timeout=None, gate=None):
-            code = codes.get(self.bundle_id)
-            return _Result(code is None, code or "")
+            failure = codes.get(self.bundle_id)
+            code, message = failure if isinstance(failure, tuple) else (failure, "")
+            return _Result(code is None, code or "", message)
 
     monkeypatch.setattr(B.TaskBuilder, "build",
                         staticmethod(lambda call_config=None, handler=None: _Task(call_config.n)))
@@ -89,6 +92,28 @@ def test_first_bundle_abort_says_what_the_code_means(codes):
 
     assert ("the first bundle (100) failed: BUNDLE_HASH_NOT_READY (the source table has not "
             "finished this bundle yet. Rerun later.)") in str(info.value)
+
+
+def test_live_output_explains_by_message_once_per_explanation(codes, capsys):
+    """One code can mean different things: each distinct explanation is printed once."""
+    codes.update({100: ("PLUGIN_FAILED", "column x not found"),
+                  101: ("PLUGIN_FAILED", "mode verify_only cannot compare demo.out"),
+                  102: ("PLUGIN_FAILED", "mode verify_only cannot compare demo.out")})
+
+    B.run_bundle_ids(range(100, 103), _Cfg(), _Handler(), retry=0)
+
+    out = capsys.readouterr().out
+    assert out.count("PLUGIN_FAILED: writing your function's output") == 1
+    assert out.count("PLUGIN_FAILED: this table cannot be compared") == 1
+
+
+def test_first_bundle_abort_explains_by_message(codes):
+    codes.update({100: ("PLUGIN_FAILED", "mode if_changed cannot compare demo.out")})
+
+    with pytest.raises(RuntimeError) as info:
+        B.run_bundle_ids(range(100, 103), _Cfg(), _Handler(), retry=0, abort_if_first_fails=True)
+
+    assert "failed: PLUGIN_FAILED (this table cannot be compared" in str(info.value)
 
 
 # ---------------------------------------------------------------- per-block paths

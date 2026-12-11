@@ -134,12 +134,24 @@ pipe.update()                                     # 实时，长驻不退出
 
 | 类 | 构造 | 说明 |
 |----|------|------|
-| `BlockTableWriteHandler` | `(target, debug=None)` | 写区块表。block 集群逐块写，bundle 集群整个 bundle 写 |
+| `BlockTableWriteHandler` | `(target, debug=None, mode=None)` | 写区块表。block 集群逐块写，bundle 集群整个 bundle 写；`mode` 见下 |
 | `NormalTableWriteHandler` | `(target, condition=None, debug=None)` | 写普通表（按 id upsert）。`condition=(列, IF_SMALLER \| IF_LARGER)` 做条件更新 |
 | `TimeTableWriteHandler` | `(target, debug=None)` | 写时间表。函数每行恰好返回 `id` / `time_at`（RFC3339 字符串）/ `value`；**一个 task 的所有行同一个 `time_at`** |
 | `ReturnValueHandler` | `()` | 不写表，结果放在 `TaskResult.handler_result`。只有 block 集群有 |
 
 - `BlockTableWriteHandler` 不能配 `DirectCallConfig`（没有块可写），提交前就会 `ValueError`。
+- `BlockTableWriteHandler` 的 `mode`（写模式，**只对 bundle task 生效**）：
+  - `"direct"`（默认，不填、`None`、`""` 都是它）：直接写，和以前一样。SDK 不会把 `mode` 字段发出去。
+  - `"if_changed"`（比较写）：先和目标表里这个 bundle 现有的数据比，不同才写，相同就跳过。
+  - `"verify_only"`（仅校验）：只比较、不写库。
+  - 后两种模式下 `TaskResult.handler_result["is_matched"]` 表示是否相同；没写库时没有 `written_rows` / `job_id`。
+  - 「相同」= 目标表里这个 bundle 的 1000 个高度都已登记，且 hash 和新结果（按 BlockDB 的规则去重后）一致。
+  - 只有带 `block_timestamp` 列的 event / state 表能比较；其他表在函数运行前就失败，重跑没用，请用默认模式。
+  - 读不到目标表已存的 hash 时任务失败，`if_changed` 不会退回去直接写。
+  - 比较相关的失败码都是 `PLUGIN_FAILED`，回填打印的说明会按报错内容区分。
+  - 开了 debug 时只预览：不比较、不写库、没有 `is_matched`。
+  - 配 `BlockCallConfig` 时提交前 `ValueError`（block task 只能直接写）。
+  - worker 还不支持写模式时会忽略 mode 照常写，此时任务记为失败，`failure_code` 为 `WRITE_MODE_UNSUPPORTED`。
 - `condition` 也兼容字符串写法 `"UpdateIfSmaller"` / `"if_smaller"` / `"smaller"` 等，推荐用 blockdb-py 的常量。
 - 时间表写入成功后服务端还会按数据年龄分桶（3 天内分钟、100 天内小时、更早按天），同桶只留 `time_at` 最大的点。
 

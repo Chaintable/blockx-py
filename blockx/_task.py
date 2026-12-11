@@ -30,6 +30,7 @@ from blockx._call_config import (
     DirectCallConfig,
 )
 from blockx._errors import explained_submit
+from blockx._handler import DIRECT
 
 
 # The server-side plugin_name is usually == handler.to_proto_type(). With no match, fall back
@@ -172,15 +173,60 @@ def _check_handler_cluster(handler, cluster, call_config=None) -> None:
     """
     if handler is None or handler_proto_type(handler) != _BLOCK_TABLE_WRITE_HANDLER:
         return
-    if isinstance(call_config, (BlockCallConfig, BundleCallConfig)):
-        return
-    raise ValueError(
-        "BlockTableWriteHandler takes the block or bundle it writes from the task's call config, "
-        f"but this task's config is {type(call_config).__name__}, which has no anchor to give. "
-        "Pair it with BlockCallConfig(block_id=...) or BundleCallConfig(bundle_id=...); "
-        "DirectCallConfig can only be paired with ReturnValueHandler / NormalTableWriteHandler / "
-        "TimeTableWriteHandler."
+    if not isinstance(call_config, (BlockCallConfig, BundleCallConfig)):
+        raise ValueError(
+            "BlockTableWriteHandler takes the block or bundle it writes from the task's call "
+            f"config, but this task's config is {type(call_config).__name__}, which has no anchor "
+            "to give. Pair it with BlockCallConfig(block_id=...) or "
+            "BundleCallConfig(bundle_id=...); DirectCallConfig can only be paired with "
+            "ReturnValueHandler / NormalTableWriteHandler / TimeTableWriteHandler."
+        )
+    mode = _write_mode(handler)
+    if mode != DIRECT and not isinstance(call_config, BundleCallConfig):
+        # A current block worker rejects the mode, but one that predates write modes ignores it
+        # and writes -- for verify_only, the one thing the caller asked not to happen.
+        raise ValueError(
+            f"BlockTableWriteHandler(mode={mode!r}) only works on bundle tasks: a block task "
+            "can only write the block directly. Pair it with BundleCallConfig(bundle_id=...), "
+            "or leave mode out for a block task."
+        )
+
+
+def _write_mode(handler) -> str:
+    """The write mode a BlockTableWriteHandler asks for; "direct" for every other handler."""
+    if handler is None or handler_proto_type(handler) != _BLOCK_TABLE_WRITE_HANDLER:
+        return DIRECT
+    return getattr(handler, "mode", DIRECT) or DIRECT
+
+
+WRITE_MODE_UNSUPPORTED = "WRITE_MODE_UNSUPPORTED"
+
+
+def _check_write_mode_result(handler, result: "TaskResult") -> "TaskResult":
+    """Turn a success without `is_matched` into a failure when a write mode was asked for.
+
+    A worker that predates write modes ignores unknown config fields, so it runs the task as a
+    direct write and reports a plain success: verify_only would look like it verified while the
+    bundle was in fact written. The missing `is_matched` is the only sign of that, so it is made
+    a failure here instead of passing for a successful comparison. Debug runs are left alone:
+    debug wins over the mode, so they never compare, never return `is_matched` and never write.
+    """
+    mode = _write_mode(handler)
+    if mode == DIRECT or getattr(handler, "debug", False):
+        return result
+    if not result.task_result.success:
+        return result
+    handler_result = result.handler_result
+    if isinstance(handler_result, dict) and "is_matched" in handler_result:
+        return result
+    message = (f"the worker returned no is_matched for mode={mode!r}, so it ignored the mode and "
+               "ran a direct write")
+    result.task_result = _TaskResultView(
+        success=False, failure_code=WRITE_MODE_UNSUPPORTED, retryable=False,
+        failure_message=message,
     )
+    result.error = f"{WRITE_MODE_UNSUPPORTED}: {message}"
+    return result
 
 
 class Task:
@@ -257,7 +303,8 @@ class Task:
             use_watch=use_watch,
             cluster=target_cluster,
         )
-        return _parse_response(resp, self._plugin_name())
+        return _check_write_mode_result(self.handler,
+                                        _parse_response(resp, self._plugin_name()))
 
     @explained_submit("Task.submit_async")
     async def submit_async(self, timeout: Optional[float] = None,
@@ -280,7 +327,8 @@ class Task:
         resp = await _client.submit_and_wait_async(
             dto, timeout=timeout, cluster=target_cluster, gate=gate,
         )
-        return _parse_response(resp, self._plugin_name())
+        return _check_write_mode_result(self.handler,
+                                        _parse_response(resp, self._plugin_name()))
 
     def _plugin_name(self) -> str:
         return (self.handler.to_proto_type()
