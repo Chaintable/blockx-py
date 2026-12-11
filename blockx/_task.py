@@ -183,12 +183,12 @@ def _check_handler_cluster(handler, cluster, call_config=None) -> None:
         )
     mode = _write_mode(handler)
     if mode != DIRECT and not isinstance(call_config, BundleCallConfig):
-        # The block cluster ignores the mode and writes; for verify_only that is the one thing
-        # the caller asked not to happen.
+        # A current block worker rejects the mode, but one that predates write modes ignores it
+        # and writes -- for verify_only, the one thing the caller asked not to happen.
         raise ValueError(
             f"BlockTableWriteHandler(mode={mode!r}) only works on bundle tasks: a block task "
-            "ignores the mode and writes the block as a direct write. Pair it with "
-            "BundleCallConfig(bundle_id=...), or leave mode out for a block task."
+            "can only write the block directly. Pair it with BundleCallConfig(bundle_id=...), "
+            "or leave mode out for a block task."
         )
 
 
@@ -208,8 +208,8 @@ def _check_write_mode_result(handler, result: "TaskResult") -> "TaskResult":
     A worker that predates write modes ignores unknown config fields, so it runs the task as a
     direct write and reports a plain success: verify_only would look like it verified while the
     bundle was in fact written. The missing `is_matched` is the only sign of that, so it is made
-    a failure here instead of passing for a successful comparison. Debug runs never write, so
-    there is nothing to warn about there.
+    a failure here instead of passing for a successful comparison. Debug runs are left alone:
+    debug wins over the mode, so they never compare, never return `is_matched` and never write.
     """
     mode = _write_mode(handler)
     if mode == DIRECT or getattr(handler, "debug", False):

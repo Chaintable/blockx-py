@@ -169,3 +169,28 @@ def test_other_handlers_are_never_checked(worker):
     worker["resp"] = response(handler_result={"written_rows": 3})
     task_ = TaskBuilder.build(BundleCallConfig(bundle_id=7), NormalTableWriteHandler(target="t"))
     assert task_.submit().task_result.success
+
+
+# ---------------------------------------------------------------- failure meanings
+
+# Messages as the bundle worker words them (blocktablewrite/bundle compare.go / stream.go).
+@pytest.mark.parametrize("message, starts", [
+    ('mode if_changed cannot compare demo.out (cause: table demo.out has type "time"; comparing '
+     'modes need an event or state table)', "this table cannot be compared"),
+    ("hash bundle 7 rows of demo.out (cause: bundle digest row 3: id: unsafe id)",
+     "hashing this bundle's rows"),
+    ("submit bundle write to demo.out failed (cause: bundle digest row 0: comparing modes need an "
+     "explicit block_id string to stamp the row from)", "hashing this bundle's rows"),
+    ("get bundle digest of demo.out bundle 7 (cause: rpc error: code = Unavailable)",
+     "reading what BlockDB holds for this bundle"),
+    ("read blocks 6001..7000 of chain.block.eth (cause: rpc error: code = Unavailable)",
+     "reading what BlockDB holds for this bundle"),
+])
+def test_comparison_failures_get_their_own_meaning(message, starts):
+    assert meaning("PLUGIN_FAILED", message).startswith(starts)
+
+
+def test_other_plugin_failures_keep_the_plain_meaning():
+    assert meaning("PLUGIN_FAILED", "column x not found").startswith(
+        "writing your function's output to the target table failed")
+    assert meaning("PLUGIN_FAILED").startswith("writing your function's output")

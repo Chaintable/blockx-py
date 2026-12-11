@@ -105,13 +105,26 @@ class BlockTableWriteHandler:
     it with a `DirectCallConfig` leaves no anchor to read and is rejected before the task is sent.
 
     mode (bundle tasks only):
-      - "direct" (default, None): write the bundle as is.
+      - "direct" (default; None and "" mean the same): write the bundle as is.
       - "if_changed": compare with what the target table holds for the bundle and write only when
         it differs; the handler result carries `is_matched`.
       - "verify_only": compare and never write; the handler result carries `is_matched`.
-    "direct" is left off the wire, so a default handler sends exactly what it always did. The
-    block cluster ignores the mode, which would turn verify_only into a real write, so any other
-    mode paired with a `BlockCallConfig` is rejected before the task is sent.
+    "direct" is left off the wire, so a default handler sends exactly what it always did; the
+    worker rejects an explicit `"mode": ""`, so it is never sent. The block cluster only writes
+    directly, so any other mode paired with a `BlockCallConfig` is rejected before the task is
+    sent.
+
+    What the bundle cluster does with the two comparing modes:
+      - debug wins: a debug task only previews, so it neither compares nor returns `is_matched`;
+      - only an event or state table with a `block_timestamp` column (and an id type the
+        comparison supports) can be compared; any other table fails the task before the function
+        runs, and a rerun will not help;
+      - "the same" means the bundle's stored digest is complete (all of its heights are recorded)
+        and equals the hash of the new rows after BlockDB's own dedup;
+      - a stored digest that cannot be read fails the task -- if_changed never falls back to a
+        direct write.
+    These failures come back as PLUGIN_FAILED; `blockx._failure_codes.meaning(code, message)`
+    tells them apart.
     """
 
     def __init__(self, target=None, debug=None, mode=None):

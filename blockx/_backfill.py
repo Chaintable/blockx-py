@@ -307,7 +307,7 @@ def run_bundle_ids(
                 # wall. map_submit runs the first item alone before spreading the rest, so nothing
                 # else has been submitted yet and stopping here costs the least.
                 raise RuntimeError(
-                    f"the first bundle ({bundle_id}) failed: {with_meaning(code)}"
+                    f"the first bundle ({bundle_id}) failed: {with_meaning(code, message)}"
                     + (f" -- {message}" if message else "")
                     + f". This usually means a config problem (missing function / unwritable "
                       f"target table / wrong arguments); the remaining {len(bundle_ids) - 1} were "
@@ -344,9 +344,11 @@ def run_bundle_ids(
                     + (" (noted; will be retried after the whole run)" if retry_later else ""),
                     flush=True,
                 )
-                if code not in explained and meaning(code):
-                    explained.add(code)  # once per code: a run can fail thousands of bundles
-                    print(f"[backfill]   {code}: {meaning(code)}", flush=True)
+                explanation = meaning(code, message)
+                if explanation and explanation not in explained:
+                    # once per explanation: a run can fail thousands of bundles
+                    explained.add(explanation)
+                    print(f"[backfill]   {code}: {explanation}", flush=True)
             done += 1
             if on_progress is not None:
                 try:
