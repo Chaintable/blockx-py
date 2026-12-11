@@ -36,6 +36,18 @@ def invoke(function_id: str, args_json: bytes, deadline_unix_ms: int,
     return _stub().Invoke(req, timeout=rpc_timeout)
 
 
+def invoke_many(calls, deadline_unix_ms: int, fail_fast: bool, rpc_timeout: float = None):
+    req = sync_invoker_pb2.InvokeManyRequest(
+        calls=[
+            sync_invoker_pb2.InvokeManyCall(function_id=function_id, args_json=args_json)
+            for function_id, args_json in calls
+        ],
+        deadline_unix_ms=deadline_unix_ms,
+        fail_fast=fail_fast,
+    )
+    return _stub().InvokeMany(req, timeout=rpc_timeout)
+
+
 def failure_code_name(code) -> str:
     """Execution-layer FailureCode enum value -> name (e.g. FAILURE_CODE_CALL_FAILED); falls
     back to the number when it cannot be resolved."""
