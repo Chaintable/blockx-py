@@ -23,7 +23,6 @@ from blockx import (
     TimeTableWriteHandler,                  # 结果写时间表
     ReturnValueHandler,                     # 结果回传给调用方，不写表
     TaskBuilder, Task, TaskResult,
-    Function,                               # 内联函数（只给 DirectCallConfig 用）
     backfill_block_bundles, BackfillSummary,
     bundle_height_range,                    # bundle 号 -> 高度区间
 )
@@ -125,9 +124,7 @@ pipe.update()                                     # 实时，长驻不退出
 | `BundleCallConfigTemplate` | `BundleCallConfigTemplate(sources)` | — | `.for_bundle(n)` 得到 `BundleCallConfig` |
 | `DirectCallConfig` | `DirectCallConfig(func_id, args_list)` | block | 不读链上数据，`args_list` 每项是一次调用的位置参数 |
 
-- **`BlockCallConfig` / `BundleCallConfig` 的 `func_id` 只收已注册的 id**，传 callable 当场 `TypeError`。
-- **只有 `DirectCallConfig` 收内联代码**：`func_id` 可以是 callable、`Function(source_code=...)` 或 id。
-  callable 用 `inspect.getsource` 取源码并自动加 `_ = <name>`（worker 入口约定为 `_`）；函数体内不能引用模块级名字，用到的模块要在函数体内 import。
+- **三种 CallConfig 的 `func_id` 都只收已注册的 id**，传 callable 当场 `TypeError`。服务端正式集群不执行请求里带的源码。
 
 ---
 
