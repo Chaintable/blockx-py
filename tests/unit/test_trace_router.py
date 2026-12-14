@@ -7,7 +7,7 @@ from blockdb._grpc_client import blockdb as blockdb_client
 from blockx import router as router_module
 
 
-@pytest.mark.parametrize("has_vector", [True, False])
+@pytest.mark.parametrize(("has_code_hash", "has_vector"), [(True, True), (True, False), (False, False)])
 @pytest.mark.parametrize(("selector", "advertised", "fields", "expected_input"), [
     ("0xa9059cbb", False, {}, None),
     ("0xa9059cbb", False, {"data": "0xa9059cbb00000001"}, None),
@@ -20,22 +20,23 @@ from blockx import router as router_module
     ("0xac9650d8", True, {"input": "0xac9650d81234"}, None),
 ])
 def test_trace_routes_with_the_contract_vector(
-    monkeypatch, has_vector, selector, advertised, fields, expected_input,
+    monkeypatch, has_code_hash, has_vector, selector, advertised, fields, expected_input,
 ):
     address = "0x" + "a" * 40
-    code_hash = "b" * 32
+    code_hash = "b" * 32 if has_code_hash else ""
     vector = [0.25] * 384
     queries = []
+    rows_read = []
     api = router_module._pb2()
     monkeypatch.setattr(api, "FindFunctionsRequest", lambda: SimpleNamespace(params={}))
 
-    def filter_rows(table_id, filters, order_by, limit, offset):
-        assert table_id == "contract.contract.eth._archive"
-        assert filters == f"`original_id` = '{address}'"
-        assert (order_by, limit, offset) == ("block_height DESC", 1, 0)
-        return [{"code_hash": code_hash}]
+    def filter_rows(*_args):
+        pytest.fail("contract lookup must use GetRow")
 
     def get_row(table_id, row_id):
+        rows_read.append((table_id, row_id))
+        if table_id == "contract.contract.eth":
+            return {"code_hash": code_hash}
         assert (table_id, row_id) == ("contract.code_features", code_hash)
         return {"feature_vector": vector} if has_vector else {"id": code_hash}
 
@@ -66,6 +67,10 @@ def test_trace_routes_with_the_contract_vector(
         **fields,
     })
 
+    expected_reads = [("contract.contract.eth", address)]
+    if has_code_hash:
+        expected_reads.append(("contract.code_features", code_hash))
+    assert rows_read == expected_reads
     assert result == (["trace.transfer"] if has_vector else [])
     expected_params = {
         "router_id": "trace.test",
