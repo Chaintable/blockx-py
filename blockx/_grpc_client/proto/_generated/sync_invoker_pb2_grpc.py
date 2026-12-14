@@ -26,9 +26,8 @@ if _version_not_supported:
 
 
 class SyncInvokerServiceStub(object):
-    """SyncInvokerService exposes synchronous function-call entry points: one gRPC
-    unary request executes one top-level call and returns its result, a
-    troubleshooting call_id, and execution-attributed duration in the same RPC.
+    """SyncInvokerService executes one or more top-level calls per unary RPC.
+    Each call reports its result, troubleshooting call_id and attributed duration.
 
     The Open-API path (Invoke) and the page-debug path (DebugInvoke) are
     deliberately split into separate RPCs with their own request/response
@@ -50,11 +49,6 @@ class SyncInvokerServiceStub(object):
                 request_serializer=sync__invoker__pb2.InvokeRequest.SerializeToString,
                 response_deserializer=sync__invoker__pb2.InvokeResponse.FromString,
                 _registered_method=True)
-        self.InvokeMany = channel.unary_unary(
-                '/syncinvoker.v1.SyncInvokerService/InvokeMany',
-                request_serializer=sync__invoker__pb2.InvokeManyRequest.SerializeToString,
-                response_deserializer=sync__invoker__pb2.InvokeManyResponse.FromString,
-                _registered_method=True)
         self.DebugInvoke = channel.unary_unary(
                 '/syncinvoker.v1.SyncInvokerService/DebugInvoke',
                 request_serializer=sync__invoker__pb2.DebugInvokeRequest.SerializeToString,
@@ -65,12 +59,16 @@ class SyncInvokerServiceStub(object):
                 request_serializer=sync__invoker__pb2.PrecheckRequest.SerializeToString,
                 response_deserializer=sync__invoker__pb2.PrecheckResponse.FromString,
                 _registered_method=True)
+        self.InvokeMany = channel.unary_unary(
+                '/syncinvoker.v1.SyncInvokerService/InvokeMany',
+                request_serializer=sync__invoker__pb2.InvokeManyRequest.SerializeToString,
+                response_deserializer=sync__invoker__pb2.InvokeManyResponse.FromString,
+                _registered_method=True)
 
 
 class SyncInvokerServiceServicer(object):
-    """SyncInvokerService exposes synchronous function-call entry points: one gRPC
-    unary request executes one top-level call and returns its result, a
-    troubleshooting call_id, and execution-attributed duration in the same RPC.
+    """SyncInvokerService executes one or more top-level calls per unary RPC.
+    Each call reports its result, troubleshooting call_id and attributed duration.
 
     The Open-API path (Invoke) and the page-debug path (DebugInvoke) are
     deliberately split into separate RPCs with their own request/response
@@ -84,14 +82,6 @@ class SyncInvokerServiceServicer(object):
     def Invoke(self, request, context):
         """Invoke is the Open-API path: gateway + API key, registered function or
         inline source. Does not return captured stdout/stderr.
-        """
-        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-        context.set_details('Method not implemented!')
-        raise NotImplementedError('Method not implemented!')
-
-    def InvokeMany(self, request, context):
-        """InvokeMany runs a batch of registered function calls in parallel under one
-        shared deadline and returns results in exact input order.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -121,6 +111,14 @@ class SyncInvokerServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def InvokeMany(self, request, context):
+        """InvokeMany runs a batch of registered function calls in parallel under one
+        shared deadline and returns results in exact input order.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_SyncInvokerServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -128,11 +126,6 @@ def add_SyncInvokerServiceServicer_to_server(servicer, server):
                     servicer.Invoke,
                     request_deserializer=sync__invoker__pb2.InvokeRequest.FromString,
                     response_serializer=sync__invoker__pb2.InvokeResponse.SerializeToString,
-            ),
-            'InvokeMany': grpc.unary_unary_rpc_method_handler(
-                    servicer.InvokeMany,
-                    request_deserializer=sync__invoker__pb2.InvokeManyRequest.FromString,
-                    response_serializer=sync__invoker__pb2.InvokeManyResponse.SerializeToString,
             ),
             'DebugInvoke': grpc.unary_unary_rpc_method_handler(
                     servicer.DebugInvoke,
@@ -144,6 +137,11 @@ def add_SyncInvokerServiceServicer_to_server(servicer, server):
                     request_deserializer=sync__invoker__pb2.PrecheckRequest.FromString,
                     response_serializer=sync__invoker__pb2.PrecheckResponse.SerializeToString,
             ),
+            'InvokeMany': grpc.unary_unary_rpc_method_handler(
+                    servicer.InvokeMany,
+                    request_deserializer=sync__invoker__pb2.InvokeManyRequest.FromString,
+                    response_serializer=sync__invoker__pb2.InvokeManyResponse.SerializeToString,
+            ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
             'syncinvoker.v1.SyncInvokerService', rpc_method_handlers)
@@ -153,9 +151,8 @@ def add_SyncInvokerServiceServicer_to_server(servicer, server):
 
  # This class is part of an EXPERIMENTAL API.
 class SyncInvokerService(object):
-    """SyncInvokerService exposes synchronous function-call entry points: one gRPC
-    unary request executes one top-level call and returns its result, a
-    troubleshooting call_id, and execution-attributed duration in the same RPC.
+    """SyncInvokerService executes one or more top-level calls per unary RPC.
+    Each call reports its result, troubleshooting call_id and attributed duration.
 
     The Open-API path (Invoke) and the page-debug path (DebugInvoke) are
     deliberately split into separate RPCs with their own request/response
@@ -183,33 +180,6 @@ class SyncInvokerService(object):
             '/syncinvoker.v1.SyncInvokerService/Invoke',
             sync__invoker__pb2.InvokeRequest.SerializeToString,
             sync__invoker__pb2.InvokeResponse.FromString,
-            options,
-            channel_credentials,
-            insecure,
-            call_credentials,
-            compression,
-            wait_for_ready,
-            timeout,
-            metadata,
-            _registered_method=True)
-
-    @staticmethod
-    def InvokeMany(request,
-            target,
-            options=(),
-            channel_credentials=None,
-            call_credentials=None,
-            insecure=False,
-            compression=None,
-            wait_for_ready=None,
-            timeout=None,
-            metadata=None):
-        return grpc.experimental.unary_unary(
-            request,
-            target,
-            '/syncinvoker.v1.SyncInvokerService/InvokeMany',
-            sync__invoker__pb2.InvokeManyRequest.SerializeToString,
-            sync__invoker__pb2.InvokeManyResponse.FromString,
             options,
             channel_credentials,
             insecure,
@@ -264,6 +234,33 @@ class SyncInvokerService(object):
             '/syncinvoker.v1.SyncInvokerService/Precheck',
             sync__invoker__pb2.PrecheckRequest.SerializeToString,
             sync__invoker__pb2.PrecheckResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def InvokeMany(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/syncinvoker.v1.SyncInvokerService/InvokeMany',
+            sync__invoker__pb2.InvokeManyRequest.SerializeToString,
+            sync__invoker__pb2.InvokeManyResponse.FromString,
             options,
             channel_credentials,
             insecure,

@@ -169,16 +169,14 @@ def call(function_id: str, *args, timeout: float = _DEFAULT_TIMEOUT) -> Any:
 
 
 def call_many(calls, *, timeout=None, raise_on_error: bool = True) -> list:
-    """Run registered functions concurrently and return results in input order.
+    """Run registered functions concurrently from a Notebook or Open API client.
 
-    Each item is a (function_id, *args) tuple or list. timeout is a shared
-    deadline in seconds. With raise_on_error=False, failed slots contain
-    FunctionInvokeError instances.
+    Each item is a (function_id, *args) tuple or list. Results follow input
+    order. timeout is a shared deadline in seconds. With raise_on_error=False,
+    failed slots contain FunctionInvokeError instances.
     """
     if _in_executor_runtime():
-        from blockx_runtime.restricted import _subcall_call_many
-
-        return _subcall_call_many(calls, timeout=timeout, raise_on_error=raise_on_error)
+        raise RuntimeError("function.call_many is unavailable inside BlockX functions")
 
     if not isinstance(raise_on_error, bool):
         raise TypeError("raise_on_error must be a bool")
