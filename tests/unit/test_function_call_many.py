@@ -47,6 +47,12 @@ class BatchService(rpc.SyncInvokerServiceServicer):
 
 
 class TestFunctionCallMany(unittest.TestCase):
+    def test_call_many_rejects_executor_calls_before_rpc(self):
+        with patch.dict(os.environ, {"BLOCKX_EXECUTOR_RUNTIME": "1"}), patch.object(sync_invoker, "invoke_many") as rpc_call:
+            with self.assertRaisesRegex(RuntimeError, "inside BlockX functions"):
+                function.call_many([("space.fn",)])
+            rpc_call.assert_not_called()
+
     def test_sdk_uses_one_batch_and_preserves_failures(self):
         with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor() as pool:
             sock = os.path.join(tmp, "proxy.sock")
