@@ -64,8 +64,10 @@ first, second = function.call_many([
 ```
 
 每批最多 256 项，共享一个以秒为单位的超时时间，按输入顺序返回。
-默认遇到首个失败就抛出 `FunctionInvokeError`，其中包含 `index`、`function_id` 和 `origin`。
+默认遇到首个失败就抛出 `FunctionInvokeError`，其中包含从零开始的 `index` 和 `function_id`。
 设置 `raise_on_error=False` 时，失败位置返回该错误对象，其余位置保留结果。
+两种模式下，单项错误的 `code` 和 `origin` 都沿用 `function.call` 的完整枚举名，例如 `FAILURE_CODE_CALL_FAILED` 和 `FAILURE_ORIGIN_USER`。`message` 保留原始错误文本。
+Notebook 整次 RPC 失败时，两种模式都会抛出异常，`code` 为 gRPC 状态名，`origin` 为空字符串。
 Notebook 通过 proxy 的 `InvokeMany` RPC 调用，在 BlockX Function 内则由 Executor bridge 提交。
 
 ## 快速上手

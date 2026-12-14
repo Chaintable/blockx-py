@@ -32,12 +32,11 @@ _RPC_TIMEOUT_BUFFER = 5.0
 
 
 class FunctionInvokeError(Exception):
-    """Raised for every function.call failure (admission-layer non-OK status or execution-layer
-    success=False).
+    """A function.call or function.call_many failure. Batch item failures include
+    the zero-based index and function_id, including when returned as values.
 
-    Same feel as the old SDK's FunctionCallError: a caller either gets the return value or an
-    exception. Do not infer control flow from the message text -- branch on the code /
-    retryable fields instead (see sync_invoker.md §4.3).
+    Use code and retryable for control flow (see sync_invoker.md §4.3).
+    The message field preserves the original error text.
 
     origin says who the failure belongs to (FAILURE_ORIGIN_USER = the function's own code,
     _SYSTEM = blockx, _CAPACITY = no room to run it right now, _UNKNOWN). It is empty against a
@@ -88,11 +87,32 @@ def _decode_result(raw: bytes):
     return json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
 
 
-def _status_retryable(code) -> bool:
-    """Whether an admission-layer gRPC status is retryable: RESOURCE_EXHAUSTED / UNAVAILABLE
-    (see sync_invoker.md §4.1)."""
+def _rpc_error(exc) -> FunctionInvokeError:
     import grpc
-    return code in (grpc.StatusCode.RESOURCE_EXHAUSTED, grpc.StatusCode.UNAVAILABLE)
+    from blockx._grpc_client.blockx import sync_invoker
+
+    code = exc.code()
+    return FunctionInvokeError(
+        code=code.name if code is not None else "RPC_ERROR",
+        message=exc.details() or str(exc),
+        retryable=code in (grpc.StatusCode.RESOURCE_EXHAUSTED, grpc.StatusCode.UNAVAILABLE),
+        call_id=sync_invoker.call_id_from_rpc_error(exc),
+    )
+
+
+def _execution_error(result, *, index=None, function_id="") -> FunctionInvokeError:
+    from blockx._grpc_client.blockx import sync_invoker
+
+    failure = result.failure
+    return FunctionInvokeError(
+        code=sync_invoker.failure_code_name(failure.code),
+        message=failure.message,
+        retryable=failure.retryable,
+        call_id=result.call_id,
+        origin=sync_invoker.failure_origin_name(failure.origin),
+        index=index,
+        function_id=function_id,
+    )
 
 
 # This environment variable tells the SDK whether it is currently running inside BlockX.
@@ -140,23 +160,11 @@ def call(function_id: str, *args, timeout: float = _DEFAULT_TIMEOUT) -> Any:
     try:
         resp = sync_invoker.invoke(function_id, args_json, deadline_ms,
                                    rpc_timeout=_rpc_timeout(timeout))
-    except grpc.RpcError as e:  # admission layer: non-OK status, never folded into success=False
-        code = e.code()
-        raise FunctionInvokeError(
-            code=code.name if code is not None else "RPC_ERROR",
-            message=e.details() or str(e),
-            retryable=_status_retryable(code),
-            call_id=sync_invoker.call_id_from_rpc_error(e),
-        ) from e
+    except grpc.RpcError as exc:
+        raise _rpc_error(exc) from exc
 
-    if not resp.success:  # execution layer: gRPC OK + success=False + Failure
-        raise FunctionInvokeError(
-            code=sync_invoker.failure_code_name(resp.failure.code),
-            message=resp.failure.message,
-            retryable=resp.failure.retryable,
-            call_id=resp.call_id,
-            origin=sync_invoker.failure_origin_name(resp.failure.origin),
-        )
+    if not resp.success:
+        raise _execution_error(resp)
     return _decode_result(resp.result_json)
 
 
@@ -203,40 +211,17 @@ def call_many(calls, *, timeout=None, raise_on_error: bool = True) -> list:
     try:
         resp = sync_invoker.invoke_many(encoded, deadline_ms, raise_on_error, _rpc_timeout(timeout))
     except grpc.RpcError as exc:
-        code = exc.code()
-        origin = {
-            grpc.StatusCode.INVALID_ARGUMENT: "USER",
-            grpc.StatusCode.RESOURCE_EXHAUSTED: "CAPACITY",
-            grpc.StatusCode.UNAVAILABLE: "SYSTEM",
-            grpc.StatusCode.INTERNAL: "SYSTEM",
-            grpc.StatusCode.UNIMPLEMENTED: "SYSTEM",
-        }.get(code, "UNKNOWN")
-        raise FunctionInvokeError(
-            code=code.name if code is not None else "RPC_ERROR",
-            message=exc.details() or str(exc),
-            retryable=_status_retryable(code),
-            call_id=sync_invoker.call_id_from_rpc_error(exc),
-            origin=origin,
-        ) from exc
+        raise _rpc_error(exc) from exc
 
     if len(resp.items) != len(encoded) or any(item.index != i for i, item in enumerate(resp.items)):
-        raise FunctionInvokeError("CALL_FAILED", "invalid multicall response", origin="SYSTEM")
+        raise FunctionInvokeError("FAILURE_CODE_CALL_FAILED", "invalid multicall response", origin="FAILURE_ORIGIN_SYSTEM")
 
     results = []
     for item in resp.items:
         if item.success:
             results.append(_decode_result(item.result_json))
         else:
-            failure = item.failure
-            results.append(FunctionInvokeError(
-                code=sync_invoker.failure_code_name(failure.code).split("FAILURE_CODE_")[-1],
-                message=failure.message,
-                retryable=failure.retryable,
-                call_id=item.call_id,
-                origin=sync_invoker.failure_origin_name(failure.origin).split("FAILURE_ORIGIN_")[-1] or "UNKNOWN",
-                index=item.index,
-                function_id=item.function_id,
-            ))
+            results.append(_execution_error(item, index=item.index, function_id=item.function_id))
     if raise_on_error:
         if 0 <= resp.first_error_index < len(results):
             exc = results[resp.first_error_index]
