@@ -17,6 +17,15 @@ class BatchService(rpc.SyncInvokerServiceServicer):
     def __init__(self):
         self.requests = []
 
+    def Invoke(self, request, context):
+        if request.function_id == "transport_failed":
+            context.abort(grpc.StatusCode.UNAVAILABLE, "connection lost")
+        return pb.InvokeResponse(call_id="test-2", failure=pb.Failure(
+            code=pb.FAILURE_CODE_CALL_FAILED,
+            origin=pb.FAILURE_ORIGIN_USER,
+            message="bad arguments",
+        ))
+
     def InvokeMany(self, request, context):
         self.requests.append(request)
         first, second = request.calls
@@ -49,17 +58,26 @@ class TestFunctionCallMany(unittest.TestCase):
             try:
                 with patch.dict(os.environ, {"PROXY_SOCKET_PATH": sock, "BLOCKX_EXECUTOR_RUNTIME": "0"}):
                     self.assertEqual(function.call_many([]), [])
+                    with self.assertRaises(function.FunctionInvokeError) as single:
+                        function.call("space.second")
                     calls = [("space.first", 2**100), ("space.second",)]
                     value, failure = function.call_many(calls, timeout=2, raise_on_error=False)
                     self.assertEqual(value, 42)
-                    self.assertEqual(failure.origin, "USER")
+                    self.assertEqual(failure.code, "FAILURE_CODE_CALL_FAILED")
+                    self.assertEqual(failure.origin, "FAILURE_ORIGIN_USER")
+                    for name in ("code", "origin", "message", "call_id", "retryable"):
+                        self.assertEqual(getattr(failure, name), getattr(single.exception, name))
                     self.assertEqual(failure.index, 1)
                     self.assertEqual(failure.function_id, "space.second")
                     self.assertEqual(failure.call_id, "test-2")
-                    with self.assertRaisesRegex(function.FunctionInvokeError, r"call_many\[1\]"):
+                    with self.assertRaisesRegex(function.FunctionInvokeError, r"call_many\[1\]") as raised:
                         function.call_many(calls)
-                    with self.assertRaises(function.FunctionInvokeError):
+                    self.assertEqual(vars(raised.exception), vars(failure))
+                    with self.assertRaises(function.FunctionInvokeError) as unavailable:
+                        function.call("transport_failed")
+                    with self.assertRaises(function.FunctionInvokeError) as batch:
                         function.call_many([("transport_failed",), ("unused",)])
+                    self.assertEqual(vars(batch.exception), vars(unavailable.exception))
             finally:
                 server.stop(0).wait()
 
