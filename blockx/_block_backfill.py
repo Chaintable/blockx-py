@@ -68,6 +68,18 @@ DETERMINISTIC_BUDGET_S = 3 * 60
 # height keeps retrying at the capped backoff for as long as that is the failure.
 WRITE_QUEUE_FULL_TAG = "[blockdb write queue full: async queue limit exceeded]"
 
+# Realtime: a block whose height the subscription has since announced with another block (a reorg,
+# or a flip back to an earlier block) is not attempted again. The newer announcement is queued as
+# a task of its own, so the height is not dropped -- while every further attempt of the older block
+# keeps the realtime place the newer one is waiting for, cannot succeed when the older block is
+# the reorged-out one, and, if it did, would land after the newer block and overwrite it. Its
+# failure does not raise either: the height belongs to the newer task now, whose own failure
+# still does. The attempt already running is let finish rather than abandoned -- the SDK cannot
+# cancel a task on the server, so dropping the wait would only hide a write that still happens,
+# and would let the newer block run alongside it.
+REPLACED = "REPLACED"
+REPLACED_POLL_S = 1   # how often a retry's backoff wait checks whether its block was replaced
+
 
 class BlockBackfillError(RuntimeError):
     """A block task at some height still failed after retries (update semantics: do not skip,
@@ -256,27 +268,60 @@ async def _attempt_async(triple, trigger_sources, make_handler, timeout, gate):
         return (False, code, msg, 0, False)
 
 
+async def _sleep_unless(delay, replaced):
+    """Sleep `delay` seconds, waking early once `replaced()` turns true (see REPLACED)."""
+    if replaced is None:
+        await asyncio.sleep(delay)
+        return
+    end = time.monotonic() + delay
+    while not replaced():
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        await asyncio.sleep(min(left, REPLACED_POLL_S))
+
+
+def _log_replaced(triple, failed, code, msg):
+    height, block_id = triple.get("height"), triple.get("id")
+    if not failed:
+        print(f"[update][realtime] height {height:,}: block {block_id} was replaced by a newer "
+              f"block at the same height before it ran; skipping it", flush=True)
+        return
+    detail = f": {msg}" if msg else ""
+    print(f"[update][realtime] height {height:,}: block {block_id} was replaced by a newer block "
+          f"at the same height; stopped retrying it after {failed} failed "
+          f"attempt{'' if failed == 1 else 's'} (last: {code}{detail})", flush=True)
+
+
 async def _run_one_block_async(triple, trigger_sources, make_handler, retry, timeout, gate,
-                               budget_s=None, pacer=None):
+                               budget_s=None, pacer=None, replaced=None):
     """Async flavour of _run_one_block (used by batched submission, one coroutine per block).
 
     `pacer` (a BlockPacer): each **attempt** holds one of its in-flight places and reports its
     wall time and outcome back, so the limit follows the measured latency and backs off on a full
     write queue. The backoff sleep between attempts happens outside the place -- a block waiting
     to retry must not keep another block from running.
+
+    `replaced` (realtime only): a callable, true once the subscription has announced this height
+    again with another block. No further attempt is made from then on and the result's code is
+    REPLACED (see there); an attempt already running is not cut short.
     """
     height = triple.get("height")
     last_code, last_msg = "UNKNOWN", ""
     t0 = time.monotonic()
     stop = _Deterministic(budget_s)
     queue_full = lambda: is_write_queue_full(last_msg)   # noqa: E731 -- reads the latest failure
+    gone = lambda: replaced is not None and replaced()   # noqa: E731
+    failed = 0
     for attempt, delay in enumerate(_retry_delays(retry, budget_s, hold=queue_full)):
-        if delay:
+        if delay and not gone():
             elapsed = time.monotonic() - t0
             _log_retry(height, last_code, last_msg, elapsed, delay,
                        stop.shown_budget(budget_s), retry + 1 - attempt,
                        holding=_holding(budget_s, elapsed, last_msg))
-            await asyncio.sleep(delay)
+            await _sleep_unless(delay, replaced)
+        if gone():
+            break   # without another attempt
         if pacer is None:
             ok, code, msg, written, deterministic = await _attempt_async(
                 triple, trigger_sources, make_handler, timeout, gate)
@@ -288,9 +333,14 @@ async def _run_one_block_async(triple, trigger_sources, make_handler, retry, tim
             pacer.record(time.monotonic() - started, ok, msg)
         if ok:
             return (height, True, None, "", written)
+        failed += 1
         last_code, last_msg = code, msg
         if stop.give_up(deterministic, time.monotonic()):
             break
+    # also when the budget ran out: a replacement that came in during the last attempt still wins
+    if gone():
+        _log_replaced(triple, failed, last_code, last_msg)
+        return (height, False, REPLACED, last_msg, 0)
     return (height, False, last_code, last_msg, 0)
 
 
