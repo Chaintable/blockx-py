@@ -60,15 +60,15 @@ from blockx import function
 first, second = function.call_many([
     ("space.fn1", a, b),
     ("space.fn2", c),
-], timeout=5)
+])
 ```
 
-Notebook 或 Open API 客户端通过 `InvokeMany` 提交批次。每批最多 256 项，同一批最多同时发起 16 次独立调用，共享一个以秒为单位的超时时间，按输入顺序返回。
-默认遇到首个失败就抛出 `FunctionInvokeError`，其中包含从零开始的 `index` 和 `function_id`。
-设置 `raise_on_error=False` 时，失败位置返回该错误对象，其余位置保留结果。
-两种模式下，单项错误的 `code` 和 `origin` 都沿用 `function.call` 的完整枚举名，例如 `FAILURE_CODE_CALL_FAILED` 和 `FAILURE_ORIGIN_USER`。`message` 保留原始错误文本。
-Notebook 整次 RPC 失败时，两种模式都会抛出异常，`code` 为 gRPC 状态名，`origin` 为空字符串。
-BlockX 函数内只支持单次调用 `function.call`。
+- 只能在 notebook 里调用。function 代码里（不管是同步调用还是 task 里跑）只能用 `function.call`，调 `call_many` 直接报错。
+- 每批最多 10 项，超过直接报 `ValueError`，不发请求。每项的入参和 `function.call` 相同。
+- 一次请求提交整批，blockx 并行执行，结果按输入顺序返回。`timeout` 整批共用，默认值和 `function.call` 一样是 5 秒。
+- 默认任一项失败就立即抛 `FunctionInvokeError`，带从 0 开始的 `index` 和 `function_id`，其余还在跑的调用由 blockx 取消。
+- `raise_on_error=False`：失败位置放 `FunctionInvokeError` 对象，其余位置照常返回结果。
+- 单项错误的 `code`、`origin`、`message` 和 `function.call` 完全一致，`origin` 区分函数自身错误（`FAILURE_ORIGIN_USER`）和系统错误。整次请求失败（如服务不可用）两种模式都抛异常，`code` 是 gRPC 状态名。整批不自动重试，避免已执行的项重跑。
 
 ## 快速上手
 

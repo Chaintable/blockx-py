@@ -49,9 +49,31 @@ class BatchService(rpc.SyncInvokerServiceServicer):
 class TestFunctionCallMany(unittest.TestCase):
     def test_call_many_rejects_executor_calls_before_rpc(self):
         with patch.dict(os.environ, {"BLOCKX_EXECUTOR_RUNTIME": "1"}), patch.object(sync_invoker, "invoke_many") as rpc_call:
-            with self.assertRaisesRegex(RuntimeError, "inside BlockX functions"):
+            with self.assertRaisesRegex(RuntimeError, "only be called from a notebook"):
                 function.call_many([("space.fn",)])
             rpc_call.assert_not_called()
+
+    def test_call_many_rejects_more_than_ten_calls_before_rpc(self):
+        with patch.object(sync_invoker, "invoke_many") as rpc_call:
+            with self.assertRaisesRegex(ValueError, "at most 10 calls, got 11"):
+                function.call_many([("space.fn", i) for i in range(11)])
+            with self.assertRaisesRegex(ValueError, "at most 10 calls, got 11"):
+                function.call_many(("space.fn", i) for i in range(11))
+            rpc_call.assert_not_called()
+
+    def test_call_many_sends_ten_calls_with_default_timeout(self):
+        def fake_invoke_many(calls, deadline_unix_ms, fail_fast, rpc_timeout):
+            self.assertGreater(deadline_unix_ms, 0)
+            self.assertEqual(rpc_timeout, function._DEFAULT_TIMEOUT + function._RPC_TIMEOUT_BUFFER)
+            self.assertTrue(fail_fast)
+            return pb.InvokeManyResponse(first_error_index=-1, items=[
+                pb.InvokeManyItem(index=i, function_id=fid, success=True, result_json=args)
+                for i, (fid, args) in enumerate(calls)
+            ])
+
+        with patch.object(sync_invoker, "invoke_many", side_effect=fake_invoke_many):
+            results = function.call_many([("space.fn", i) for i in range(10)])
+        self.assertEqual(results, [[i] for i in range(10)])
 
     def test_sdk_uses_one_batch_and_preserves_failures(self):
         with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor() as pool:

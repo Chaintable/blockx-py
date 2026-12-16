@@ -2,13 +2,13 @@
 
     from blockx import function
     function.call("space.name", 1, 2, 3)
+    a, b = function.call_many([("space.fn1", 1), ("space.fn2", 2)])   # notebook only, <= 10
 
 Every way of running a function names it by its registered id: nothing in the SDK ships source
 code to the server, which refuses inline code outside its dedicated function-testing deployment.
 """
 
 import json
-import math
 import os
 import time
 from typing import Any
@@ -18,6 +18,9 @@ from typing import Any
 # business deadline at 5s, so keep the default at or below that.
 _DEFAULT_TIMEOUT = 5.0
 _RPC_TIMEOUT_BUFFER = 5.0
+
+# Largest batch function.call_many accepts. BlockX itself takes more; 10 is the product limit.
+CALL_MANY_MAX_CALLS = 10
 
 
 # ===========================================================================
@@ -168,28 +171,37 @@ def call(function_id: str, *args, timeout: float = _DEFAULT_TIMEOUT) -> Any:
     return _decode_result(resp.result_json)
 
 
-def call_many(calls, *, timeout=None, raise_on_error: bool = True) -> list:
-    """Run registered functions concurrently from a Notebook or Open API client.
+def call_many(calls, *, timeout: float = _DEFAULT_TIMEOUT, raise_on_error: bool = True) -> list:
+    """Run up to 10 registered functions in parallel; returns their values in input order.
 
-    Each item is a (function_id, *args) tuple or list. Results follow input
-    order. timeout is a shared deadline in seconds. With raise_on_error=False,
-    failed slots contain FunctionInvokeError instances.
+    Only callable from outside BlockX (a notebook or script). Code running inside a function --
+    whether started by a sync call or by a task -- can only use function.call.
+
+    Args:
+        calls:          (function_id, *args) tuples, at most 10; each one takes the same arguments
+                        as function.call.
+        timeout:        seconds shared by the whole batch, converted like function.call's.
+                        0/None uses the server default.
+        raise_on_error: True raises the first failed item's FunctionInvokeError (its index and
+                        function_id say which one) as soon as it fails; BlockX cancels the rest.
+                        False puts a FunctionInvokeError in each failed slot and keeps the other
+                        values.
     """
     if _in_executor_runtime():
-        raise RuntimeError("function.call_many is unavailable inside BlockX functions")
+        raise RuntimeError(
+            "function.call_many can only be called from a notebook; "
+            "inside a function use function.call"
+        )
 
     if not isinstance(raise_on_error, bool):
         raise TypeError("raise_on_error must be a bool")
-    if timeout is not None:
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-            raise TypeError("timeout must be a positive number or None")
-        if not 0 < timeout <= (2**63 - 1) // 1000 or not math.isfinite(timeout):
-            raise ValueError("timeout must be a positive finite number")
-        deadline_ms = min(_deadline_ms(timeout), 2**63 - 1)
-    else:
-        deadline_ms = 0
     if isinstance(calls, (str, bytes, bytearray, dict)):
-        raise TypeError("calls must be an iterable of (function_id, *args) tuples")
+        raise TypeError("calls must be a list of (function_id, *args) tuples")
+    calls = list(calls)
+    if len(calls) > CALL_MANY_MAX_CALLS:
+        raise ValueError(
+            f"function.call_many takes at most {CALL_MANY_MAX_CALLS} calls, got {len(calls)}"
+        )
 
     encoded = []
     for index, entry in enumerate(calls):
@@ -197,8 +209,6 @@ def call_many(calls, *, timeout=None, raise_on_error: bool = True) -> list:
             raise TypeError(f"call_many[{index}] must be a (function_id, *args) tuple or list")
         if not entry or not isinstance(entry[0], str) or not entry[0].strip():
             raise ValueError(f"call_many[{index}] must start with a non-empty function_id string")
-        if index == 256:
-            raise ValueError("call_many batch size exceeds 256")
         encoded.append((entry[0], _encode_args(entry[1:])))
     if not encoded:
         return []
@@ -207,7 +217,8 @@ def call_many(calls, *, timeout=None, raise_on_error: bool = True) -> list:
     from blockx._grpc_client.blockx import sync_invoker
 
     try:
-        resp = sync_invoker.invoke_many(encoded, deadline_ms, raise_on_error, _rpc_timeout(timeout))
+        resp = sync_invoker.invoke_many(encoded, _deadline_ms(timeout), raise_on_error,
+                                        _rpc_timeout(timeout))
     except grpc.RpcError as exc:
         raise _rpc_error(exc) from exc
 
