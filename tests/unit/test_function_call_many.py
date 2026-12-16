@@ -1,3 +1,4 @@
+import itertools
 import os
 import tempfile
 import unittest
@@ -54,11 +55,17 @@ class TestFunctionCallMany(unittest.TestCase):
             rpc_call.assert_not_called()
 
     def test_call_many_rejects_more_than_ten_calls_before_rpc(self):
+        def endless():
+            for pulled in itertools.count(1):
+                if pulled > 11:
+                    raise AssertionError("call_many read past the 11th call")
+                yield ("space.fn", pulled)
+
         with patch.object(sync_invoker, "invoke_many") as rpc_call:
             with self.assertRaisesRegex(ValueError, "at most 10 calls, got 11"):
                 function.call_many([("space.fn", i) for i in range(11)])
-            with self.assertRaisesRegex(ValueError, "at most 10 calls, got 11"):
-                function.call_many(("space.fn", i) for i in range(11))
+            with self.assertRaisesRegex(ValueError, "at most 10 calls, got more than 10"):
+                function.call_many(endless())
             rpc_call.assert_not_called()
 
     def test_call_many_sends_ten_calls_with_default_timeout(self):

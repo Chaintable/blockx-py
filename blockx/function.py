@@ -8,6 +8,7 @@ Every way of running a function names it by its registered id: nothing in the SD
 code to the server, which refuses inline code outside its dedicated function-testing deployment.
 """
 
+import itertools
 import json
 import os
 import time
@@ -197,11 +198,13 @@ def call_many(calls, *, timeout: float = _DEFAULT_TIMEOUT, raise_on_error: bool 
         raise TypeError("raise_on_error must be a bool")
     if isinstance(calls, (str, bytes, bytearray, dict)):
         raise TypeError("calls must be a list of (function_id, *args) tuples")
-    calls = list(calls)
+    size = len(calls) if hasattr(calls, "__len__") else None
+    # Read at most one past the limit, so an endless generator is refused instead of filling
+    # memory.
+    calls = list(itertools.islice(calls, CALL_MANY_MAX_CALLS + 1))
     if len(calls) > CALL_MANY_MAX_CALLS:
-        raise ValueError(
-            f"function.call_many takes at most {CALL_MANY_MAX_CALLS} calls, got {len(calls)}"
-        )
+        got = size if size is not None else f"more than {CALL_MANY_MAX_CALLS}"
+        raise ValueError(f"function.call_many takes at most {CALL_MANY_MAX_CALLS} calls, got {got}")
 
     encoded = []
     for index, entry in enumerate(calls):

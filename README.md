@@ -68,7 +68,10 @@ first, second = function.call_many([
 - 一次请求提交整批，blockx 并行执行，结果按输入顺序返回。`timeout` 整批共用，默认值和 `function.call` 一样是 5 秒。
 - 默认任一项失败就立即抛 `FunctionInvokeError`，带从 0 开始的 `index` 和 `function_id`，其余还在跑的调用由 blockx 取消。
 - `raise_on_error=False`：失败位置放 `FunctionInvokeError` 对象，其余位置照常返回结果。
-- 单项错误的 `code`、`origin`、`message` 和 `function.call` 完全一致，`origin` 区分函数自身错误（`FAILURE_ORIGIN_USER`）和系统错误。整次请求失败（如服务不可用）两种模式都抛异常，`code` 是 gRPC 状态名。整批不自动重试，避免已执行的项重跑。
+- 错误分三种，按 `code` 处理时注意区别：
+  - 执行阶段失败（函数自己抛错、超时等）：和 `function.call` 一致，例如 `FAILURE_CODE_CALL_FAILED` + `FAILURE_ORIGIN_USER`。
+  - 单项准入失败（函数不存在、容量不足等）：`function.call` 拿到的是 gRPC 状态，`call_many` 拿到的是服务端转换后的单项错误。例如函数不存在时，`function.call` 是 `NOT_FOUND`、`origin` 为空，`call_many` 是 `FAILURE_CODE_CODE_LOAD_FAILED` + `FAILURE_ORIGIN_USER`；容量不足时，`call_many` 是 `FAILURE_CODE_EXECUTOR_CAPACITY_EXHAUSTED` + `FAILURE_ORIGIN_CAPACITY`（`retryable=True`）。直接照搬判断 `NOT_FOUND` 的代码会漏掉这类错误。
+  - 整批请求失败（如服务不可用、整批参数错误）：两种模式都抛异常，`code` 是 gRPC 状态名，`origin` 为空。整批不自动重试，避免已执行的项重跑。
 
 ## 快速上手
 
