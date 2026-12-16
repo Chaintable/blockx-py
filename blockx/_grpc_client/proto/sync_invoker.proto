@@ -4,9 +4,8 @@ package syncinvoker.v1;
 
 option go_package = "blockx/api/grpc/syncinvoker/syncinvokerpb";
 
-// SyncInvokerService exposes synchronous function-call entry points: one gRPC
-// unary request executes one top-level call and returns its result, a
-// troubleshooting call_id, and execution-attributed duration in the same RPC.
+// SyncInvokerService executes one or more top-level calls per unary RPC.
+// Each call reports its result, troubleshooting call_id and attributed duration.
 //
 // The Open-API path (Invoke) and the page-debug path (DebugInvoke) are
 // deliberately split into separate RPCs with their own request/response
@@ -35,6 +34,10 @@ service SyncInvokerService {
   // when this instance runs no auditor (audit mode off), UNAVAILABLE on an auditor
   // outage, INVALID_ARGUMENT for an empty source_code.
   rpc Precheck(PrecheckRequest) returns (PrecheckResponse);
+
+  // InvokeMany runs a batch of registered function calls in parallel under one
+  // shared deadline and returns results in exact input order.
+  rpc InvokeMany(InvokeManyRequest) returns (InvokeManyResponse);
 }
 
 // --- Open-API path ---
@@ -131,4 +134,34 @@ message AuditFinding {               // one deterministic audit violation (stabl
   int32 line = 2;
   int32 col = 3;
   string message = 4;
+}
+
+// --- Batch parallel invocation (function.call_many) ---
+
+message InvokeManyRequest {
+  repeated InvokeManyCall calls = 1; // ordered list of registered function calls
+  int64 deadline_unix_ms = 2;        // shared absolute deadline; 0 = server default
+  bool fail_fast = 3;                // true: cancel remaining on first failure; false: collect all
+}
+
+message InvokeManyCall {
+  string function_id = 1;            // registered function resolved at batch epoch
+  bytes args_json = 2;               // JSON array raw bytes
+}
+
+message InvokeManyItem {
+  int32 index = 1;                   // 0-based position in InvokeManyRequest.calls
+  string function_id = 2;
+  string call_id = 3;                // troubleshooting id when dispatched
+  bool success = 4;
+  bytes result_json = 5;             // set when success=true
+  Failure failure = 6;               // set when success=false
+  int64 execution_duration_ms = 7;
+  int64 queue_wait_ms = 8;
+}
+
+message InvokeManyResponse {
+  repeated InvokeManyItem items = 1; // exact input order
+  int32 first_error_index = 2;       // -1 when all items succeeded
+  int64 execution_duration_ms = 3;   // total attributed execution duration across items
 }
