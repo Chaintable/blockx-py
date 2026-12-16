@@ -1786,7 +1786,9 @@ class BackfillResult:
         uncompared = self.uncompared_ranges or []
         verify = self.mode == VERIFY_ONLY
         out = []
-        if verify:
+        if self.bundle_summary is None:
+            out.append(f"  mode {self.mode}: no whole bundle in this range, so nothing was compared")
+        elif verify:
             out.append(f"  mode verify_only, nothing written: compared {compared:,} bundles, "
                        f"{compared - differ:,} match, {differ:,} differ")
         else:
@@ -2081,7 +2083,8 @@ class Pipeline:
             how += (f"; the newest whole bundle ends within {BUNDLE_HEAD_MARGIN} blocks of where "
                     f"upstream is ready, so it goes one at a time too")
         if mode != DIRECT:
-            how += f"; mode {mode}: whole bundles are compared"
+            how += (f"; mode {mode}: whole bundles are compared" if n_batched
+                    else f"; mode {mode}: no whole bundle to compare")
             if n_tail:
                 how += ("; the blocks run one at a time cannot be compared and are written "
                         "directly" if mode == IF_CHANGED else

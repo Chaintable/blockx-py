@@ -119,6 +119,16 @@ def test_everything_compared_and_equal_is_matched(run):
     assert result.is_matched is True and result.mismatched_ranges == []
 
 
+def test_a_range_without_a_whole_bundle_says_nothing_was_compared(run, capsys):
+    result = _pipe().backfill(5500, 5600, mode="if_changed")
+    assert run["bundle_handler"] is None and run["blocks"] == list(range(5500, 5601))
+    assert result.is_matched is None and result.uncompared_ranges == [(5500, 5600)]
+    out = capsys.readouterr().out
+    assert "no whole bundle to compare" in out
+    assert "no whole bundle in this range, so nothing was compared" in out
+    assert "compared 0 bundles" not in out
+
+
 # ---------------------------------------------------------------- BackfillResult
 
 def test_failures_keep_the_mode_in_the_rerun_hint():
