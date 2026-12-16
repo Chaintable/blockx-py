@@ -47,6 +47,11 @@ BATCH = 300                       # heights per catch-up batch (= scan batch = s
 # block instead. BlockDB leaves a table's newest heights unmerged (single-height `_height` rows,
 # open to a reorg), so their bundle is not settled yet.
 BUNDLE_HEAD_MARGIN = 10
+# backfill: likewise for a whole bundle whose last block is younger than this. A bundle task reads
+# the bundle's lake file, which BlockDB exports only some minutes after the bundle fills; until
+# then the task fails with "bundle file not found". Measured on 14 chains (287 bundles): the file
+# shows up 4.4 minutes after the bundle's last block at the median, 8.3 at p90, 10.2 at most.
+BUNDLE_HEAD_EXPORT_S = 15 * 60
 RESCAN_S = 60                     # how often to rescan the target `_height` while backfilling blocks (to see how far others got)
 # Look-back is a **number of blocks** now, not seconds: that is what Subscribe takes, and it is
 # resolved per table against that table's own chain, so one number means the same thing whatever
@@ -625,6 +630,13 @@ def _triple_age_s(triple):
         return None
 
 
+def _block_age_s(chain, height):
+    """Seconds since block `height` of `chain.block.<chain>` (None when it has no row for it or
+    its timestamp cannot be read)."""
+    triple = _fetch_heights(chain, [height]).get(height)
+    return _triple_age_s(triple) if triple else None
+
+
 def _contiguous_triples(chain, start, end):
     """The triples of `[start, end]` from `chain.block.<chain>`, cut at the first missing height,
     so a batch never skips one. [] only if `start` itself is still missing after
@@ -882,16 +894,22 @@ def _split_bundle_range(start, end):
     return (first_full, last_full), block_ranges
 
 
-def _split_for_backfill(start, end, ready, online_start):
-    """`_split_bundle_range`, except that the whole bundles ending within BUNDLE_HEAD_MARGIN
-    blocks of `ready` (how far upstream is ready) go to the block ranges instead.
+def _split_for_backfill(start, end, ready, online_start, age_s=None):
+    """`_split_bundle_range`, except that the newest whole bundles go to the block ranges instead:
+    those ending within BUNDLE_HEAD_MARGIN blocks of `ready` (how far upstream is ready), and
+    those whose last block is younger than BUNDLE_HEAD_EXPORT_S.
 
     The newest heights of a table are not merged into its bundle yet, so a bundle ending there is
-    not settled. Only bundles at or above `online_start` move: below it a block task is refused,
+    not settled; and a bundle that filled only minutes ago has no lake file yet, so its bundle task
+    would fail. Only bundles at or above `online_start` move: below it a block task is refused,
     so a bundle there stays a bundle.
 
+    `age_s(height)` gives the seconds since that block (None when it cannot tell, which keeps the
+    bundle a bundle); without it only the block margin applies.
+
     E.g. ready = end = 6,005: the bundle 5,001-6,000 ends 5 blocks short of it and runs block by
-    block together with 6,001-6,005; with ready = end = 6,100 only 6,001-6,100 does.
+    block together with 6,001-6,005; with ready = end = 6,100 only 6,001-6,100 does, unless block
+    6,000 is younger than BUNDLE_HEAD_EXPORT_S.
     """
     full, ranges = _split_bundle_range(start, end)
     if full is None:
@@ -899,8 +917,12 @@ def _split_for_backfill(start, end, ready, online_start):
     first, last = full
     while last >= first:
         lo, hi = bundle_height_range(last)
-        if hi <= ready - BUNDLE_HEAD_MARGIN or lo < online_start:
+        if lo < online_start:
             break
+        if hi <= ready - BUNDLE_HEAD_MARGIN:
+            age = age_s(hi) if age_s is not None else None
+            if age is None or age >= BUNDLE_HEAD_EXPORT_S:
+                break
         last -= 1
     if last == full[1]:
         return full, ranges
@@ -1892,8 +1914,8 @@ class Pipeline:
           a week back) a start or end in the middle of a bundle is widened to that bundle's edge,
           and the widened range is printed. See _widen_to_bundles.
         - **The newest bundles run block by block**: a whole bundle ending within
-          BUNDLE_HEAD_MARGIN blocks of where upstream is ready goes to the block stage. See
-          _split_for_backfill.
+          BUNDLE_HEAD_MARGIN blocks of where upstream is ready, or whose last block is younger
+          than BUNDLE_HEAD_EXPORT_S, goes to the block stage. See _split_for_backfill.
 
         Returns a BackfillResult (the bundle stage's BackfillSummary + the head/tail block stage's
         statistics) for callers that want to inspect ok / written_rows programmatically.
@@ -1964,7 +1986,9 @@ class Pipeline:
         t_all = time.monotonic()
         trigger_sources = self._trigger_sources()
         kind = _target_kind(self.target)   # queried once, used by both stages
-        full_bundles, block_ranges = _split_for_backfill(start, end, source_ready, online_start)
+        chain = self._chain()
+        full_bundles, block_ranges = _split_for_backfill(
+            start, end, source_ready, online_start, age_s=lambda h: _block_age_s(chain, h))
 
         n_batched = (full_bundles[1] - full_bundles[0] + 1) * BUNDLE_SIZE if full_bundles else 0
         n_tail = sum(hi - lo + 1 for lo, hi in block_ranges)
@@ -1975,8 +1999,10 @@ class Pipeline:
         else:
             how = f"all {n_batched:,} blocks in bulk (fast)"
         if full_bundles != _split_bundle_range(start, end)[0]:
-            how += (f"; the newest whole bundle ends within {BUNDLE_HEAD_MARGIN} blocks of where "
-                    f"upstream is ready, so it goes one at a time too")
+            how += (f"; the newest whole bundles go one at a time too (ending within "
+                    f"{BUNDLE_HEAD_MARGIN} blocks of where upstream is ready, or filled less than "
+                    f"{BUNDLE_HEAD_EXPORT_S // 60} minutes ago, so their lake file may not be "
+                    f"exported yet)")
         origin_note = f", start height {origin:,}" if origin else ""
         print(f"[backfill] {self.target} <- {', '.join(self._source_names())}"
               f" (upstream ready up to {source_ready:,}{origin_note}) | "
@@ -2008,9 +2034,7 @@ class Pipeline:
         failed_triples = {}   # height -> triple, kept for the final retries (rescanning is not worth it)
         bundle_only = {}      # height -> failure refused below the online start height: never retried
         missing = set()       # heights chain.block had no row for: no block id, so nothing to submit
-        chain = None
         if block_ranges:
-            chain = self._chain()
             total_tail = sum(hi - lo + 1 for lo, hi in block_ranges)
             t0 = time.monotonic()
             first_batch = bundle_summary is None   # no bundle stage before this -> this is the run's first batch
