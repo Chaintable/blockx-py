@@ -52,6 +52,12 @@ RESCAN_S = 60                     # how often to rescan the target `_height` whi
 # resolved per table against that table's own chain, so one number means the same thing whatever
 # the block time is.
 DEFAULT_LOOKBACK = 100               # update()'s default, and the overlap window at the realtime seam
+# Subscribe replays at most this far back (BlockDB's subscribe.max_lookback) and refuses a lookback
+# whose first block is older with INVALID_ARGUMENT. On a slow chain DEFAULT_LOOKBACK blocks can
+# span more than that (metis: about 36s a block, so 100 blocks is about an hour), so the replay is
+# trimmed to the blocks inside it (see _fit_lookback).
+SUBSCRIBE_MAX_LOOKBACK_S = 60 * 60
+SUBSCRIBE_LOOKBACK_SLACK_S = 5 * 60  # kept clear of that limit: clocks differ, and the window ages until the server checks it
 PROGRESS_INTERVAL_S = 5              # update progress print interval (seconds): too dense floods, too sparse looks dead
 IDLE_CHECK_S = 3 * 60                # realtime phase: self-check after this long without a block (who are we waiting on / did we miss one)
 REALTIME_POLL_S = 1                  # realtime phase: how often the main thread looks at finished block tasks while no block arrives
@@ -623,6 +629,40 @@ def _triple_age_s(triple):
         return max(0.0, time.time() - _to_epoch_s(triple.get("timestamp")))
     except (TypeError, ValueError):
         return None
+
+
+def _fit_lookback(chain, lookback):
+    """How many of the newest `lookback` blocks of `chain` a Subscribe can replay: the most whose
+    first block is younger than SUBSCRIBE_MAX_LOOKBACK_S less SUBSCRIBE_LOOKBACK_SLACK_S. 0 when
+    even the newest block is older than that (the subscription then starts live); `lookback`
+    itself when it cannot tell, so a failed read never changes what is asked for.
+
+    The server places a lookback the same way: it walks back from the newest block of
+    `chain.block` and dates the first block of the window. Blocks it has no row for are skipped
+    here, so the count always starts on a block it can date.
+    """
+    if lookback <= 0:
+        return lookback
+    try:
+        covered = _covered_intervals(_chain_block_table(chain, wait_out_throttle=False),
+                                     wait_out_throttle=False)
+        head = covered[-1][1] if covered else 0
+        if head <= 0:
+            return lookback
+        triples = _fetch_block_triples(chain, max(0, head - lookback + 1), head,
+                                       wait_out_throttle=False)
+    except Exception:  # noqa: BLE001 -- best effort: subscribe as asked
+        return lookback
+    budget = SUBSCRIBE_MAX_LOOKBACK_S - SUBSCRIBE_LOOKBACK_SLACK_S
+    fit = 0
+    for t in sorted(triples, key=lambda t: t["height"], reverse=True):
+        age = _triple_age_s(t)
+        if age is None:
+            return lookback
+        if age > budget:
+            break
+        fit = head - t["height"] + 1
+    return min(fit, lookback)
 
 
 def _contiguous_triples(chain, start, end):
@@ -2501,6 +2541,7 @@ class Pipeline:
         readiness = RowsReady if self.readiness is None else self.readiness
         sources = self._source_names()
         watched = self._upstream_names()   # sources + requires, deduplicated (a dual-membership table is subscribed once)
+        lookback = self._replay_count(lookback)
         print(f"[update][realtime] subscribing to {', '.join(watched)}"
               f" (replaying the last {lookback} blocks first, an overlap window as an idempotency "
               f"safety net){', early read on' if readiness is not Committed else ''}, processing block by "
@@ -2676,6 +2717,22 @@ class Pipeline:
             # and closing it from the main thread hits "generator already executing".
             sub.close()
             pump.join(timeout=PUMP_JOIN_S)
+
+    def _replay_count(self, lookback):
+        """`lookback` trimmed to what Subscribe will replay on this pipeline's chain (see
+        _fit_lookback), saying so when it is trimmed. Unchanged without block sources."""
+        try:
+            chain = self._chain()
+        except RuntimeError:
+            return lookback
+        fit = _fit_lookback(chain, lookback)
+        if fit < lookback:
+            print(f"[update][realtime] replaying {fit} blocks instead of {lookback}: on {chain} "
+                  f"{lookback} blocks reach back further than the "
+                  f"{SUBSCRIBE_MAX_LOOKBACK_S // 60} minutes a subscription replays at most "
+                  f"(on a block target the hole repair fills any height this leaves out)",
+                  flush=True)
+        return fit
 
     def update(self, lookback=DEFAULT_LOOKBACK):
         """Realtime plus a one-off block catch-up before it starts (see docs/pipeline-plan.md §3).
