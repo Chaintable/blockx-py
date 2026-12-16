@@ -79,6 +79,9 @@ _CALL_FAILED_BY_MESSAGE = (
      "recovers."),
 )
 
+# A row the comparison cannot hash: which rows those are depends on the data, like CALL_FAILED.
+_COMPARISON_ROW_FAILURE = re.compile(r"hash bundle \d+ rows|bundle digest row \d+", re.IGNORECASE)
+
 # The comparing write modes (if_changed / verify_only) report every failure of their own as
 # PLUGIN_FAILED, whose plain meaning ("the rows do not fit the target table") points the wrong
 # way for them; the worker's message is the only thing that tells them apart.
@@ -88,7 +91,7 @@ _PLUGIN_FAILED_BY_MESSAGE = (
      "on an event or state table with a block_timestamp column and an id type the comparison "
      "supports (the message names what is missing). A rerun will not help; use the default mode "
      "for this table."),
-    (re.compile(r"hash bundle \d+ rows|bundle digest row \d+", re.IGNORECASE),
+    (_COMPARISON_ROW_FAILURE,
      "hashing this bundle's rows for the comparison failed, so nothing was written. Usually a row "
      "your function returned cannot be compared: it has no block_id to place it by, its block is "
      "not in chain.block for this bundle, or one of its values cannot be hashed exactly. The "
@@ -118,6 +121,11 @@ def meaning(code, message="") -> str:
             if pattern.search(str(message)):
                 return text
     return _MEANINGS.get(code or "", "")
+
+
+def is_comparison_row_failure(code, message="") -> bool:
+    """A comparing write mode failed on rows it cannot hash -- data, not configuration."""
+    return code == "PLUGIN_FAILED" and bool(_COMPARISON_ROW_FAILURE.search(str(message or "")))
 
 
 def with_meaning(code, message="") -> str:

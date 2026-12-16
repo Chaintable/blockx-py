@@ -27,7 +27,8 @@ from typing import List, Optional
 from blockx._async_engine import map_submit
 from blockx._bundle import bundle_height_range
 from blockx._errors import failure_of
-from blockx._failure_codes import meaning, meaning_lines, one_line, with_meaning
+from blockx._failure_codes import (is_comparison_row_failure, meaning, meaning_lines, one_line,
+                                   with_meaning)
 from blockx._task import BLOCK_ONLY_HANDLERS, TaskBuilder, handler_proto_type
 
 DEFAULT_RETRY = 2
@@ -125,6 +126,8 @@ class BackfillSummary:
     failure_details: List[BackfillFailure] = field(default_factory=list)
     wall_seconds: float = 0.0
     written_rows: int = 0        # total rows actually persisted (sum of each bundle's handler_result.written_rows)
+    # bundles a comparing write mode (if_changed / verify_only) found different from the table
+    mismatched_bundles: List[int] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -137,11 +140,13 @@ class BackfillSummary:
         The contract is that retry_summary covers **exactly** the whole of self.failed_bundles, so
         the remaining failures are taken straight from retry_summary (including the newest failure
         reasons). total stays put -- it is this run's size and does not change with retries;
-        succeeded / written_rows / wall_seconds accumulate.
+        succeeded / written_rows / wall_seconds / mismatched_bundles accumulate.
         """
         recovered = retry_summary.succeeded
         self.succeeded += recovered
         self.written_rows += retry_summary.written_rows
+        self.mismatched_bundles = sorted(set(self.mismatched_bundles)
+                                         | set(retry_summary.mismatched_bundles))
         self.wall_seconds += retry_summary.wall_seconds
         self.failed = retry_summary.failed
         self.failed_bundles = sorted(retry_summary.failed_bundles)
@@ -160,6 +165,8 @@ class BackfillSummary:
             f"  submitted / submit failed = {self.succeeded} / {self.failed}  (failure rate {rate:.1f}%)",
             f"  rows written as reported by worker = {self.written_rows}",
         ]
+        if self.mismatched_bundles:
+            lines.append(f"  bundles that differ from the table = {self.mismatched_bundles}")
         if self.failed:
             lines.append(f"  failure codes  = {dict(self.failure_codes)}")
             lines.extend(meaning_lines(self.failure_codes))
@@ -187,9 +194,18 @@ def _written_rows(result) -> int:
     return 0
 
 
+def _is_matched(result):
+    """The handler result's `is_matched` (a comparing write mode); None when there is none."""
+    hr = getattr(result, "handler_result", None)
+    if isinstance(hr, dict) and isinstance(hr.get("is_matched"), bool):
+        return hr["is_matched"]
+    return None
+
+
 async def _run_one(bundle_id, config, handler, retry, timeout, gate):
     """Submit a single bundle, retrying at most `retry` times. Returns
-    (bundle_id, ok, code, msg, written).
+    (bundle_id, ok, code, msg, written, matched) -- matched is the handler result's `is_matched`
+    (None when the handler did not compare).
 
     config.for_bundle(n) only fills a bundle id into the template (pure memory, no IO), so the
     whole coroutine makes exactly one network round trip: submitting the task. Every attempt
@@ -206,7 +222,7 @@ async def _run_one(bundle_id, config, handler, retry, timeout, gate):
             # _route_cluster in blockx/_task.py.
             result = await task.submit_async(timeout=timeout, gate=gate)
             if bool(result.task_result.success):
-                return (bundle_id, True, None, "", _written_rows(result))
+                return (bundle_id, True, None, "", _written_rows(result), _is_matched(result))
             last_code = getattr(result.task_result, "failure_code", "") or "UNKNOWN"
             last_message = one_line(
                 getattr(result.task_result, "failure_message", "")
@@ -215,7 +231,7 @@ async def _run_one(bundle_id, config, handler, retry, timeout, gate):
             raise
         except Exception as e:  # noqa: BLE001 -- any submit exception becomes a failure code, keep retrying
             last_code, last_message = failure_of(e)
-    return (bundle_id, False, last_code, last_message, 0)
+    return (bundle_id, False, last_code, last_message, 0, None)
 
 
 def _check_handler(handler):
@@ -299,9 +315,10 @@ def run_bundle_ids(
     explained = set()
     with closing(runs):
         done = 0
-        for bundle_id, ok, code, message, written in runs:
+        for bundle_id, ok, code, message, written, matched in runs:
+            data_failure = code in CALLS_ALREADY_RAN or is_comparison_row_failure(code, message)
             if (not ok and done == 0 and abort_if_first_fails and len(bundle_ids) > 1
-                    and code not in CALLS_ALREADY_RAN):
+                    and not data_failure):
                 # Failing on the very first one usually means a config problem (missing function /
                 # unwritable target / wrong arguments), and the next hundreds would hit the same
                 # wall. map_submit runs the first item alone before spreading the rest, so nothing
@@ -315,19 +332,21 @@ def run_bundle_ids(
                       f"backfill_block_bundles(..., abort_if_first_fails=False) skips this check "
                       f"(Pipeline.backfill always runs it)."
                 )
-            if not ok and done == 0 and abort_if_first_fails and code in CALLS_ALREADY_RAN:
+            if not ok and done == 0 and abort_if_first_fails and data_failure:
                 # Said once, where the abort would have been: otherwise a reader who knows about
                 # the trial run wonders why it did not fire.
                 print(
-                    f"[backfill] the first bundle failed with {code} -- the function ran and "
-                    f"raised on some rows, which is not the config problem the trial-run check "
-                    f"looks for, so the run continues. Every failure is collected and reported "
-                    f"in the summary at the end.",
+                    f"[backfill] the first bundle failed with {code} -- it failed on some of its "
+                    f"rows, which is not the config problem the trial-run check looks for, so "
+                    f"the run continues. Every failure is collected and reported in the summary "
+                    f"at the end.",
                     flush=True,
                 )
             if ok:
                 summary.succeeded += 1
                 summary.written_rows += written
+                if matched is False:
+                    summary.mismatched_bundles.append(bundle_id)
             else:
                 summary.failed += 1
                 summary.failed_bundles.append(bundle_id)
@@ -358,6 +377,7 @@ def run_bundle_ids(
 
     summary.wall_seconds = time.monotonic() - t0
     summary.failed_bundles.sort()
+    summary.mismatched_bundles.sort()
     summary.failure_details.sort(key=lambda d: d.bundle_id)
     return summary
 
