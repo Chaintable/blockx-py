@@ -970,9 +970,12 @@ class _Announcements:
     a deferred height -- whose id is read back from chain.block, not taken from the event --
     from looking replaced by its own event.
 
-    Only the last KEEP heights are remembered; a forgotten height reads as not replaced, which is
-    how every block behaved before. Thread-safe: the subscription thread announces, the event loop
-    asks.
+    It also records the newest announcement of each height handed to a task, so the main thread
+    can tell a height whose older block gave way is still waiting for its newer one (`waiting`).
+
+    Only the last KEEP heights are remembered; a forgotten height reads as not replaced and not
+    waiting, which is how every block behaved before. Thread-safe: the subscription thread
+    announces, the main thread hands over, the event loop asks.
     """
 
     KEEP = 10_000
@@ -981,24 +984,39 @@ class _Announcements:
         self._lock = threading.Lock()
         self._keep = keep
         self._seq = 0
-        self._latest = collections.OrderedDict()    # height -> number of its newest announcement
+        # height -> [number of its newest announcement, newest number handed to a task (0: none)]
+        self._heights = collections.OrderedDict()
 
     def announce(self, height) -> int:
         with self._lock:
             self._seq += 1
-            self._latest[height] = self._seq
-            self._latest.move_to_end(height)
-            while len(self._latest) > self._keep:
-                self._latest.popitem(last=False)
+            self._heights.setdefault(height, [0, 0])[0] = self._seq
+            self._heights.move_to_end(height)
+            while len(self._heights) > self._keep:
+                self._heights.popitem(last=False)
             return self._seq
 
     def latest(self, height):
         with self._lock:
-            return self._latest.get(height)
+            entry = self._heights.get(height)
+            return entry[0] if entry else None
 
     def replaced(self, height, seq) -> bool:
         with self._lock:
-            return self._latest.get(height, seq) > seq
+            entry = self._heights.get(height)
+            return entry is not None and entry[0] > seq
+
+    def handed_over(self, height, seq):
+        with self._lock:
+            entry = self._heights.get(height)
+            if entry is not None:
+                entry[1] = max(entry[1], seq)
+
+    def waiting(self, height) -> bool:
+        """Whether the newest announcement of `height` is not in a task yet."""
+        with self._lock:
+            entry = self._heights.get(height)
+            return entry is not None and entry[0] > entry[1]
 
 
 class _HoleRepair:
@@ -2578,6 +2596,10 @@ class Pipeline:
         if deferred is None:
             deferred = _Deferred()
         announcements = _Announcements()
+        # Heights whose older block gave way while the newer one is still queued: realtime has not
+        # finished them, but nothing in `running` says so. Without this the frontier handed to
+        # repair passes them and repair may run the height too.
+        given_way = set()
         pacer.set_age(0)   # realtime is always recent (Subscribe replays an hour at most)
         # Unbounded on purpose: with a bounded queue, a pump thread stuck in put() could not be
         # shut down when the main thread leaves. It does not grow past REALTIME_BACKLOG_MAX
@@ -2613,7 +2635,10 @@ class Pipeline:
             for fut in [f for f in running if f.done()]:
                 running.pop(fut)
                 height, ok, code, msg, _written = fut.result()
-                if not ok and code != REPLACED:   # a replaced block's height is the newer task's
+                if code == REPLACED:   # its height is the newer task's
+                    if repair is not None:   # only the frontier needs to know
+                        given_way.add(height)
+                elif not ok:
                     raise BlockBackfillError(height, code, msg)
 
         n = 0
@@ -2627,6 +2652,7 @@ class Pipeline:
             nonlocal n
             pacer.refresh_interval()   # cheap: only re-probes every INTERVAL_REFRESH_S
             height = triple["height"]
+            announcements.handed_over(height, seq)
             running[engine.spawn(_run_one_block_async(
                 triple, trigger_sources, make_handler, DEFAULT_BLOCK_RETRY, None, gate,
                 RETRY_BUDGET_S, pacer,
@@ -2646,9 +2672,11 @@ class Pipeline:
                 if backlog_watch is not None:
                     backlog_watch.check(sub)     # self-throttled; warns about a source far behind
                 if repair is not None:
-                    # the lowest height realtime has not finished: in flight, deferred, or the next
-                    # it gets from the queue
-                    unfinished = list(running.values())
+                    # the lowest height realtime has not finished: in flight, given way to a block
+                    # still queued, deferred, or the next it gets from the queue
+                    given_way.difference_update([h for h in given_way
+                                                 if not announcements.waiting(h)])
+                    unfinished = list(running.values()) + list(given_way)
                     low = deferred.lowest()
                     if low is not None:
                         unfinished.append(low)

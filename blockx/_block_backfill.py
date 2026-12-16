@@ -327,6 +327,10 @@ async def _run_one_block_async(triple, trigger_sources, make_handler, retry, tim
                 triple, trigger_sources, make_handler, timeout, gate)
         else:
             async with pacer.slot():
+                # a place can take a while (hole repair shares the pacer), and a replacement that
+                # came in meanwhile must still stop this attempt
+                if gone():
+                    break
                 started = time.monotonic()
                 ok, code, msg, written, deterministic = await _attempt_async(
                     triple, trigger_sources, make_handler, timeout, gate)

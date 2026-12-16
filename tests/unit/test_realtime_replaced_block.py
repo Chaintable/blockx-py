@@ -5,11 +5,14 @@ task must stop retrying -- it holds the realtime place the newer block waits for
 the reorged-out block no retry can succeed -- and its failure must not take the pipeline down.
 Pinned here:
   - the retry loop stops on a replacement: before the first attempt, after a failed attempt, in
-    the middle of a backoff wait, and when the budget runs out on the attempt the replacement came
-    in during; an attempt already running is never cut short;
+    the middle of a backoff wait, while a retry waits for a pacer place, and when the budget runs
+    out on the attempt the replacement came in during; an attempt already running is never cut
+    short;
   - the realtime loop: the replacement runs once the older block gives way (one block at a time:
     only after the older block's last attempt has ended) and the pipeline keeps going;
   - the replacement failing still raises -- that is how a restart fills the height;
+  - the frontier handed to hole repair stays at the height while its replacement is still queued
+    behind other heights, and moves on once the replacement is handed over;
   - A -> B -> A ends on A;
   - a deferred height, whose id comes from chain.block rather than from the event, is not taken
     for replaced by its own event;
@@ -135,6 +138,32 @@ def test_a_replacement_during_a_backoff_wait_ends_the_wait(clock, attempts):
     assert sum(clock.slept) == 20, "the 16s wait that began at 15s ends at 20s"
 
 
+def test_a_retry_waiting_for_a_place_makes_no_attempt_once_replaced(clock, attempts):
+    """Hole repair shares the pacer, so a retry can wait a while for a place."""
+    replaced = [False]
+
+    class Pacer:
+        def __init__(self):
+            self.entries = 0
+
+        @contextlib.asynccontextmanager
+        async def slot(self):
+            self.entries += 1
+            if self.entries == 2:      # the replacement comes in while the retry waits here
+                replaced[0] = True
+            yield
+
+        def record(self, *a):
+            pass
+
+    pacer = Pacer()
+    _h, _ok, code, _msg, _w = asyncio.run(bb._run_one_block_async(
+        triple("A"), [], lambda t: None, bb.DEFAULT_BLOCK_RETRY, None, None,
+        bb.RETRY_BUDGET_S, pacer, replaced=lambda: replaced[0]))
+    assert code == bb.REPLACED
+    assert attempts.ids == ["A"] and pacer.entries == 2
+
+
 def test_the_attempt_in_flight_is_not_cut_short(clock, attempts):
     replaced = [False]
     attempts.during = lambda t: replaced.__setitem__(0, True)
@@ -216,15 +245,16 @@ def node(monkeypatch, fast):
 
 
 class Event:
-    def __init__(self, block_id):
+    def __init__(self, block_id, height=H):
         self.block_id = block_id
-        self.block_height = H
+        self.block_height = height
         self.block_timestamp = TS
 
 
 class Sub:
-    """Plays `script`: a string announces that block at H, a callable runs first (waiting on the
-    node, say); then the stream ends. Records when each block was announced."""
+    """Plays `script`: a string announces that block at H, a (block id, height) pair announces it
+    at that height, a callable runs first (waiting on the node, say); then the stream ends.
+    Records when each block was announced."""
 
     def __init__(self, script):
         self.script = script
@@ -235,8 +265,9 @@ class Sub:
             if callable(step):
                 step()
             else:
-                self.announced[step].append(time.monotonic())
-                yield Event(step)
+                block_id, height = (step, H) if isinstance(step, str) else step
+                self.announced[block_id].append(time.monotonic())
+                yield Event(block_id, height)
 
     def close(self):
         pass
@@ -271,11 +302,26 @@ class FixedPacer:
         pass
 
 
-def run_realtime(monkeypatch, script, pacer=None, pipe=None):
+class Repair:
+    """Stands in for _HoleRepair: records every frontier realtime publishes."""
+
+    def __init__(self):
+        self.published = []                        # (when, frontier)
+
+    @property
+    def frontier(self):
+        return self.published[-1][1] if self.published else None
+
+    @frontier.setter
+    def frontier(self, value):
+        self.published.append((time.monotonic(), value))
+
+
+def run_realtime(monkeypatch, script, pacer=None, pipe=None, repair=None):
     sub = Sub(script)
     monkeypatch.setattr(P, "_subscribe", lambda *a: sub)
     pipe = pipe or Pipeline(sources=[{"table_id": SOURCE, "func_id": "demo.f"}], target=TARGET)
-    assert pipe._subscribe_and_process(lambda blk: None, 0, pacer=pacer) is False
+    assert pipe._subscribe_and_process(lambda blk: None, 0, pacer=pacer, repair=repair) is False
     return sub
 
 
@@ -314,6 +360,33 @@ def test_a_flip_back_ends_on_the_block_it_flipped_back_to(monkeypatch, node):
     assert ok[0][1] >= max(a[2] for a in node.runs("B")), "B gave way to the second A"
 
 
+def test_the_frontier_holds_the_height_while_its_replacement_is_queued(monkeypatch, node):
+    """B waits behind newer heights in the queue after A gave way; repair must not take H."""
+    newer = [(f"N{k}", H + k) for k in range(1, 6)]
+    for block_id, _height in newer:
+        node.accept(block_id)
+    node.accept("B")
+    repair = Repair()
+    run_realtime(monkeypatch, ["A", once(node.failed["A"]), *newer, "B", once(node.succeeded["B"])],
+                 repair=repair)
+
+    b_starts = min(a[1] for a in node.runs("B"))
+    before = [f for when, f in repair.published if when < b_starts and f is not None]
+    assert before and max(before) <= H
+    assert [a[0] for a in node.attempts if a[0] in ("A", "B") and a[3]] == ["B"]
+
+
+def test_the_frontier_moves_on_once_the_replacement_was_handed_over(monkeypatch, node):
+    """With two places B can finish before A gives way; H must not stay held after that."""
+    node.accept("B")
+    node.accept("N1")
+    repair = Repair()
+    run_realtime(monkeypatch, ["A", once(node.failed["A"]), "B", once(node.succeeded["B"]),
+                               lambda: time.sleep(0.2), ("N1", H + 1), once(node.succeeded["N1"])],
+                 pacer=FixedPacer(2), repair=repair)
+    assert repair.frontier > H
+
+
 def test_a_deferred_height_is_not_taken_for_replaced_by_its_own_event(monkeypatch, node):
     """Deferred heights are read back from chain.block, whose id need not match the event's."""
     monkeypatch.setattr(P, "REALTIME_BACKLOG_MAX", 0)          # every event is deferred
@@ -339,6 +412,20 @@ def test_announcements_go_by_order_not_by_block():
     assert not ann.replaced(H + 1, a1), "another height says nothing about this one"
 
 
+def test_a_height_waits_until_its_newest_announcement_is_handed_over():
+    ann = P._Announcements()
+    a = ann.announce(H)
+    ann.handed_over(H, a)
+    assert not ann.waiting(H)
+    b = ann.announce(H)
+    assert ann.waiting(H)
+    ann.handed_over(H, a)                     # handing over an older one changes nothing
+    assert ann.waiting(H)
+    ann.handed_over(H, b)
+    assert not ann.waiting(H)
+    assert not ann.waiting(H + 1)
+
+
 def test_a_forgotten_height_reads_as_not_replaced():
     ann = P._Announcements(keep=2)
     first = ann.announce(1)
@@ -347,3 +434,4 @@ def test_a_forgotten_height_reads_as_not_replaced():
     ann.announce(3)                           # height 1 drops out
     assert ann.latest(1) is None
     assert not ann.replaced(1, first)
+    assert not ann.waiting(1)
