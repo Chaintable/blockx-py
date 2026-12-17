@@ -10,6 +10,7 @@ blockdb-py is imported lazily: at runtime the Pipeline reads `_height`, opens su
 queries meta, all of which need blockdb-py, but `import blockx` must not hard-depend on it.
 """
 
+import collections
 import concurrent.futures
 import heapq
 import math
@@ -26,6 +27,7 @@ from blockx._async_engine import SlotGate, _LoopThread
 from blockx._backfill import backfill_block_bundles, run_bundle_ids, _fmt_duration
 from blockx._block_backfill import (
     DEFAULT_BLOCK_RETRY,
+    REPLACED,
     RETRY_BUDGET_S,
     BlockBackfillError,
     _run_one_block_async,
@@ -955,6 +957,61 @@ class _Deferred:
     def put_back(self, heights):
         for h in heights:
             self.add(h)
+
+
+class _Announcements:
+    """Per recent height, the number of its newest announcement, so a realtime task can tell its
+    block was replaced.
+
+    Every block the subscription hands over takes the next number; a task is replaced once its
+    height holds a larger number than its own. By order, not by block id: A -> B -> A must end on
+    the second A, and a deferred height's id comes from chain.block, not from its event.
+
+    `waiting` tells whether a height's newest announcement is not in a task yet, so the frontier
+    does not pass a height whose older block gave way. Only the last KEEP heights are kept; a
+    forgotten height is neither replaced nor waiting. Thread-safe: the subscription thread
+    announces, the main thread hands over, the event loop asks.
+    """
+
+    KEEP = 10_000
+
+    def __init__(self, keep=KEEP):
+        self._lock = threading.Lock()
+        self._keep = keep
+        self._seq = 0
+        # height -> [number of its newest announcement, newest number handed to a task (0: none)]
+        self._heights = collections.OrderedDict()
+
+    def announce(self, height) -> int:
+        with self._lock:
+            self._seq += 1
+            self._heights.setdefault(height, [0, 0])[0] = self._seq
+            self._heights.move_to_end(height)
+            while len(self._heights) > self._keep:
+                self._heights.popitem(last=False)
+            return self._seq
+
+    def latest(self, height):
+        with self._lock:
+            entry = self._heights.get(height)
+            return entry[0] if entry else None
+
+    def replaced(self, height, seq) -> bool:
+        with self._lock:
+            entry = self._heights.get(height)
+            return entry is not None and entry[0] > seq
+
+    def handed_over(self, height, seq):
+        with self._lock:
+            entry = self._heights.get(height)
+            if entry is not None:
+                entry[1] = max(entry[1], seq)
+
+    def waiting(self, height) -> bool:
+        """Whether the newest announcement of `height` is not in a task yet."""
+        with self._lock:
+            entry = self._heights.get(height)
+            return entry is not None and entry[0] > entry[1]
 
 
 class _HoleRepair:
@@ -2489,6 +2546,10 @@ class Pipeline:
         block rate, 2 blocks/s)), backlog or not. A block that still fails
         after RETRY_BUDGET_S raises BlockBackfillError exactly as before (the caller dies and the
         restart's catch-up fills that height); the others still running are cancelled with it.
+
+        **A replaced block gives way**: once the subscription announces a height again with
+        another block (`_Announcements`), the older block is not retried and its failure does not
+        raise; the newer block's failure still does (see REPLACED in _block_backfill).
         """
         from blockdb import Subscribe  # lazy import
         try:
@@ -2526,6 +2587,11 @@ class Pipeline:
         last_height = None            # the last realtime height handed over from the queue
         if deferred is None:
             deferred = _Deferred()
+        announcements = _Announcements()
+        # Heights whose older block gave way while the newer one is still queued: realtime has not
+        # finished them, but nothing in `running` says so. Without this the frontier handed to
+        # repair passes them and repair may run the height too.
+        given_way = set()
         pacer.set_age(0)   # realtime is always recent (Subscribe replays an hour at most)
         # Unbounded on purpose: with a bounded queue, a pump thread stuck in put() could not be
         # shut down when the main thread leaves. It does not grow past REALTIME_BACKLOG_MAX
@@ -2538,10 +2604,13 @@ class Pipeline:
             this thread."""
             try:
                 for blk in self._blocks(sub):
+                    # announced on arrival, not when handed over: a replacement waiting in the
+                    # queue behind the block it replaces is what has to stop that block
+                    seq = announcements.announce(blk.block_height)
                     if inbox.qsize() >= REALTIME_BACKLOG_MAX:
                         deferred.add(blk.block_height)
                     else:
-                        inbox.put(blk)
+                        inbox.put((blk, seq))
             except BaseException as e:   # noqa: BLE001 -- report it on the main thread, do not die in here
                 pump_error.append(e)
             finally:
@@ -2558,7 +2627,10 @@ class Pipeline:
             for fut in [f for f in running if f.done()]:
                 running.pop(fut)
                 height, ok, code, msg, _written = fut.result()
-                if not ok:
+                if code == REPLACED:   # its height is the newer task's
+                    if repair is not None:   # only the frontier needs to know
+                        given_way.add(height)
+                elif not ok:
                     raise BlockBackfillError(height, code, msg)
 
         n = 0
@@ -2566,13 +2638,17 @@ class Pipeline:
         tick = _Ticker()
         last_block = time.monotonic()    # for the idle self-check
 
-        def _submit(triple):
-            """Hand one block to the event loop; True once max_blocks (tests) is reached."""
+        def _submit(triple, seq):
+            """Hand one block to the event loop; True once max_blocks (tests) is reached.
+            `seq` is the block's announcement (see _Announcements)."""
             nonlocal n
             pacer.refresh_interval()   # cheap: only re-probes every INTERVAL_REFRESH_S
+            height = triple["height"]
+            announcements.handed_over(height, seq)
             running[engine.spawn(_run_one_block_async(
                 triple, trigger_sources, make_handler, DEFAULT_BLOCK_RETRY, None, gate,
-                RETRY_BUDGET_S, pacer))] = triple["height"]
+                RETRY_BUDGET_S, pacer,
+                replaced=lambda: announcements.replaced(height, seq)))] = height
             n += 1
             if tick.due():
                 backlog = inbox.qsize() + len(deferred)
@@ -2588,9 +2664,11 @@ class Pipeline:
                 if backlog_watch is not None:
                     backlog_watch.check(sub)     # self-throttled; warns about a source far behind
                 if repair is not None:
-                    # the lowest height realtime has not finished: in flight, deferred, or the next
-                    # it gets from the queue
-                    unfinished = list(running.values())
+                    # the lowest height realtime has not finished: in flight, given way to a block
+                    # still queued, deferred, or the next it gets from the queue
+                    given_way.difference_update([h for h in given_way
+                                                 if not announcements.waiting(h)])
+                    unfinished = list(running.values()) + list(given_way)
                     low = deferred.lowest()
                     if low is not None:
                         unfinished.append(low)
@@ -2612,7 +2690,12 @@ class Pipeline:
                     if triples:
                         last_block = time.monotonic()
                         for triple in triples:
-                            if _submit(triple):
+                            # read back from chain.block, not taken from an event: it counts as its
+                            # height's newest announcement so far, replaced only by a later one
+                            seq = announcements.latest(triple["height"])
+                            if seq is None:
+                                seq = announcements.announce(triple["height"])
+                            if _submit(triple, seq):
                                 _reap(wait=True)
                                 return True
                         continue
@@ -2646,6 +2729,7 @@ class Pipeline:
                         print("[update][realtime] subscription ended -> resubscribing", flush=True)
                     time.sleep(REALTIME_RESTART_WAIT_S)   # do not spin and burn CPU
                     return False
+                block, seq = block   # the pump queues (event, its announcement)
                 # The subscription yields WorldStateReadyEvent, whose fields are named after the
                 # columns a block table's rows carry (block_id / block_height / block_timestamp).
                 # Reading the old id / height off it would not raise -- it would submit tasks with
@@ -2665,7 +2749,7 @@ class Pipeline:
                               flush=True)
                     continue
                 last_height = triple["height"]
-                if _submit(triple):
+                if _submit(triple, seq):
                     _reap(wait=True)
                     return True
         finally:
