@@ -191,3 +191,59 @@ def test_backfill_keeps_old_bundles_as_bundles(ran, monkeypatch):
     monkeypatch.setattr(P, "_fetch_block_triples", _timestamped({}))
     _pipe().backfill(1)
     assert ran[0] == ("bundle", 1, 5)
+
+
+def test_a_failed_age_read_keeps_the_bundle(ran, monkeypatch):
+    # the age read is best effort: it raising (or the account being throttled) must not stop a
+    # backfill that ran as bundles before, and it never waits a throttle out
+    asked = []
+
+    def fetch(chain, lo, hi, **k):
+        if lo == hi == 5000:          # the age read of the bundle 4,001-5,000
+            asked.append(k)
+            raise RuntimeError("UNAVAILABLE: proxy unavailable")
+        return [{"height": h} for h in range(lo, hi + 1)]
+
+    monkeypatch.setattr(P, "_fetch_block_triples", fetch)
+    _pipe().backfill(1)
+    assert ran[0] == ("bundle", 1, 5)
+    assert asked == [{"wait_out_throttle": False}]
+
+
+def test_a_bundle_moved_to_blocks_reports_call_failed_instead_of_aborting(ran, monkeypatch, capsys):
+    # upstream ready up to 6,100, only the bundle 5,001-6,000 asked for, filled 5 minutes ago: it
+    # now runs block by block, and its first block raising in the function must not stop the
+    # other 999 -- as a bundle, the failure was collected and reported
+    from blockx import _block_backfill as bb
+
+    submitted = []
+
+    class Task:
+        def __init__(self, height):
+            self.height = height
+
+        async def submit_async(self, timeout=None, gate=None):
+            submitted.append(self.height)
+            ok = self.height != 5001
+            return type("R", (), {
+                "task_result": type("TR", (), {"success": ok,
+                                               "failure_code": "" if ok else "CALL_FAILED"})(),
+                "handler_result": {"written_rows": 1} if ok else None})()
+
+    async def no_sleep(s):
+        pass
+
+    monkeypatch.setattr(P, "run_blocks", bb.run_blocks)
+    monkeypatch.setattr(bb, "_build_task", lambda t, *a: Task(t["height"]))
+    monkeypatch.setattr(bb.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(P, "RETRY_WAIT_S", 0)
+    monkeypatch.setattr(P, "_upstream_heights", lambda names: {n: 6100 for n in names})
+    monkeypatch.setattr(P, "_fetch_block_triples", _timestamped({6000: 300.0}))
+
+    result = _pipe().backfill(5001, 6000)
+
+    assert not any(r[0] == "bundle" for r in ran)
+    assert set(submitted) == set(range(5001, 6001))
+    assert result.tail_done == 999
+    assert [h for h, _c, _m in result.tail_failures] == [5001]
+    assert "the first block (5,001) failed with CALL_FAILED" in capsys.readouterr().out

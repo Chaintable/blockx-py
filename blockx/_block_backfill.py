@@ -26,7 +26,7 @@ import time
 from contextlib import closing
 
 from blockx._async_engine import map_submit
-from blockx._backfill import _fmt_duration, _written_rows
+from blockx._backfill import CALLS_ALREADY_RAN, _fmt_duration, _written_rows
 from blockx._block_pacer import is_write_queue_full
 from blockx._call_config import BlockCallConfig
 from blockx._errors import failure_of
@@ -359,11 +359,21 @@ def run_blocks(triples, trigger_sources, make_handler, *,
     runs = map_submit(triples, _one, concurrency=window, label="block")
     with closing(runs):
         for height, ok, code, msg, written in runs:
-            if not ok and abort_if_first_fails and done == 0 and not failures and len(triples) > 1:
+            first_failed = (not ok and abort_if_first_fails and done == 0 and not failures
+                            and len(triples) > 1)
+            if first_failed and code not in CALLS_ALREADY_RAN:
                 # Failing on the very first block usually means a config problem, and the next
                 # hundreds of blocks would hit the same wall (retrying each time). map_submit
                 # runs the first item to completion on its own, so nothing else is submitted yet.
                 raise BlockBackfillError(height, code, msg)
+            if first_failed:
+                # The function ran and raised on this block's data, which the next block does not
+                # share: the same rule as the bundle stage (see CALLS_ALREADY_RAN), so a range
+                # that runs block by block reports its failures instead of stopping at the first.
+                print(f"[backfill] the first block ({height:,}) failed with {code} -- the "
+                      f"function ran and raised on its data, which is not the config problem the "
+                      f"trial-run check looks for, so the run continues. Every failure is "
+                      f"collected and reported at the end.", flush=True)
             if ok:
                 done += 1
                 written_total += written

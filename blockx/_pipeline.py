@@ -631,9 +631,17 @@ def _triple_age_s(triple):
 
 
 def _block_age_s(chain, height):
-    """Seconds since block `height` of `chain.block.<chain>` (None when it has no row for it or
-    its timestamp cannot be read)."""
-    triple = _fetch_heights(chain, [height]).get(height)
+    """Seconds since block `height` of `chain.block.<chain>` (None when it has no row for it, its
+    timestamp cannot be read, or the read fails).
+
+    Best effort, with no wait on a throttled account: a bundle that is not old enough to be
+    trusted only moves to the block stage, while a read that raised or waited here would stall a
+    backfill that never needed `chain.block` before."""
+    try:
+        triples = _fetch_block_triples(chain, height, height, wait_out_throttle=False)
+    except Exception:  # noqa: BLE001 -- an unknown age keeps the bundle, as before
+        return None
+    triple = next((t for t in triples if t.get("height") == height), None)
     return _triple_age_s(triple) if triple else None
 
 
