@@ -5,8 +5,7 @@ INVALID_ARGUMENT. On a slow chain DEFAULT_LOOKBACK blocks span more than that --
 block about every 36 seconds -- so every (re)subscribe was refused until enough new blocks came
 in. Pinned here: the replay count is cut to the blocks inside the window, dated from
 chain.block the way the server dates them, and left alone whenever the server would accept it or
-that cannot be told. The heights cut off still reach the target: a block target's hole repair
-fills them, a target without `_height` gets them handed to its repair.
+that cannot be told.
 """
 
 import sys
@@ -22,10 +21,6 @@ from blockx import _pipeline as P
 
 HEAD = 23_530_100
 BUDGET_S = P.SUBSCRIBE_MAX_LOOKBACK_S - P.SUBSCRIBE_LOOKBACK_SLACK_S
-
-
-def fit(chain, lookback):
-    return P._fit_lookback(chain, lookback)[0]
 
 
 def _iso(age_s):
@@ -59,13 +54,13 @@ def test_limit_and_slack():
 
 def test_a_fast_chain_keeps_the_whole_lookback(chain_block):
     chain_block["interval_s"] = 2.0
-    assert fit("op", 100) == 100
+    assert P._fit_lookback("op", 100) == 100
 
 
 def test_a_slow_chain_is_trimmed_to_the_window(chain_block):
     # 40s a block: 100 blocks reach back 99*40 = 3,960s, which the server refuses; blocks
     # HEAD .. HEAD-89 are at most 89*40 = 3,560s old, HEAD-90 is 3,600s
-    assert P._fit_lookback("metis", 100) == (90, HEAD)
+    assert P._fit_lookback("metis", 100) == 90
 
 
 @pytest.mark.parametrize("interval_s", [35.0, 36.0])
@@ -73,63 +68,63 @@ def test_a_window_the_server_accepts_keeps_every_block(chain_block, interval_s):
     # 100 blocks at 35s reach back 57m45s, at 36s 59m24s: inside the hour, so nothing is cut --
     # on a target without `_height` the replay is the only thing that reprocesses them
     chain_block["interval_s"] = interval_s
-    assert fit("metis", 100) == 100
+    assert P._fit_lookback("metis", 100) == 100
 
 
 def test_the_head_is_the_highest_block_not_the_last_interval(chain_block, monkeypatch):
     # a rewritten height can leave a nested single-height row that sorts after the big one
     monkeypatch.setattr(P, "_covered_intervals",
                         lambda name, **k: [(0, HEAD), (HEAD - 500, HEAD - 500)])
-    assert P._fit_lookback("metis", 100) == (90, HEAD)
+    assert P._fit_lookback("metis", 100) == 90
 
 
 def test_the_window_reads_the_lookback_below_the_head_once(chain_block):
-    fit("metis", 100)
+    P._fit_lookback("metis", 100)
     assert chain_block["reads"] == [("metis", HEAD - 99, HEAD)]
 
 
 def test_a_stalled_chain_starts_live(chain_block):
     chain_block["head_age_s"] = BUDGET_S + 1
-    assert fit("metis", 100) == 0
+    assert P._fit_lookback("metis", 100) == 0
 
 
 def test_missing_heights_are_skipped_so_the_window_starts_on_a_real_block(chain_block):
     # HEAD-89 is missing: the oldest block inside the window is HEAD-88, so 89 blocks
     chain_block["missing"] = {HEAD - 89}
-    assert fit("metis", 100) == 89
+    assert P._fit_lookback("metis", 100) == 89
 
 
 def test_an_unreadable_timestamp_keeps_the_lookback(chain_block):
     chain_block["no_ts"] = {HEAD - 5}
-    assert P._fit_lookback("metis", 100) == (100, None)
+    assert P._fit_lookback("metis", 100) == 100
 
 
 def test_a_failed_read_keeps_the_lookback(chain_block, monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("proxy unavailable")
     monkeypatch.setattr(P, "_fetch_block_triples", boom)
-    assert P._fit_lookback("metis", 100) == (100, None)
+    assert P._fit_lookback("metis", 100) == 100
 
 
 def test_no_chain_block_rows_keeps_the_lookback(chain_block, monkeypatch):
     monkeypatch.setattr(P, "_covered_intervals", lambda name, **k: [])
-    assert P._fit_lookback("metis", 100) == (100, None)
+    assert P._fit_lookback("metis", 100) == 100
 
 
 def test_no_blocks_read_back_keeps_the_lookback(chain_block, monkeypatch):
     # coverage says there are blocks but the scan returns none: their age cannot be told
     monkeypatch.setattr(P, "_fetch_block_triples", lambda *a, **k: [])
-    assert P._fit_lookback("metis", 100) == (100, None)
+    assert P._fit_lookback("metis", 100) == 100
 
 
 def test_zero_lookback_reads_nothing(chain_block):
-    assert fit("metis", 0) == 0
+    assert P._fit_lookback("metis", 0) == 0
     assert chain_block["reads"] == []
 
 
 def test_never_more_than_asked(chain_block):
     chain_block["interval_s"] = 1.0
-    assert fit("metis", 10) == 10
+    assert P._fit_lookback("metis", 10) == 10
 
 
 # ------------------------------------------------------------------ the realtime loop
@@ -200,20 +195,18 @@ def _dropped_repair():
                             lookback=100)
 
 
-def test_a_target_without_height_gets_the_cut_heights_repaired(subscribed, capsys):
-    # an L1 or time target has no `_height` for the hole repair to find them in: the heights the
-    # replay leaves out go to its repair instead
+def test_the_cut_heights_are_not_handed_to_the_repair(subscribed):
+    # They are older than everything the replay delivers: on a plain table keyed without a
+    # `condition`, writing one of them after a newer block rolls the row back. Untrimmed, the
+    # server would refuse the subscription until the window slid past them anyway.
     repair = _dropped_repair()
     _pipe()._subscribe_and_process(lambda blk: None, 100, repair=repair)
     assert subscribed == [90]
-    assert repair.pending() == [(HEAD - 99, HEAD - 90)]
-    assert f"the repair processes {HEAD - 99:,}-{HEAD - 90:,}" in capsys.readouterr().out
+    assert repair.pending() == []
 
 
 def test_a_target_without_height_replays_a_window_inside_the_hour_in_full(subscribed, chain_block):
-    # the review case: 35s a block, the restart overlap reaches back 57m45s -- all 100 replayed
+    # 35s a block, the restart overlap reaches back 57m45s: all 100 replayed
     chain_block["interval_s"] = 35.0
-    repair = _dropped_repair()
-    _pipe()._subscribe_and_process(lambda blk: None, 100, repair=repair)
+    _pipe()._subscribe_and_process(lambda blk: None, 100, repair=_dropped_repair())
     assert subscribed == [100]
-    assert repair.pending() == []
