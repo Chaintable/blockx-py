@@ -2687,10 +2687,19 @@ class Pipeline:
                     if pump_error:
                         err = pump_error[0]
                         self._lookback_refused = "subscribe.max_lookback" in str(err)
-                        print(f"[update][realtime] subscription error: {type(err).__name__}: {err}"
-                              f" -> resubscribing in {REALTIME_RESTART_WAIT_S}s", flush=True)
-                        # The thread's stack is lost unless printed, and troubleshooting depends on it
-                        traceback.print_exception(type(err), err, err.__traceback__)
+                        if self._lookback_refused:
+                            # Expected on a slow chain (see _replay_count) rather than a fault, so
+                            # one line instead of an error with a stack
+                            print(f"[update][realtime] the server will not replay {lookback} blocks "
+                                  f"on this chain: they reach back further than the "
+                                  f"{SUBSCRIBE_MAX_LOOKBACK_S // 60} minutes a subscription replays "
+                                  f"at most -> resubscribing in {REALTIME_RESTART_WAIT_S}s with the "
+                                  f"blocks inside that window", flush=True)
+                        else:
+                            print(f"[update][realtime] subscription error: {type(err).__name__}: "
+                                  f"{err} -> resubscribing in {REALTIME_RESTART_WAIT_S}s", flush=True)
+                            # The thread's stack is lost unless printed, and troubleshooting depends on it
+                            traceback.print_exception(type(err), err, err.__traceback__)
                     else:
                         print("[update][realtime] subscription ended -> resubscribing", flush=True)
                     time.sleep(REALTIME_RESTART_WAIT_S)   # do not spin and burn CPU

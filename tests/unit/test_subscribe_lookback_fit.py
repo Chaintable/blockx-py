@@ -184,10 +184,20 @@ def _run(pipe, n, capsys, **kw):
 
 
 def test_the_full_lookback_is_asked_first(subscribed, chain_block, capsys):
-    (out,) = _run(_pipe(), 1, capsys)
+    _pipe()._subscribe_and_process(lambda blk: None, 100)
+    out, err = capsys.readouterr()
     assert subscribed == [100]
-    assert "subscribe.max_lookback" in out
     assert chain_block["reads"] == [], "nothing is read before the server has a say"
+    # expected on a slow chain, so said in one line rather than as an error with a stack
+    assert "the server will not replay 100 blocks" in out
+    assert "subscription error" not in out and "Traceback" not in err
+
+
+def test_another_subscription_error_still_shows_its_stack(subscribed, chain_block, capsys):
+    chain_block["error"] = "UNAVAILABLE: broken pipe"
+    _pipe()._subscribe_and_process(lambda blk: None, 100)
+    out, err = capsys.readouterr()
+    assert "subscription error" in out and "Traceback" in err
 
 
 def test_a_refused_lookback_is_trimmed_on_the_next_subscription(subscribed, capsys):
