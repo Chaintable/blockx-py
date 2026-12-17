@@ -54,10 +54,11 @@ RESCAN_S = 60                     # how often to rescan the target `_height` whi
 DEFAULT_LOOKBACK = 100               # update()'s default, and the overlap window at the realtime seam
 # Subscribe replays at most this far back (BlockDB's subscribe.max_lookback) and refuses a lookback
 # whose first block is older with INVALID_ARGUMENT. On a slow chain DEFAULT_LOOKBACK blocks can
-# span more than that (metis: about 36s a block, so 100 blocks is about an hour), so the replay is
-# trimmed to the blocks inside it (see _fit_lookback).
+# span more than that (metis: about 36s a block, so 100 blocks is about an hour), so once the
+# server has refused one, the next subscription replays only the blocks inside it (see
+# _fit_lookback). The full lookback is always asked for first: the server alone knows its window.
 SUBSCRIBE_MAX_LOOKBACK_S = 60 * 60
-SUBSCRIBE_LOOKBACK_SLACK_S = 30     # kept clear of that limit for the second between this read and the server's and any clock difference; no wider, since a window inside the limit is never cut
+SUBSCRIBE_LOOKBACK_SLACK_S = 30     # the cut, once refused, stays this far inside that limit: for the moment between this read and the server's, and any clock difference
 PROGRESS_INTERVAL_S = 5              # update progress print interval (seconds): too dense floods, too sparse looks dead
 IDLE_CHECK_S = 3 * 60                # realtime phase: self-check after this long without a block (who are we waiting on / did we miss one)
 REALTIME_POLL_S = 1                  # realtime phase: how often the main thread looks at finished block tasks while no block arrives
@@ -1858,6 +1859,7 @@ class Pipeline:
                                 f"got {readiness!r}")
         self.readiness = readiness
         self._chain_id = None      # cache for _chain(): a pipeline's chain never changes midway
+        self._lookback_refused = False   # the last subscription was refused for reaching back too far (see _replay_count)
         self._warned_low_target_start = False   # warn only once that the target's start is set too low
 
     # ---- internals ----
@@ -2684,6 +2686,7 @@ class Pipeline:
                     # should take the whole pipeline down; leave resubscribing to the caller.
                     if pump_error:
                         err = pump_error[0]
+                        self._lookback_refused = "subscribe.max_lookback" in str(err)
                         print(f"[update][realtime] subscription error: {type(err).__name__}: {err}"
                               f" -> resubscribing in {REALTIME_RESTART_WAIT_S}s", flush=True)
                         # The thread's stack is lost unless printed, and troubleshooting depends on it
@@ -2724,13 +2727,21 @@ class Pipeline:
             pump.join(timeout=PUMP_JOIN_S)
 
     def _replay_count(self, lookback):
-        """`lookback` trimmed to what Subscribe will replay on this pipeline's chain (see
-        _fit_lookback), saying so when it is trimmed. Unchanged without block sources.
+        """`lookback`, unless the last subscription was refused for reaching back further than
+        Subscribe replays: then trimmed to what it will replay on this pipeline's chain (see
+        _fit_lookback), saying so. Unchanged without block sources.
+
+        Only after a refusal, and for the next subscription only: the server places the window
+        against its own newest block and clock, so any count worked out here can cut a block it
+        would have replayed. Every later resubscribe asks for the full lookback again.
 
         The heights cut off are not handed to a target's `_DroppedRepair`: they are older than
         the replay, and on a plain table keyed without a `condition` writing an old block after a
         newer one rolls the row back. Untrimmed, the server would refuse the subscription until
         the window slid past them anyway."""
+        if not self._lookback_refused:
+            return lookback
+        self._lookback_refused = False
         try:
             chain = self._chain()
         except RuntimeError:

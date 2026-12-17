@@ -3,9 +3,10 @@
 BlockDB refuses a lookback whose first block is older than subscribe.max_lookback (an hour) with
 INVALID_ARGUMENT. On a slow chain DEFAULT_LOOKBACK blocks span more than that -- metis makes a
 block about every 36 seconds -- so every (re)subscribe was refused until enough new blocks came
-in. Pinned here: the replay count is cut to the blocks inside the window, dated from
-chain.block the way the server dates them, and left alone whenever the server would accept it or
-that cannot be told.
+in. Pinned here: the full lookback is always asked for first, since only the server knows its
+newest block and its clock; once it refuses, the next subscription replays the blocks inside the
+window, dated from chain.block the way the server dates them, and left alone whenever that
+cannot be told.
 """
 
 import sys
@@ -130,16 +131,23 @@ def test_never_more_than_asked(chain_block):
 # ------------------------------------------------------------------ the realtime loop
 
 class Sub:
-    """Subscribe as BlockDB places a lookback: refused when its first block is too old."""
+    """Subscribe as BlockDB places a lookback: counted down from its own newest block, which can be
+    `server_ahead` blocks past the one read here, and refused when its first block is too old."""
 
-    def __init__(self, lookback, interval_s):
+    def __init__(self, lookback, state):
         self.lookback = lookback
-        self.interval_s = interval_s
+        self.state = state
 
     def listen(self):
-        if self.lookback and (self.lookback - 1) * self.interval_s > P.SUBSCRIBE_MAX_LOOKBACK_S:
-            raise RuntimeError(f"INVALID_ARGUMENT: lookback {self.lookback} reaches back "
-                               f"beyond the 1h0m0s subscribe.max_lookback")
+        st = self.state
+        if st.get("error"):
+            raise RuntimeError(st["error"])
+        oldest_age = (st["head_age_s"]
+                      + (self.lookback - 1 - st.get("server_ahead", 0)) * st["interval_s"])
+        if self.lookback and oldest_age > P.SUBSCRIBE_MAX_LOOKBACK_S:
+            raise RuntimeError(f"INVALID_ARGUMENT: lookback {self.lookback} on table "
+                               f"\"chain.trace.metis\" reaches back {oldest_age:.0f}s, beyond the "
+                               f"1h0m0s subscribe.max_lookback")
         return iter(())
 
     def close(self):
@@ -152,7 +160,7 @@ def subscribed(chain_block, monkeypatch):
 
     def subscribe(cls, tables, requires, lookback, readiness):
         asked.append(lookback)
-        return Sub(lookback, chain_block["interval_s"])
+        return Sub(lookback, chain_block)
 
     monkeypatch.setattr(P, "_subscribe", subscribe)
     monkeypatch.setattr(P, "REALTIME_RESTART_WAIT_S", 0)
@@ -163,31 +171,70 @@ def subscribed(chain_block, monkeypatch):
 def _pipe():
     # P.Pipeline, not an import of it: another test reloads the module, which makes a new class
     return P.Pipeline(sources=[{"table_id": "chain.trace.metis", "func_id": "demo.f"}],
-                    target="chaintabledev.out.metis")
+                      target="chaintabledev.out.metis")
 
 
-def test_a_slow_chain_subscribes_with_the_trimmed_lookback(subscribed, capsys):
-    assert _pipe()._subscribe_and_process(lambda blk: None, 100) is False
-    out = capsys.readouterr().out
-    assert subscribed == [90]
-    assert "replaying 90 blocks instead of 100" in out
-    assert "replaying the last 90 blocks first" in out
-    assert "subscription error" not in out, "the server would have refused the lookback"
+def _run(pipe, n, capsys, **kw):
+    """n (re)subscriptions in a row, as update() makes them; the output of each."""
+    outs = []
+    for _ in range(n):
+        pipe._subscribe_and_process(lambda blk: None, 100, **kw)
+        outs.append(capsys.readouterr().out)
+    return outs
+
+
+def test_the_full_lookback_is_asked_first(subscribed, chain_block, capsys):
+    (out,) = _run(_pipe(), 1, capsys)
+    assert subscribed == [100]
+    assert "subscribe.max_lookback" in out
+    assert chain_block["reads"] == [], "nothing is read before the server has a say"
+
+
+def test_a_refused_lookback_is_trimmed_on_the_next_subscription(subscribed, capsys):
+    _first, second = _run(_pipe(), 2, capsys)
+    assert subscribed == [100, 90]
+    assert "replaying 90 blocks instead of 100" in second
+    assert "replaying the last 90 blocks first" in second
+    assert "subscription error" not in second
+
+
+def test_every_later_resubscribe_asks_for_the_full_lookback_again(subscribed, capsys):
+    _run(_pipe(), 3, capsys)
+    assert subscribed == [100, 90, 100]
+
+
+@pytest.mark.parametrize("head_age_s,server_ahead", [
+    (15.0, 0),   # 36s a block, newest 15s old: the first block is 59m39s old
+    (37.0, 1),   # read here it is 1h0m1s old, but the server counts from a block that came since
+])
+def test_a_window_the_server_accepts_is_never_cut(subscribed, chain_block, capsys,
+                                                  head_age_s, server_ahead):
+    chain_block.update(interval_s=36.0, head_age_s=head_age_s, server_ahead=server_ahead)
+    (out,) = _run(_pipe(), 1, capsys)
+    assert subscribed == [100]
+    assert "subscription error" not in out
+
+
+def test_another_subscription_error_does_not_trim(subscribed, chain_block, capsys):
+    chain_block["error"] = "UNAVAILABLE: broken pipe"
+    _run(_pipe(), 2, capsys)
+    assert subscribed == [100, 100]
 
 
 def test_a_fast_chain_subscribes_as_asked(subscribed, chain_block, capsys):
     chain_block["interval_s"] = 2.0
-    _pipe()._subscribe_and_process(lambda blk: None, 100)
+    (out,) = _run(_pipe(), 1, capsys)
     assert subscribed == [100]
-    assert "instead of" not in capsys.readouterr().out
+    assert "instead of" not in out
+    assert chain_block["reads"] == []
 
 
-def test_without_block_sources_the_lookback_is_passed_through(subscribed, monkeypatch):
+def test_without_block_sources_the_lookback_is_passed_through(subscribed, monkeypatch, capsys):
     def no_chain(self):
         raise RuntimeError("not a block table")
     monkeypatch.setattr(P.Pipeline, "_chain", no_chain)
-    _pipe()._subscribe_and_process(lambda blk: None, 100)
-    assert subscribed == [100]
+    _run(_pipe(), 2, capsys)
+    assert subscribed == [100, 100]
 
 
 def _dropped_repair():
@@ -195,18 +242,11 @@ def _dropped_repair():
                             lookback=100)
 
 
-def test_the_cut_heights_are_not_handed_to_the_repair(subscribed):
+def test_the_cut_heights_are_not_handed_to_the_repair(subscribed, capsys):
     # They are older than everything the replay delivers: on a plain table keyed without a
     # `condition`, writing one of them after a newer block rolls the row back. Untrimmed, the
     # server would refuse the subscription until the window slid past them anyway.
     repair = _dropped_repair()
-    _pipe()._subscribe_and_process(lambda blk: None, 100, repair=repair)
-    assert subscribed == [90]
+    _run(_pipe(), 2, capsys, repair=repair)
+    assert subscribed == [100, 90]
     assert repair.pending() == []
-
-
-def test_a_target_without_height_replays_a_window_inside_the_hour_in_full(subscribed, chain_block):
-    # 35s a block, the restart overlap reaches back 57m45s: all 100 replayed
-    chain_block["interval_s"] = 35.0
-    _pipe()._subscribe_and_process(lambda blk: None, 100, repair=_dropped_repair())
-    assert subscribed == [100]
