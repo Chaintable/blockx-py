@@ -57,7 +57,7 @@ DEFAULT_LOOKBACK = 100               # update()'s default, and the overlap windo
 # span more than that (metis: about 36s a block, so 100 blocks is about an hour), so the replay is
 # trimmed to the blocks inside it (see _fit_lookback).
 SUBSCRIBE_MAX_LOOKBACK_S = 60 * 60
-SUBSCRIBE_LOOKBACK_SLACK_S = 5 * 60  # kept clear of that limit: clocks differ, and the window ages until the server checks it
+SUBSCRIBE_LOOKBACK_SLACK_S = 30     # kept clear of that limit for the second between this read and the server's and any clock difference; no wider, since a window inside the limit is never cut
 PROGRESS_INTERVAL_S = 5              # update progress print interval (seconds): too dense floods, too sparse looks dead
 IDLE_CHECK_S = 3 * 60                # realtime phase: self-check after this long without a block (who are we waiting on / did we miss one)
 REALTIME_POLL_S = 1                  # realtime phase: how often the main thread looks at finished block tasks while no block arrives
@@ -632,37 +632,44 @@ def _triple_age_s(triple):
 
 
 def _fit_lookback(chain, lookback):
-    """How many of the newest `lookback` blocks of `chain` a Subscribe can replay: the most whose
-    first block is younger than SUBSCRIBE_MAX_LOOKBACK_S less SUBSCRIBE_LOOKBACK_SLACK_S. 0 when
-    even the newest block is older than that (the subscription then starts live); `lookback`
-    itself when it cannot tell, so a failed read never changes what is asked for.
+    """`(fit, head)`: how many of the newest `lookback` blocks of `chain` a Subscribe can replay,
+    and the newest block they count down from (None when unknown).
 
-    The server places a lookback the same way: it walks back from the newest block of
+    `fit` is the most blocks whose first one is younger than SUBSCRIBE_MAX_LOOKBACK_S less
+    SUBSCRIBE_LOOKBACK_SLACK_S, so a window the server accepts keeps every block. 0 when even
+    the newest block is older than that (the subscription then starts live); `lookback` itself
+    when it cannot tell, so a failed read never changes what is asked for.
+
+    The server places a lookback the same way: it walks back from the highest block of
     `chain.block` and dates the first block of the window. Blocks it has no row for are skipped
     here, so the count always starts on a block it can date.
     """
     if lookback <= 0:
-        return lookback
+        return lookback, None
     try:
         covered = _covered_intervals(_chain_block_table(chain, wait_out_throttle=False),
                                      wait_out_throttle=False)
-        head = covered[-1][1] if covered else 0
+        # the highest end, not the last interval's: a rewritten height can leave a nested
+        # single-height row that sorts last
+        head = max((hi for _lo, hi in covered), default=0)
         if head <= 0:
-            return lookback
+            return lookback, None
         triples = _fetch_block_triples(chain, max(0, head - lookback + 1), head,
                                        wait_out_throttle=False)
     except Exception:  # noqa: BLE001 -- best effort: subscribe as asked
-        return lookback
+        return lookback, None
+    if not triples:
+        return lookback, None
     budget = SUBSCRIBE_MAX_LOOKBACK_S - SUBSCRIBE_LOOKBACK_SLACK_S
     fit = 0
     for t in sorted(triples, key=lambda t: t["height"], reverse=True):
         age = _triple_age_s(t)
         if age is None:
-            return lookback
+            return lookback, None
         if age > budget:
             break
         fit = head - t["height"] + 1
-    return min(fit, lookback)
+    return min(fit, lookback), head
 
 
 def _contiguous_triples(chain, start, end):
@@ -2541,7 +2548,7 @@ class Pipeline:
         readiness = RowsReady if self.readiness is None else self.readiness
         sources = self._source_names()
         watched = self._upstream_names()   # sources + requires, deduplicated (a dual-membership table is subscribed once)
-        lookback = self._replay_count(lookback)
+        lookback = self._replay_count(lookback, repair)
         print(f"[update][realtime] subscribing to {', '.join(watched)}"
               f" (replaying the last {lookback} blocks first, an overlap window as an idempotency "
               f"safety net){', early read on' if readiness is not Committed else ''}, processing block by "
@@ -2718,20 +2725,30 @@ class Pipeline:
             sub.close()
             pump.join(timeout=PUMP_JOIN_S)
 
-    def _replay_count(self, lookback):
+    def _replay_count(self, lookback, repair=None):
         """`lookback` trimmed to what Subscribe will replay on this pipeline's chain (see
-        _fit_lookback), saying so when it is trimmed. Unchanged without block sources."""
+        _fit_lookback), saying so when it is trimmed. Unchanged without block sources.
+
+        The heights cut off still get processed: a block target's hole repair finds any of them
+        missing in `_height`, and a target without `_height` hands them to its `_DroppedRepair`
+        -- the replay is its only other record of them."""
         try:
             chain = self._chain()
         except RuntimeError:
             return lookback
-        fit = _fit_lookback(chain, lookback)
-        if fit < lookback:
-            print(f"[update][realtime] replaying {fit} blocks instead of {lookback}: on {chain} "
-                  f"{lookback} blocks reach back further than the "
-                  f"{SUBSCRIBE_MAX_LOOKBACK_S // 60} minutes a subscription replays at most "
-                  f"(on a block target the hole repair fills any height this leaves out)",
-                  flush=True)
+        fit, head = _fit_lookback(chain, lookback)
+        if fit >= lookback:
+            return lookback
+        cut = (max(0, head - lookback + 1), head - fit)
+        if isinstance(repair, _DroppedRepair):
+            repair.add([cut])
+            then = f"the repair processes {cut[0]:,}-{cut[1]:,} on the side"
+        else:
+            then = "on a block target the hole repair fills any height this leaves out"
+        print(f"[update][realtime] replaying {fit} blocks instead of {lookback}: on {chain} "
+              f"{lookback} blocks reach back further than the "
+              f"{SUBSCRIBE_MAX_LOOKBACK_S // 60} minutes a subscription replays at most ({then})",
+              flush=True)
         return fit
 
     def update(self, lookback=DEFAULT_LOOKBACK):
