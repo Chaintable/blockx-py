@@ -68,15 +68,12 @@ DETERMINISTIC_BUDGET_S = 3 * 60
 # height keeps retrying at the capped backoff for as long as that is the failure.
 WRITE_QUEUE_FULL_TAG = "[blockdb write queue full: async queue limit exceeded]"
 
-# Realtime: a block whose height the subscription has since announced with another block (a reorg,
-# or a flip back to an earlier block) is not attempted again. The newer announcement is queued as
-# a task of its own, so the height is not dropped -- while every further attempt of the older block
-# keeps the realtime place the newer one is waiting for, cannot succeed when the older block is
-# the reorged-out one, and, if it did, would land after the newer block and overwrite it. Its
-# failure does not raise either: the height belongs to the newer task now, whose own failure
-# still does. The attempt already running is let finish rather than abandoned -- the SDK cannot
-# cancel a task on the server, so dropping the wait would only hide a write that still happens,
-# and would let the newer block run alongside it.
+# Realtime: once the subscription announces a block's height again with another block (a reorg,
+# or a flip back to an earlier block), the older block is not retried and its failure does not
+# raise. Retrying it would hold the place the newer block is waiting for, a reorged-out block
+# cannot succeed anyway, and if it did it would overwrite the newer one. The newer block runs as
+# a task of its own, and its failure still raises. An attempt already running is let finish: the
+# SDK cannot cancel a task on the server, so not waiting for it would only hide its write.
 REPLACED = "REPLACED"
 REPLACED_POLL_S = 1   # how often a retry's backoff wait checks whether its block was replaced
 
@@ -327,8 +324,7 @@ async def _run_one_block_async(triple, trigger_sources, make_handler, retry, tim
                 triple, trigger_sources, make_handler, timeout, gate)
         else:
             async with pacer.slot():
-                # a place can take a while (hole repair shares the pacer), and a replacement that
-                # came in meanwhile must still stop this attempt
+                # waiting for a place can take a while (hole repair shares the pacer): check again
                 if gone():
                     break
                 started = time.monotonic()

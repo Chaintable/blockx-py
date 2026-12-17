@@ -960,21 +960,16 @@ class _Deferred:
 
 
 class _Announcements:
-    """The newest announcement of each recent height, so a realtime block can tell it was replaced.
+    """Per recent height, the number of its newest announcement, so a realtime task can tell its
+    block was replaced.
 
-    Every block the subscription hands over, queued or deferred, takes the next number. A block's
-    task is replaced once its height holds a larger number than its own: the subscription has
-    announced that height again since (a reorg, or a flip back to an earlier block), and that newer
-    announcement is queued as a task of its own. Going by order rather than by block id is what
-    makes A -> B -> A come out right (the second A is newer than B, the first A older), and keeps
-    a deferred height -- whose id is read back from chain.block, not taken from the event --
-    from looking replaced by its own event.
+    Every block the subscription hands over takes the next number; a task is replaced once its
+    height holds a larger number than its own. By order, not by block id: A -> B -> A must end on
+    the second A, and a deferred height's id comes from chain.block, not from its event.
 
-    It also records the newest announcement of each height handed to a task, so the main thread
-    can tell a height whose older block gave way is still waiting for its newer one (`waiting`).
-
-    Only the last KEEP heights are remembered; a forgotten height reads as not replaced and not
-    waiting, which is how every block behaved before. Thread-safe: the subscription thread
+    `waiting` tells whether a height's newest announcement is not in a task yet, so the frontier
+    does not pass a height whose older block gave way. Only the last KEEP heights are kept; a
+    forgotten height is neither replaced nor waiting. Thread-safe: the subscription thread
     announces, the main thread hands over, the event loop asks.
     """
 
@@ -2553,11 +2548,8 @@ class Pipeline:
         restart's catch-up fills that height); the others still running are cancelled with it.
 
         **A replaced block gives way**: once the subscription announces a height again with
-        another block (`_Announcements`), the older block's task makes no further attempt and its
-        failure does not raise -- the newer block is queued as its own task, and that one's
-        failure still does (see REPLACED in _block_backfill). Otherwise a reorged-out block keeps
-        retrying for its whole budget while holding the place its replacement waits for, then
-        takes the pipeline down although the replacement would have gone through.
+        another block (`_Announcements`), the older block is not retried and its failure does not
+        raise; the newer block's failure still does (see REPLACED in _block_backfill).
         """
         from blockdb import Subscribe  # lazy import
         try:
