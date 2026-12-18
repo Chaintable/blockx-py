@@ -2,11 +2,13 @@
 
     from blockx import function
     function.call("space.name", 1, 2, 3)
+    a, b = function.call_many([("space.fn1", 1), ("space.fn2", 2)])   # notebook only, <= 10
 
 Every way of running a function names it by its registered id: nothing in the SDK ships source
 code to the server, which refuses inline code outside its dedicated function-testing deployment.
 """
 
+import itertools
 import json
 import os
 import time
@@ -17,6 +19,9 @@ from typing import Any
 # business deadline at 5s, so keep the default at or below that.
 _DEFAULT_TIMEOUT = 5.0
 _RPC_TIMEOUT_BUFFER = 5.0
+
+# Largest batch function.call_many accepts. BlockX itself takes more; 10 is the product limit.
+CALL_MANY_MAX_CALLS = 10
 
 
 # ===========================================================================
@@ -31,12 +36,11 @@ _RPC_TIMEOUT_BUFFER = 5.0
 
 
 class FunctionInvokeError(Exception):
-    """Raised for every function.call failure (admission-layer non-OK status or execution-layer
-    success=False).
+    """A function.call or function.call_many failure. Batch item failures include
+    the zero-based index and function_id, including when returned as values.
 
-    Same feel as the old SDK's FunctionCallError: a caller either gets the return value or an
-    exception. Do not infer control flow from the message text -- branch on the code /
-    retryable fields instead (see sync_invoker.md §4.3).
+    Use code and retryable for control flow (see sync_invoker.md §4.3).
+    The message field preserves the original error text.
 
     origin says who the failure belongs to (FAILURE_ORIGIN_USER = the function's own code,
     _SYSTEM = blockx, _CAPACITY = no room to run it right now, _UNKNOWN). It is empty against a
@@ -45,12 +49,17 @@ class FunctionInvokeError(Exception):
     """
 
     def __init__(self, code: str, message: str, retryable: bool = False,
-                 call_id: str = "", origin: str = ""):
+                 call_id: str = "", origin: str = "", *, index=None, function_id: str = ""):
         self.code = code
         self.message = message
         self.retryable = retryable
         self.call_id = call_id
         self.origin = origin
+        self.index = index
+        self.function_id = function_id
+        if index is not None:
+            target = f" ({function_id})" if function_id else ""
+            message = f"call_many[{index}]{target}: {message}"
         suffix = f" (call_id={call_id})" if call_id else ""
         super().__init__(f"[{code}] {message}{suffix}")
 
@@ -82,11 +91,32 @@ def _decode_result(raw: bytes):
     return json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
 
 
-def _status_retryable(code) -> bool:
-    """Whether an admission-layer gRPC status is retryable: RESOURCE_EXHAUSTED / UNAVAILABLE
-    (see sync_invoker.md §4.1)."""
+def _rpc_error(exc) -> FunctionInvokeError:
     import grpc
-    return code in (grpc.StatusCode.RESOURCE_EXHAUSTED, grpc.StatusCode.UNAVAILABLE)
+    from blockx._grpc_client.blockx import sync_invoker
+
+    code = exc.code()
+    return FunctionInvokeError(
+        code=code.name if code is not None else "RPC_ERROR",
+        message=exc.details() or str(exc),
+        retryable=code in (grpc.StatusCode.RESOURCE_EXHAUSTED, grpc.StatusCode.UNAVAILABLE),
+        call_id=sync_invoker.call_id_from_rpc_error(exc),
+    )
+
+
+def _execution_error(result, *, index=None, function_id="") -> FunctionInvokeError:
+    from blockx._grpc_client.blockx import sync_invoker
+
+    failure = result.failure
+    return FunctionInvokeError(
+        code=sync_invoker.failure_code_name(failure.code),
+        message=failure.message,
+        retryable=failure.retryable,
+        call_id=result.call_id,
+        origin=sync_invoker.failure_origin_name(failure.origin),
+        index=index,
+        function_id=function_id,
+    )
 
 
 # This environment variable tells the SDK whether it is currently running inside BlockX.
@@ -134,21 +164,82 @@ def call(function_id: str, *args, timeout: float = _DEFAULT_TIMEOUT) -> Any:
     try:
         resp = sync_invoker.invoke(function_id, args_json, deadline_ms,
                                    rpc_timeout=_rpc_timeout(timeout))
-    except grpc.RpcError as e:  # admission layer: non-OK status, never folded into success=False
-        code = e.code()
-        raise FunctionInvokeError(
-            code=code.name if code is not None else "RPC_ERROR",
-            message=e.details() or str(e),
-            retryable=_status_retryable(code),
-            call_id=sync_invoker.call_id_from_rpc_error(e),
-        ) from e
+    except grpc.RpcError as exc:
+        raise _rpc_error(exc) from exc
 
-    if not resp.success:  # execution layer: gRPC OK + success=False + Failure
-        raise FunctionInvokeError(
-            code=sync_invoker.failure_code_name(resp.failure.code),
-            message=resp.failure.message,
-            retryable=resp.failure.retryable,
-            call_id=resp.call_id,
-            origin=sync_invoker.failure_origin_name(resp.failure.origin),
-        )
+    if not resp.success:
+        raise _execution_error(resp)
     return _decode_result(resp.result_json)
+
+
+def call_many(calls, *, timeout: float = _DEFAULT_TIMEOUT, raise_on_error: bool = True) -> list:
+    """Run up to 10 registered functions in parallel; returns their values in input order.
+
+    Only callable from outside BlockX (a notebook or script). Code running inside a function --
+    whether started by a sync call or by a task -- can only use function.call.
+
+    Args:
+        calls:          (function_id, *args) tuples, at most 10; each one takes the same arguments
+                        as function.call.
+        timeout:        seconds shared by the whole batch, converted like function.call's.
+                        0/None uses the server default.
+        raise_on_error: True raises the first failed item's FunctionInvokeError (its index and
+                        function_id say which one) as soon as it fails; BlockX cancels the rest.
+                        False puts a FunctionInvokeError in each failed slot and keeps the other
+                        values.
+    """
+    if _in_executor_runtime():
+        raise RuntimeError(
+            "function.call_many can only be called from a notebook; "
+            "inside a function use function.call"
+        )
+
+    if not isinstance(raise_on_error, bool):
+        raise TypeError("raise_on_error must be a bool")
+    if isinstance(calls, (str, bytes, bytearray, dict)):
+        raise TypeError("calls must be a list of (function_id, *args) tuples")
+    size = len(calls) if hasattr(calls, "__len__") else None
+    # Read at most one past the limit, so an endless generator is refused instead of filling
+    # memory.
+    calls = list(itertools.islice(calls, CALL_MANY_MAX_CALLS + 1))
+    if len(calls) > CALL_MANY_MAX_CALLS:
+        got = size if size is not None else f"more than {CALL_MANY_MAX_CALLS}"
+        raise ValueError(f"function.call_many takes at most {CALL_MANY_MAX_CALLS} calls, got {got}")
+
+    encoded = []
+    for index, entry in enumerate(calls):
+        if not isinstance(entry, (list, tuple)):
+            raise TypeError(f"call_many[{index}] must be a (function_id, *args) tuple or list")
+        if not entry or not isinstance(entry[0], str) or not entry[0].strip():
+            raise ValueError(f"call_many[{index}] must start with a non-empty function_id string")
+        encoded.append((entry[0], _encode_args(entry[1:])))
+    if not encoded:
+        return []
+
+    import grpc
+    from blockx._grpc_client.blockx import sync_invoker
+
+    try:
+        resp = sync_invoker.invoke_many(encoded, _deadline_ms(timeout), raise_on_error,
+                                        _rpc_timeout(timeout))
+    except grpc.RpcError as exc:
+        raise _rpc_error(exc) from exc
+
+    if len(resp.items) != len(encoded) or any(item.index != i for i, item in enumerate(resp.items)):
+        raise FunctionInvokeError("FAILURE_CODE_CALL_FAILED", "invalid multicall response", origin="FAILURE_ORIGIN_SYSTEM")
+
+    results = []
+    for item in resp.items:
+        if item.success:
+            results.append(_decode_result(item.result_json))
+        else:
+            results.append(_execution_error(item, index=item.index, function_id=item.function_id))
+    if raise_on_error:
+        if 0 <= resp.first_error_index < len(results):
+            exc = results[resp.first_error_index]
+            if isinstance(exc, FunctionInvokeError):
+                raise exc
+        for result in results:
+            if isinstance(result, FunctionInvokeError):
+                raise result
+    return results
