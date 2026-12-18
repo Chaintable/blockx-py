@@ -7,7 +7,8 @@ submit_and_wait flow:
   1. CoordinatorService.ReserveWorkerSlot(task_id) → {worker_addr, slot_id}
   2. WorkerService.SubmitTask(task=TaskInput, slot_id=...) via proxy
      the proxy routes on the x-blockx-worker-addr header to the pod holding the slot
-  3. terminal state: WatchTasks when possible (preferred), otherwise GetTaskResult polling
+  3. terminal state: WatchTasks (watched again whenever the stream breaks), GetTaskResult polling
+     only when the worker keeps refusing the watch
 
 The DTO -> proto conversion happens here (callers above hold only dataclass DTOs and never
 touch pb2).
@@ -464,6 +465,54 @@ def watch_tasks(task_ids, rpc_timeout: float = None, slot_worker_addr: str = Non
     )
 
 
+# ---------- keeping the watch alive ----------
+#
+# A watch stream breaking is routine, not a fault: the worker's mTLS port closes every connection
+# once it reaches its maximum age (GOAWAY, then a 5-minute grace), so any task that runs longer
+# than that loses its stream at some point, and so does every other task watched over the same
+# connection. Server restarts close streams too.
+#
+# The worker stops a running task that has had no watch for watchDisconnectGraceMs (120s in
+# production) and fails it WATCH_DISCONNECTED. Polling GetTaskResult does not reset that timer --
+# only a new WatchTasks does -- so after a break the client must watch again, and do it well
+# inside the grace period. These delays add up to ~24s.
+WATCH_RETRY_DELAYS_S = (0.5, 1.0, 2.0, 4.0, 8.0, 8.0)
+
+# Codes after which watching again cannot help: the worker does not offer WatchTasks, or the
+# client's own wait has run out (the poll below then raises the usual TimeoutError).
+_WATCH_FINAL_CODES = (grpc.StatusCode.UNIMPLEMENTED, grpc.StatusCode.DEADLINE_EXCEEDED)
+
+
+def _should_rewatch(err) -> bool:
+    """err is the RpcError that ended the stream, or None if it closed without a terminal update."""
+    return err is None or err.code() not in _WATCH_FINAL_CODES
+
+
+def _describe_watch_break(err) -> str:
+    """The original gRPC error, kept in the notice so a break can be traced to its cause
+    (e.g. `received prior goaway ... max_age` is a connection rotation)."""
+    if err is None:
+        return "the stream closed before the task finished"
+    code = err.code()
+    details = (err.details() or "").replace("\n", " ")[:300]
+    return f"{getattr(code, 'name', code)}: {details}"
+
+
+def _notice_rewatch(task_id: str, err, delay: float, attempt: int) -> None:
+    # stdout: the task keeps running and nothing is lost, so this must not read as an error
+    # (the notebook front end paints stderr red).
+    print(f"[task] the watch on task {task_id} broke ({_describe_watch_break(err)}); watching it "
+          f"again in {delay:g}s (attempt {attempt}/{len(WATCH_RETRY_DELAYS_S)}). The task keeps "
+          f"running on the worker meanwhile.", flush=True)
+
+
+def _notice_watch_lost(task_id: str, err) -> None:
+    print(f"[task] could not watch task {task_id} again after {len(WATCH_RETRY_DELAYS_S)} "
+          f"attempts (last error: {_describe_watch_break(err)}); polling for its result instead. "
+          f"The worker stops a task nobody watches for 120s, so it may end as WATCH_DISCONNECTED.",
+          file=sys.stderr, flush=True)
+
+
 # ---------- high-level submit_and_wait ----------
 
 def submit_and_wait(task_input,
@@ -523,19 +572,38 @@ def submit_and_wait(task_input,
     deadline = time.monotonic() + client_wait
 
     if use_watch:
-        try:
-            for upd in watch_tasks([task_id], rpc_timeout=client_wait,
-                                    slot_worker_addr=slot_worker_addr,
-                                    cluster=cluster):
-                if upd.error:
-                    raise RuntimeError(f"task {task_id} unknown to worker: {upd.error}")
-                if upd.is_terminal or upd.state in _TERMINAL_STATES:
-                    return _adapt_update_to_get_result(upd)
-            # The stream ended unexpectedly, fall through to polling
-        except grpc.RpcError:
-            # gRPC transport error (connection dropped, timeout, ...) -> fall back to
-            # get_task_result polling. Business errors (RuntimeError) propagate to the caller.
-            pass
+        failures = 0  # consecutive watches that broke before delivering anything
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            err, delivered = None, False
+            try:
+                for upd in watch_tasks([task_id], rpc_timeout=remaining,
+                                        slot_worker_addr=slot_worker_addr,
+                                        cluster=cluster):
+                    delivered = True
+                    if upd.error:
+                        raise RuntimeError(f"task {task_id} unknown to worker: {upd.error}")
+                    if upd.is_terminal or upd.state in _TERMINAL_STATES:
+                        return _adapt_update_to_get_result(upd)
+            except grpc.RpcError as e:
+                # Transport errors only; business errors (RuntimeError) propagate to the caller.
+                err = e
+            # Every watch opens with a snapshot of the task, so a stream that delivered one was
+            # healthy until it broke: a long task survives any number of connection rotations,
+            # and only a worker that keeps refusing the watch exhausts the retries.
+            if delivered:
+                failures = 0
+            if not _should_rewatch(err):
+                break
+            if failures >= len(WATCH_RETRY_DELAYS_S):
+                _notice_watch_lost(task_id, err)
+                break
+            delay = WATCH_RETRY_DELAYS_S[failures]
+            failures += 1
+            _notice_rewatch(task_id, err, delay, failures)
+            time.sleep(delay)
 
     while True:
         resp = get_task_result(task_id, slot_worker_addr=slot_worker_addr,

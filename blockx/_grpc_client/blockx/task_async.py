@@ -33,10 +33,14 @@ from blockx._grpc_client.blockx.task import (  # reuse the sync definitions, do 
     SUBMIT_RETRY_INTERVAL_S,
     SUBMIT_SLOT_ROUNDS,
     SUBMIT_THROTTLE_BUDGET_S,
+    WATCH_RETRY_DELAYS_S,
     _COORDINATOR_STUBS,
     _TERMINAL_STATES,
     _adapt_update_to_get_result,
     _maybe_warn_waiting,
+    _notice_rewatch,
+    _notice_watch_lost,
+    _should_rewatch,
     _to_proto_task_input,
     _worker_stub,
     is_rate_limited,
@@ -215,8 +219,8 @@ async def run_on_slot(task_input, slot,
                       timeout: float = None,
                       use_watch: bool = True,
                       cluster: str = CLUSTER_BLOCK):
-    """The two stages after a slot has been won: SubmitTask -> WatchTasks (falling back to
-    polling if the stream breaks).
+    """The two stages after a slot has been won: SubmitTask -> WatchTasks (watched again
+    whenever the stream breaks, polling only if the worker keeps refusing the watch).
 
     timeout: how long the task may run on the worker (seconds) -> TaskInput.task_timeout_ms,
     enforced by the worker; None/<=0 uses the worker default. The client's own wait ceiling is
@@ -250,23 +254,40 @@ async def run_on_slot(task_input, slot,
     deadline = asyncio.get_running_loop().time() + client_wait
 
     if use_watch:
-        call = watch_tasks([task_id], rpc_timeout=client_wait,
-                           slot_worker_addr=slot_worker_addr,
-                           cluster=cluster)
-        try:
-            async for upd in call:
-                if upd.error:
-                    raise RuntimeError(f"task {task_id} unknown to worker: {upd.error}")
-                if upd.is_terminal or upd.state in _TERMINAL_STATES:
-                    return _adapt_update_to_get_result(upd)
-            # The stream ended unexpectedly, fall through to polling
-        except grpc.RpcError:
-            # Transport error (connection dropped, timeout, ...) -> fall back to GetTaskResult
-            # polling. Business errors (RuntimeError) propagate so the caller sees them.
-            pass
-        finally:
-            call.cancel()   # do not leave the stream hanging on an early return or error (under
-                            # the coroutine model nobody cleans up for us)
+        # Same retry rules as the sync version; see WATCH_RETRY_DELAYS_S in task.py.
+        failures = 0
+        while True:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            err, delivered = None, False
+            call = watch_tasks([task_id], rpc_timeout=remaining,
+                               slot_worker_addr=slot_worker_addr,
+                               cluster=cluster)
+            try:
+                async for upd in call:
+                    delivered = True
+                    if upd.error:
+                        raise RuntimeError(f"task {task_id} unknown to worker: {upd.error}")
+                    if upd.is_terminal or upd.state in _TERMINAL_STATES:
+                        return _adapt_update_to_get_result(upd)
+            except grpc.RpcError as e:
+                # Transport errors only; business errors (RuntimeError) propagate to the caller.
+                err = e
+            finally:
+                call.cancel()   # do not leave the stream hanging on an early return or error
+                                # (under the coroutine model nobody cleans up for us)
+            if delivered:
+                failures = 0
+            if not _should_rewatch(err):
+                break
+            if failures >= len(WATCH_RETRY_DELAYS_S):
+                _notice_watch_lost(task_id, err)
+                break
+            delay = WATCH_RETRY_DELAYS_S[failures]
+            failures += 1
+            _notice_rewatch(task_id, err, delay, failures)
+            await asyncio.sleep(delay)
 
     while True:
         resp = await get_task_result(task_id, slot_worker_addr=slot_worker_addr,
