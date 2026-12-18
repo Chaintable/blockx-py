@@ -159,3 +159,56 @@ def test_single_bundle_range_is_unaffected(submitted):
     summary = _run(submitted, [100])
 
     assert summary.failed == 1
+
+
+# ---------------------------------------------------------------- the block stage, same rule
+# A range with no whole bundle in front of it -- or whose whole bundles moved to the block stage
+# because their lake file is not exported yet -- has its trial run on the first block instead.
+
+@pytest.fixture
+def blocks(monkeypatch):
+    """Script the block tasks: codes[height] is that block's failure code (None = success)."""
+    from blockx import _block_backfill as bb
+
+    codes = {}
+    order = []
+
+    class _Task:
+        def __init__(self, height):
+            self.height = height
+
+        async def submit_async(self, timeout=None, gate=None):
+            order.append(self.height)
+            code = codes.get(self.height)
+            return _Result(code is None, code or "")
+
+    async def _no_sleep(seconds):
+        pass
+
+    monkeypatch.setattr(bb, "_build_task", lambda t, *a: _Task(t["height"]))
+    monkeypatch.setattr(bb.asyncio, "sleep", _no_sleep)
+    triples = [{"id": f"0x{h:x}", "height": h, "timestamp": "2026-12-16T00:00:00Z"}
+               for h in (100, 101, 102)]
+    return bb, codes, order, triples
+
+
+def test_call_failed_on_the_first_block_does_not_abort(blocks, capsys):
+    bb, codes, order, triples = blocks
+    codes[100] = "CALL_FAILED"
+
+    done, failures, _w = bb.run_blocks(triples, [], lambda t: None, retry=0, fail_fast=False,
+                                       abort_if_first_fails=True)
+
+    assert order.count(101) == 1 and order.count(102) == 1
+    assert done == 2 and [f[:2] for f in failures] == [(100, "CALL_FAILED")]
+    assert "failed with CALL_FAILED" in capsys.readouterr().out
+
+
+def test_a_config_failure_on_the_first_block_still_aborts(blocks):
+    bb, codes, order, triples = blocks
+    codes[100] = "PLUGIN_FAILED"
+
+    with pytest.raises(bb.BlockBackfillError):
+        bb.run_blocks(triples, [], lambda t: None, retry=0, fail_fast=False,
+                      abort_if_first_fails=True)
+    assert 101 not in order and 102 not in order

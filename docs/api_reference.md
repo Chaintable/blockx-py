@@ -73,7 +73,7 @@ pipe.update()                                     # 实时，长驻不退出
 - `end` 超过上游已就绪的高度直接 `ValueError`，一个任务都不提交（不然下游会被写成空、标记已处理）。
 - `start` 低于表的起始高度会被抬到起始高度，并打印一行说明。
 - 范围落到链的 `online_start_height`（从链的 trace 表读，大约一周前）以下时，`start` 自动挪到所在 bundle 的第一个块、`end` 挪到所在 bundle 的最后一个块，并打印扩之后的范围。那以下的块只能整个 bundle 算，逐块任务必失败。管道起点在 bundle 中间时同样从这个 bundle 的第一个块开始，把起点覆盖进去（BlockDB 接受跨起点的 bundle 写入）。`end` 扩完超过上游已就绪的高度时，停在上游已有的最后一个整 bundle，并打印上游就绪后补剩下那个 bundle 要跑的 `pipe.backfill(...)`（硬跑会把目标表那一段写成空的并标记已处理，以后补不回来）。
-- 离上游已就绪高度不到 `BUNDLE_HEAD_MARGIN`（10）块的整 bundle 改成逐块跑：表最新的几个高度 BlockDB 还没合并进 bundle。线以下的 bundle 不受影响。
+- 离上游已就绪高度不到 `BUNDLE_HEAD_MARGIN`（10）块的整 bundle 改成逐块跑：表最新的几个高度 BlockDB 还没合并进 bundle。最后一块出块不到 `BUNDLE_HEAD_EXPORT_S`（15 分钟）的整 bundle 也逐块跑：BlockDB 要在 bundle 写满几分钟后才把它导出成湖文件，导出前跑 bundle 任务会报 `bundle file not found`。线以下的 bundle 不受影响。
 - 中途失败不重试，整段跑完后统一再扫两轮（因低于 `online_start_height` 被拒的块不重试，重试也必失败）；仍失败的列在汇总里，附可直接重跑的 `pipe.backfill(start=..., end=...)`。
 - 首尾逐块段如果 `chain.block.<链>` 缺某个高度，记为 `CHAIN_BLOCK_MISSING` 失败（不会被悄悄跳过）。
 - 进度和汇总自动打印，返回值给程序化判断用。
@@ -89,6 +89,7 @@ pipe.update()                                     # 实时，长驻不退出
 - 普通表 / 时间表目标没有 `_height`，跳过补块直接实时。
 - 低于链的 `online_start_height`（从链的 trace 表读，大约一周前；上游全是用户表也按这条线）的块不逐块算：启动补块和实时阶段的补洞都跳过这条线以下的洞，打印要跑的 `pipe.backfill(...)`，线以上的照常补、不报错。洞在，目标表的共识高度就停在洞前，依赖它的下游会一直等，直到用 bundle 回填补上。
 - 一个高度连续失败：逐块重试最多 15 分钟后进程退出，由调度重启后的补块阶段补上；函数自身报错（服务端标不可重试）3 分钟就放弃。
+- 实时阶段同一高度来了新的块（分叉）：旧块不再重试、它的失败也不让进程退出，改算新块；正在跑的那次不中断。新块自己失败仍按上一条处理。
 
 ### `BackfillResult`
 

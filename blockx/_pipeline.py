@@ -10,6 +10,7 @@ blockdb-py is imported lazily: at runtime the Pipeline reads `_height`, opens su
 queries meta, all of which need blockdb-py, but `import blockx` must not hard-depend on it.
 """
 
+import collections
 import concurrent.futures
 import heapq
 import math
@@ -26,6 +27,7 @@ from blockx._async_engine import SlotGate, _LoopThread
 from blockx._backfill import backfill_block_bundles, run_bundle_ids, _fmt_duration
 from blockx._block_backfill import (
     DEFAULT_BLOCK_RETRY,
+    REPLACED,
     RETRY_BUDGET_S,
     BlockBackfillError,
     _run_one_block_async,
@@ -47,6 +49,11 @@ BATCH = 300                       # heights per catch-up batch (= scan batch = s
 # block instead. BlockDB leaves a table's newest heights unmerged (single-height `_height` rows,
 # open to a reorg), so their bundle is not settled yet.
 BUNDLE_HEAD_MARGIN = 10
+# backfill: likewise for a whole bundle whose last block is younger than this. A bundle task reads
+# the bundle's lake file, which BlockDB exports only some minutes after the bundle fills; until
+# then the task fails with "bundle file not found". Measured on 14 chains (287 bundles): the file
+# shows up 4.4 minutes after the bundle's last block at the median, 8.3 at p90, 10.2 at most.
+BUNDLE_HEAD_EXPORT_S = 15 * 60
 RESCAN_S = 60                     # how often to rescan the target `_height` while backfilling blocks (to see how far others got)
 # Look-back is a **number of blocks** now, not seconds: that is what Subscribe takes, and it is
 # resolved per table against that table's own chain, so one number means the same thing whatever
@@ -632,6 +639,21 @@ def _triple_age_s(triple):
         return None
 
 
+def _block_age_s(chain, height):
+    """Seconds since block `height` of `chain.block.<chain>` (None when it has no row for it, its
+    timestamp cannot be read, or the read fails).
+
+    Best effort, with no wait on a throttled account: a bundle that is not old enough to be
+    trusted only moves to the block stage, while a read that raised or waited here would stall a
+    backfill that never needed `chain.block` before."""
+    try:
+        triples = _fetch_block_triples(chain, height, height, wait_out_throttle=False)
+    except Exception:  # noqa: BLE001 -- an unknown age keeps the bundle, as before
+        return None
+    triple = next((t for t in triples if t.get("height") == height), None)
+    return _triple_age_s(triple) if triple else None
+
+
 def _fit_lookback(chain, lookback):
     """How many of the newest `lookback` blocks of `chain` a Subscribe can replay: the most whose
     first block is younger than SUBSCRIBE_MAX_LOOKBACK_S less SUBSCRIBE_LOOKBACK_SLACK_S, so a
@@ -928,16 +950,22 @@ def _split_bundle_range(start, end):
     return (first_full, last_full), block_ranges
 
 
-def _split_for_backfill(start, end, ready, online_start):
-    """`_split_bundle_range`, except that the whole bundles ending within BUNDLE_HEAD_MARGIN
-    blocks of `ready` (how far upstream is ready) go to the block ranges instead.
+def _split_for_backfill(start, end, ready, online_start, age_s=None):
+    """`_split_bundle_range`, except that the newest whole bundles go to the block ranges instead:
+    those ending within BUNDLE_HEAD_MARGIN blocks of `ready` (how far upstream is ready), and
+    those whose last block is younger than BUNDLE_HEAD_EXPORT_S.
 
     The newest heights of a table are not merged into its bundle yet, so a bundle ending there is
-    not settled. Only bundles at or above `online_start` move: below it a block task is refused,
+    not settled; and a bundle that filled only minutes ago has no lake file yet, so its bundle task
+    would fail. Only bundles at or above `online_start` move: below it a block task is refused,
     so a bundle there stays a bundle.
 
+    `age_s(height)` gives the seconds since that block (None when it cannot tell, which keeps the
+    bundle a bundle); without it only the block margin applies.
+
     E.g. ready = end = 6,005: the bundle 5,001-6,000 ends 5 blocks short of it and runs block by
-    block together with 6,001-6,005; with ready = end = 6,100 only 6,001-6,100 does.
+    block together with 6,001-6,005; with ready = end = 6,100 only 6,001-6,100 does, unless block
+    6,000 is younger than BUNDLE_HEAD_EXPORT_S.
     """
     full, ranges = _split_bundle_range(start, end)
     if full is None:
@@ -945,8 +973,12 @@ def _split_for_backfill(start, end, ready, online_start):
     first, last = full
     while last >= first:
         lo, hi = bundle_height_range(last)
-        if hi <= ready - BUNDLE_HEAD_MARGIN or lo < online_start:
+        if lo < online_start:
             break
+        if hi <= ready - BUNDLE_HEAD_MARGIN:
+            age = age_s(hi) if age_s is not None else None
+            if age is None or age >= BUNDLE_HEAD_EXPORT_S:
+                break
         last -= 1
     if last == full[1]:
         return full, ranges
@@ -1001,6 +1033,61 @@ class _Deferred:
     def put_back(self, heights):
         for h in heights:
             self.add(h)
+
+
+class _Announcements:
+    """Per recent height, the number of its newest announcement, so a realtime task can tell its
+    block was replaced.
+
+    Every block the subscription hands over takes the next number; a task is replaced once its
+    height holds a larger number than its own. By order, not by block id: A -> B -> A must end on
+    the second A, and a deferred height's id comes from chain.block, not from its event.
+
+    `waiting` tells whether a height's newest announcement is not in a task yet, so the frontier
+    does not pass a height whose older block gave way. Only the last KEEP heights are kept; a
+    forgotten height is neither replaced nor waiting. Thread-safe: the subscription thread
+    announces, the main thread hands over, the event loop asks.
+    """
+
+    KEEP = 10_000
+
+    def __init__(self, keep=KEEP):
+        self._lock = threading.Lock()
+        self._keep = keep
+        self._seq = 0
+        # height -> [number of its newest announcement, newest number handed to a task (0: none)]
+        self._heights = collections.OrderedDict()
+
+    def announce(self, height) -> int:
+        with self._lock:
+            self._seq += 1
+            self._heights.setdefault(height, [0, 0])[0] = self._seq
+            self._heights.move_to_end(height)
+            while len(self._heights) > self._keep:
+                self._heights.popitem(last=False)
+            return self._seq
+
+    def latest(self, height):
+        with self._lock:
+            entry = self._heights.get(height)
+            return entry[0] if entry else None
+
+    def replaced(self, height, seq) -> bool:
+        with self._lock:
+            entry = self._heights.get(height)
+            return entry is not None and entry[0] > seq
+
+    def handed_over(self, height, seq):
+        with self._lock:
+            entry = self._heights.get(height)
+            if entry is not None:
+                entry[1] = max(entry[1], seq)
+
+    def waiting(self, height) -> bool:
+        """Whether the newest announcement of `height` is not in a task yet."""
+        with self._lock:
+            entry = self._heights.get(height)
+            return entry is not None and entry[0] > entry[1]
 
 
 class _HoleRepair:
@@ -1939,8 +2026,8 @@ class Pipeline:
           a week back) a start or end in the middle of a bundle is widened to that bundle's edge,
           and the widened range is printed. See _widen_to_bundles.
         - **The newest bundles run block by block**: a whole bundle ending within
-          BUNDLE_HEAD_MARGIN blocks of where upstream is ready goes to the block stage. See
-          _split_for_backfill.
+          BUNDLE_HEAD_MARGIN blocks of where upstream is ready, or whose last block is younger
+          than BUNDLE_HEAD_EXPORT_S, goes to the block stage. See _split_for_backfill.
 
         Returns a BackfillResult (the bundle stage's BackfillSummary + the head/tail block stage's
         statistics) for callers that want to inspect ok / written_rows programmatically.
@@ -2011,7 +2098,9 @@ class Pipeline:
         t_all = time.monotonic()
         trigger_sources = self._trigger_sources()
         kind = _target_kind(self.target)   # queried once, used by both stages
-        full_bundles, block_ranges = _split_for_backfill(start, end, source_ready, online_start)
+        chain = self._chain()
+        full_bundles, block_ranges = _split_for_backfill(
+            start, end, source_ready, online_start, age_s=lambda h: _block_age_s(chain, h))
 
         n_batched = (full_bundles[1] - full_bundles[0] + 1) * BUNDLE_SIZE if full_bundles else 0
         n_tail = sum(hi - lo + 1 for lo, hi in block_ranges)
@@ -2022,8 +2111,10 @@ class Pipeline:
         else:
             how = f"all {n_batched:,} blocks in bulk (fast)"
         if full_bundles != _split_bundle_range(start, end)[0]:
-            how += (f"; the newest whole bundle ends within {BUNDLE_HEAD_MARGIN} blocks of where "
-                    f"upstream is ready, so it goes one at a time too")
+            how += (f"; the newest whole bundles go one at a time too (ending within "
+                    f"{BUNDLE_HEAD_MARGIN} blocks of where upstream is ready, or filled less than "
+                    f"{BUNDLE_HEAD_EXPORT_S // 60} minutes ago, so their lake file may not be "
+                    f"exported yet)")
         origin_note = f", start height {origin:,}" if origin else ""
         print(f"[backfill] {self.target} <- {', '.join(self._source_names())}"
               f" (upstream ready up to {source_ready:,}{origin_note}) | "
@@ -2055,9 +2146,7 @@ class Pipeline:
         failed_triples = {}   # height -> triple, kept for the final retries (rescanning is not worth it)
         bundle_only = {}      # height -> failure refused below the online start height: never retried
         missing = set()       # heights chain.block had no row for: no block id, so nothing to submit
-        chain = None
         if block_ranges:
-            chain = self._chain()
             total_tail = sum(hi - lo + 1 for lo, hi in block_ranges)
             t0 = time.monotonic()
             first_batch = bundle_summary is None   # no bundle stage before this -> this is the run's first batch
@@ -2536,6 +2625,10 @@ class Pipeline:
         block rate, 2 blocks/s)), backlog or not. A block that still fails
         after RETRY_BUDGET_S raises BlockBackfillError exactly as before (the caller dies and the
         restart's catch-up fills that height); the others still running are cancelled with it.
+
+        **A replaced block gives way**: once the subscription announces a height again with
+        another block (`_Announcements`), the older block is not retried and its failure does not
+        raise; the newer block's failure still does (see REPLACED in _block_backfill).
         """
         from blockdb import Subscribe  # lazy import
         try:
@@ -2574,6 +2667,11 @@ class Pipeline:
         last_height = None            # the last realtime height handed over from the queue
         if deferred is None:
             deferred = _Deferred()
+        announcements = _Announcements()
+        # Heights whose older block gave way while the newer one is still queued: realtime has not
+        # finished them, but nothing in `running` says so. Without this the frontier handed to
+        # repair passes them and repair may run the height too.
+        given_way = set()
         pacer.set_age(0)   # realtime is always recent (Subscribe replays an hour at most)
         # Unbounded on purpose: with a bounded queue, a pump thread stuck in put() could not be
         # shut down when the main thread leaves. It does not grow past REALTIME_BACKLOG_MAX
@@ -2586,10 +2684,13 @@ class Pipeline:
             this thread."""
             try:
                 for blk in self._blocks(sub):
+                    # announced on arrival, not when handed over: a replacement waiting in the
+                    # queue behind the block it replaces is what has to stop that block
+                    seq = announcements.announce(blk.block_height)
                     if inbox.qsize() >= REALTIME_BACKLOG_MAX:
                         deferred.add(blk.block_height)
                     else:
-                        inbox.put(blk)
+                        inbox.put((blk, seq))
             except BaseException as e:   # noqa: BLE001 -- report it on the main thread, do not die in here
                 pump_error.append(e)
             finally:
@@ -2606,7 +2707,10 @@ class Pipeline:
             for fut in [f for f in running if f.done()]:
                 running.pop(fut)
                 height, ok, code, msg, _written = fut.result()
-                if not ok:
+                if code == REPLACED:   # its height is the newer task's
+                    if repair is not None:   # only the frontier needs to know
+                        given_way.add(height)
+                elif not ok:
                     raise BlockBackfillError(height, code, msg)
 
         n = 0
@@ -2614,13 +2718,17 @@ class Pipeline:
         tick = _Ticker()
         last_block = time.monotonic()    # for the idle self-check
 
-        def _submit(triple):
-            """Hand one block to the event loop; True once max_blocks (tests) is reached."""
+        def _submit(triple, seq):
+            """Hand one block to the event loop; True once max_blocks (tests) is reached.
+            `seq` is the block's announcement (see _Announcements)."""
             nonlocal n
             pacer.refresh_interval()   # cheap: only re-probes every INTERVAL_REFRESH_S
+            height = triple["height"]
+            announcements.handed_over(height, seq)
             running[engine.spawn(_run_one_block_async(
                 triple, trigger_sources, make_handler, DEFAULT_BLOCK_RETRY, None, gate,
-                RETRY_BUDGET_S, pacer))] = triple["height"]
+                RETRY_BUDGET_S, pacer,
+                replaced=lambda: announcements.replaced(height, seq)))] = height
             n += 1
             if tick.due():
                 backlog = inbox.qsize() + len(deferred)
@@ -2636,9 +2744,11 @@ class Pipeline:
                 if backlog_watch is not None:
                     backlog_watch.check(sub)     # self-throttled; warns about a source far behind
                 if repair is not None:
-                    # the lowest height realtime has not finished: in flight, deferred, or the next
-                    # it gets from the queue
-                    unfinished = list(running.values())
+                    # the lowest height realtime has not finished: in flight, given way to a block
+                    # still queued, deferred, or the next it gets from the queue
+                    given_way.difference_update([h for h in given_way
+                                                 if not announcements.waiting(h)])
+                    unfinished = list(running.values()) + list(given_way)
                     low = deferred.lowest()
                     if low is not None:
                         unfinished.append(low)
@@ -2660,7 +2770,12 @@ class Pipeline:
                     if triples:
                         last_block = time.monotonic()
                         for triple in triples:
-                            if _submit(triple):
+                            # read back from chain.block, not taken from an event: it counts as its
+                            # height's newest announcement so far, replaced only by a later one
+                            seq = announcements.latest(triple["height"])
+                            if seq is None:
+                                seq = announcements.announce(triple["height"])
+                            if _submit(triple, seq):
                                 _reap(wait=True)
                                 return True
                         continue
@@ -2704,6 +2819,7 @@ class Pipeline:
                         print("[update][realtime] subscription ended -> resubscribing", flush=True)
                     time.sleep(REALTIME_RESTART_WAIT_S)   # do not spin and burn CPU
                     return False
+                block, seq = block   # the pump queues (event, its announcement)
                 # The subscription yields WorldStateReadyEvent, whose fields are named after the
                 # columns a block table's rows carry (block_id / block_height / block_timestamp).
                 # Reading the old id / height off it would not raise -- it would submit tasks with
@@ -2723,7 +2839,7 @@ class Pipeline:
                               flush=True)
                     continue
                 last_height = triple["height"]
-                if _submit(triple):
+                if _submit(triple, seq):
                     _reap(wait=True)
                     return True
         finally:
