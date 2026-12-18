@@ -64,7 +64,7 @@ pipe.update()                                     # 实时，长驻不退出
 - 一张表可以同时在 `sources` 和 `requires` 里：既用它的新块触发，又要求它的高度已经处理完。
 - **函数里读到的表都应该写进 `requires`**。没写的表在 `RowsReady` 下会被抢跑得更厉害；拿不准就用 `Committed`。
 
-### `Pipeline.backfill(start, end=None, *, progress=None) → BackfillResult`
+### `Pipeline.backfill(start, end=None, *, mode=None, progress=None) → BackfillResult`
 
 回填闭区间 `[start, end]`（区块高度）。
 
@@ -77,6 +77,11 @@ pipe.update()                                     # 实时，长驻不退出
 - 中途失败不重试，整段跑完后统一再扫两轮（因低于 `online_start_height` 被拒的块不重试，重试也必失败）；仍失败的列在汇总里，附可直接重跑的 `pipe.backfill(start=..., end=...)`。
 - 首尾逐块段如果 `chain.block.<链>` 缺某个高度，记为 `CHAIN_BLOCK_MISSING` 失败（不会被悄悄跳过）。
 - 进度和汇总自动打印，返回值给程序化判断用。
+- `mode`（只对写区块表的 Pipeline 有效，否则 `ValueError`）：取值同 `BlockTableWriteHandler`，默认 `direct` 行为不变。
+  - 整 bundle：`if_changed` 比较后不同才写，`verify_only` 只比较不写。
+  - 逐块部分无法比较：`if_changed` 跑完的表与 `direct` 一样，所以逐块部分照常写；`verify_only` 不写库，所以逐块部分不跑。
+  - 返回值 `is_matched`：全部比较过且一致为 `True`，有不一致为 `False`，`direct` 或有没比较到的部分为 `None`；`mismatched_ranges`：不一致的高度区间。
+  - 汇总里重跑失败部分的提示带上原来的 `mode`。
 
 ### `Pipeline.update(lookback=100)`
 
