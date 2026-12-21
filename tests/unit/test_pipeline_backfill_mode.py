@@ -5,6 +5,7 @@ part cannot be compared: if_changed leaves the table exactly as direct would, so
 part directly; verify_only writes nothing, so it does not run it. The result says what differed.
 """
 
+import json
 import sys
 from pathlib import Path
 
@@ -14,6 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from blockx import _backfill as B
 from blockx import _pipeline as P
+from blockx import _task as T
+from blockx._grpc_client.blockx import task  # noqa: F401 -- adds the generated protobuf path
+import blockx_pb2
 from blockx._backfill import BackfillFailure, BackfillSummary
 from blockx._pipeline import BackfillResult
 
@@ -129,6 +133,75 @@ def test_a_range_without_a_whole_bundle_says_nothing_was_compared(run, capsys):
     assert "compared 0 bundles" not in out
 
 
+@pytest.fixture
+def debug_worker(run, monkeypatch):
+    """Exercise the real bundle submission and result parsing with a mix of worker versions."""
+    replies = {}
+
+    async def submit(dto, **kwargs):
+        config = json.loads(dto.function_call_config.config)
+        assert json.loads(dto.result_handler.config)["debug"] is True
+        response = blockx_pb2.GetTaskResultResponse(task_id=dto.task_id, state="DONE")
+        response.result.success = True
+        plugin = response.result.execute_result.plugin_results.add()
+        plugin.plugin_name = "BlockTableWriteHandler"
+        plugin.success = True
+        plugin.result = json.dumps(replies[config["bundleId"]]).encode()
+        return response
+
+    monkeypatch.setenv("BLOCKDB_DEBUG", "1")
+    monkeypatch.setattr(P, "backfill_block_bundles", B.backfill_block_bundles)
+    monkeypatch.setattr(T._client, "submit_and_wait_async", submit)
+    return replies
+
+
+@pytest.mark.parametrize("mode", ["if_changed", "verify_only"])
+@pytest.mark.parametrize("matched, expected", [(True, None), (False, False)])
+def test_debug_comparison_tracks_missing_worker_results(debug_worker, capsys, mode, matched, expected):
+    debug_worker.update({1: {"is_matched": matched},
+                         2: {"written_rows": 7, "finish_time": "preview"},
+                         3: {"is_matched": None},
+                         4: {"is_matched": True}})
+    result = _pipe().backfill(1, 4000, mode=mode)
+    assert result.ok and result.is_matched is expected
+    assert result.mismatched_ranges == ([] if matched else [(1, 1000)])
+    assert result.uncompared_ranges == [(1001, 3000)]
+    assert result.bundle_summary.uncompared_bundles == [2, 3]
+    assert result.written_rows == result.bundle_summary.written_rows == 0
+    out = capsys.readouterr().out + str(result.bundle_summary)
+    counts = "2 match, 0 differ" if matched else "1 match, 1 differ"
+    assert f"compared 2 bundles, {counts}" in out
+    assert "is_matched" in out and "[1,001, 3,000]" in out
+    assert "rewritten" not in out and "recomputed" not in out and "_write table" not in out
+    assert "rewrite only" not in out and "rows written" not in out
+
+
+@pytest.mark.parametrize("mode", ["if_changed", "verify_only"])
+def test_debug_reports_matches_only_for_a_fully_compared_range(debug_worker, mode):
+    debug_worker.update({1: {"is_matched": True}, 2: {"is_matched": True}})
+    assert _pipe().backfill(1, 2000, mode=mode).is_matched is True
+    debug_worker.update({1: {"written_rows": 2}, 2: {"written_rows": 4}})
+    result = _pipe().backfill(1, 2000, mode=mode)
+    assert result.is_matched is None and result.uncompared_ranges == [(1, 2000)]
+    assert "compared 0 bundles" in str(result)
+
+
+def test_debug_if_changed_keeps_block_previews_out_of_writes(debug_worker, capsys, monkeypatch):
+    debug_worker[1] = {"is_matched": False}
+
+    def preview(triples, sources, make_handler, **kwargs):
+        handler = make_handler(triples[0])
+        assert handler.debug and handler.mode == "direct"
+        return len(triples), [], 12
+
+    monkeypatch.setattr(P, "run_blocks", preview)
+    result = _pipe().backfill(1, 1002, mode="if_changed")
+    assert result.tail_done == 2 and result.tail_written_rows == result.written_rows == 0
+    assert result.uncompared_ranges == [(1001, 1002)]
+    out = capsys.readouterr().out
+    assert "written directly" not in out and "rewritten" not in out and "_write table" not in out
+
+
 # ---------------------------------------------------------------- BackfillResult
 
 def test_failures_keep_the_mode_in_the_rerun_hint():
@@ -201,6 +274,13 @@ def test_a_retry_adds_what_it_found_different():
                               mismatched_bundles=[1])
     summary.merge_retry(BackfillSummary(total=1, succeeded=1, mismatched_bundles=[3]))
     assert summary.mismatched_bundles == [1, 3] and summary.failed_bundles == []
+
+
+def test_recovered_preview_remains_uncompared():
+    summary = BackfillSummary(total=3, succeeded=2, failed=1, failed_bundles=[1],
+                              uncompared_bundles=[3], debug=True)
+    summary.merge_retry(BackfillSummary(total=1, succeeded=1, uncompared_bundles=[1], debug=True))
+    assert summary.ok and summary.uncompared_bundles == [1, 3]
 
 
 def test_rows_the_comparison_cannot_hash_do_not_abort_the_run(answers):

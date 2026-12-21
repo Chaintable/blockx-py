@@ -208,8 +208,8 @@ def _check_write_mode_result(handler, result: "TaskResult") -> "TaskResult":
     A worker that predates write modes ignores unknown config fields, so it runs the task as a
     direct write and reports a plain success: verify_only would look like it verified while the
     bundle was in fact written. The missing `is_matched` is the only sign of that, so it is made
-    a failure here instead of passing for a successful comparison. Debug runs are left alone:
-    debug wins over the mode, so they never compare, never return `is_matched` and never write.
+    a failure here instead of passing for a successful comparison. Older workers can safely
+    preview a debug task without comparing it. Backfill reports these bundles as uncompared.
     """
     mode = _write_mode(handler)
     if mode == DIRECT or getattr(handler, "debug", False):

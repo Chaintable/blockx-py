@@ -1758,9 +1758,15 @@ class BackfillResult:
     retry_recovered_blocks: int = 0        # how many blocks the retries recovered
     wall_seconds: float = 0.0              # total duration (bulk stage, per-block stage and final retries)
     mode: str = DIRECT                     # the write mode of this run (see Pipeline.backfill)
-    # heights a comparing mode could not compare -- the block-by-block part: if_changed wrote them
-    # directly, verify_only did not run them
+    # Block-by-block ranges and successful bundles without a comparison result.
     uncompared_ranges: Optional[list] = None
+    debug: bool = False
+
+    def __post_init__(self):
+        missing = getattr(self.bundle_summary, "uncompared_bundles", None)
+        if missing:
+            self.uncompared_ranges = _merge_ranges(
+                list(self.uncompared_ranges or []) + [bundle_height_range(n) for n in missing])
 
     @property
     def ok(self) -> bool:
@@ -1770,21 +1776,14 @@ class BackfillResult:
     @property
     def mismatched_ranges(self) -> list:
         """The height ranges a comparing mode found different from the table, ascending, adjacent
-        bundles merged: [(lo, hi), ...]. if_changed rewrote them, verify_only left them as they
-        were."""
-        out = []
-        for n in sorted(getattr(self.bundle_summary, "mismatched_bundles", None) or []):
-            lo, hi = bundle_height_range(n)
-            if out and out[-1][1] == lo - 1:
-                out[-1] = (out[-1][0], hi)
-            else:
-                out.append((lo, hi))
-        return out
+        bundles merged: [(lo, hi), ...]. Only non-debug if_changed rewrites these ranges."""
+        bundles = getattr(self.bundle_summary, "mismatched_bundles", None) or []
+        return _merge_ranges(bundle_height_range(n) for n in bundles)
 
     @property
     def is_matched(self):
         """True: every height was compared and matched the table. False: some bundle differed.
-        None: a direct run, or some heights were not compared (block-by-block part, failures)."""
+        None: a direct run or incomplete coverage (block tasks, previews, failures)."""
         if self.mode == DIRECT:
             return None
         if self.mismatched_ranges:
@@ -1854,7 +1853,9 @@ class BackfillResult:
         lines = ["=" * 56]
         lines.append(f"[backfill] summary {'✓ everything submitted' if self.ok else '✗ some submissions failed'}"
                      + (f" | range {span}" if span else ""))
-        if self.mode == VERIFY_ONLY:
+        if self.debug:
+            lines.append(f"  took {_fmt_duration(self.wall_seconds)} | debug, nothing written")
+        elif self.mode == VERIFY_ONLY:
             lines.append(f"  took {_fmt_duration(self.wall_seconds)}")
         else:
             lines.append(f"  took {_fmt_duration(self.wall_seconds)} | "
@@ -1899,7 +1900,7 @@ class BackfillResult:
     def _wrote(self) -> bool:
         """Whether this run wrote anything (verify_only never does; if_changed only what differed
         and the block-by-block part)."""
-        if self.mode == VERIFY_ONLY:
+        if self.debug or self.mode == VERIFY_ONLY:
             return False
         if self.mode == IF_CHANGED:
             return bool(self.mismatched_ranges or self.tail_done or self.written_rows)
@@ -1913,36 +1914,47 @@ class BackfillResult:
         def span(lo, hi):
             return f"[{lo:,}, {hi:,}]" if hi > lo else f"[{lo:,}]"
 
-        compared = getattr(self.bundle_summary, "succeeded", 0) if self.bundle_summary else 0
+        missing = len(getattr(self.bundle_summary, "uncompared_bundles", None) or [])
+        compared = getattr(self.bundle_summary, "succeeded", 0) - missing
         differ = len(getattr(self.bundle_summary, "mismatched_bundles", None) or [])
         mismatched = self.mismatched_ranges
         uncompared = self.uncompared_ranges or []
         verify = self.mode == VERIFY_ONLY
+        read_only = verify or self.debug
         out = []
         if self.bundle_summary is None:
             out.append(f"  mode {self.mode}: no whole bundle in this range, so nothing was compared")
-        elif verify:
-            out.append(f"  mode verify_only, nothing written: compared {compared:,} bundles, "
+        elif read_only:
+            note = "" if self.debug else ", nothing written"
+            out.append(f"  mode {self.mode}{note}: compared {compared:,} bundles, "
                        f"{compared - differ:,} match, {differ:,} differ")
         else:
             out.append(f"  mode if_changed: compared {compared:,} bundles, {compared - differ:,} "
                        f"unchanged (not written), {differ:,} differ (rewritten)")
         if mismatched:
-            out.append("  differing height ranges:" if verify else "  rewritten height ranges:")
+            out.append("  differing height ranges:" if read_only else "  rewritten height ranges:")
             out += [f"    {span(lo, hi)}" for lo, hi in mismatched[:MAX_FAIL_LINES]]
             if len(mismatched) > MAX_FAIL_LINES:
                 out.append(f"    ...and {len(mismatched) - MAX_FAIL_LINES} more ranges"
                            f" (full list in result.mismatched_ranges)")
-            if verify:
+            if verify and not self.debug:
                 out.append("  rewrite only these:")
                 out += [f'    pipe.backfill(start={lo}, end={hi}, mode="{IF_CHANGED}")'
                         for lo, hi in mismatched[:MAX_FAIL_LINES]]
+        if missing:
+            out.append(f"  worker returned no boolean is_matched for {missing:,} bundles")
         if uncompared:
-            out.append("  not compared and not run (block by block, which cannot compare and "
-                       "would write):" if verify else
-                       "  not compared, written directly (block by block, which cannot compare):")
-            out += [f"    {span(lo, hi)}" for lo, hi in uncompared]
-        if not verify and (mismatched or uncompared):
+            if self.debug:
+                out.append("  not compared (debug):")
+            elif verify:
+                out.append("  not compared and not run (block by block, which cannot compare and would write):")
+            else:
+                out.append("  not compared, written directly (block by block, which cannot compare):")
+            out += [f"    {span(lo, hi)}" for lo, hi in uncompared[:MAX_FAIL_LINES]]
+            if len(uncompared) > MAX_FAIL_LINES:
+                out.append(f"    ...and {len(uncompared) - MAX_FAIL_LINES} more ranges"
+                           f" (full list in result.uncompared_ranges)")
+        if not read_only and (mismatched or uncompared):
             out.append("  tables downstream of this one need the ranges above recomputed")
         return out
 
@@ -2099,7 +2111,9 @@ class Pipeline:
           differ; "verify_only" compares and writes nothing. The block-by-block part cannot be
           compared: if_changed must leave the table exactly as direct would, so it writes that
           part directly; verify_only must not write, so it does not run it. The result's
-          `is_matched` / `mismatched_ranges` report what the comparison found.
+          `is_matched` / `mismatched_ranges` report what the comparison found. Debug compares
+          whole bundles without writing. A preview without a comparison result is listed in
+          `uncompared_ranges` along with the block-by-block part.
 
         - end omitted -> read the strict source consensus (min across sources, see
           _source_latest_height).
@@ -2207,6 +2221,8 @@ class Pipeline:
         full_bundles, block_ranges = _split_for_backfill(
             start, end, source_ready, online_start, age_s=lambda h: _block_age_s(chain, h))
 
+        bundle_handler = self._make_bundle_write_handler(kind, mode)
+        debug = bundle_handler.debug
         n_batched = (full_bundles[1] - full_bundles[0] + 1) * BUNDLE_SIZE if full_bundles else 0
         n_tail = sum(hi - lo + 1 for lo, hi in block_ranges)
         if not n_batched:      # the whole range is under one batch -> everything block by block
@@ -2224,9 +2240,10 @@ class Pipeline:
             how += (f"; mode {mode}: whole bundles are compared" if n_batched
                     else f"; mode {mode}: no whole bundle to compare")
             if n_tail:
-                how += ("; the blocks run one at a time cannot be compared and are written "
-                        "directly" if mode == IF_CHANGED else
-                        "; the blocks run one at a time cannot be compared and are not run")
+                action = "not run" if mode == VERIFY_ONLY else ("previewed" if debug else "written directly")
+                how += f"; the blocks run one at a time cannot be compared and are {action}"
+        if debug:
+            how += "; debug, no writes"
         origin_note = f", start height {origin:,}" if origin else ""
         print(f"[backfill] {self.target} <- {', '.join(self._source_names())}"
               f" (upstream ready up to {source_ready:,}{origin_note}) | "
@@ -2235,8 +2252,7 @@ class Pipeline:
 
         # config / handler shared by both stages (the final retries reuse them to rerun the failures)
         bundle_config = BundleCallConfigTemplate(sources=trigger_sources)
-        bundle_handler = self._make_bundle_write_handler(kind, mode)
-        make_handler = self._block_handler_factory(kind)
+        make_handler = self._block_handler_factory(kind, debug=debug)
 
         # Whole-bundle stage: the existing bundle backfill (failures collected into the summary,
         # progress printed)
@@ -2362,7 +2378,7 @@ class Pipeline:
 
         result = BackfillResult(
             bundle_summary=bundle_summary, tail_done=tail_done,
-            tail_failures=tail_failures, tail_written_rows=tail_written,
+            tail_failures=tail_failures, tail_written_rows=0 if debug else tail_written, debug=debug,
             start=start, end=end, target_table=self.target,
             retry_rounds=retry_rounds, retry_recovered_blocks=retry_recovered,
             wall_seconds=time.monotonic() - t_all,
@@ -2466,7 +2482,7 @@ class Pipeline:
         pacer.refresh_interval()
         return pacer
 
-    def _block_handler_factory(self, kind):
+    def _block_handler_factory(self, kind, *, debug=None):
         """Return make_handler(block).
 
         No handler carries a block any more -- the writer reads it off the call config -- so the
@@ -2474,11 +2490,11 @@ class Pipeline:
         because the call sites are written around one, and because `condition` still has to be
         forwarded for the L1 target only."""
         if kind == "block":
-            return lambda blk: BlockTableWriteHandler(target=self.target)
+            return lambda blk: BlockTableWriteHandler(target=self.target, debug=debug)
         if kind == "time":
-            return lambda blk: TimeTableWriteHandler(target=self.target)
+            return lambda blk: TimeTableWriteHandler(target=self.target, debug=debug)
         cond = self.condition
-        return lambda blk: NormalTableWriteHandler(target=self.target, condition=cond)
+        return lambda blk: NormalTableWriteHandler(target=self.target, condition=cond, debug=debug)
 
     def _catch_up(self, chain, trigger_sources, make_handler, pacer=None):
         """Block backfill catch-up -- the [hole-driven] model (see docs/pipeline-plan.md §2/§3).

@@ -79,8 +79,10 @@ pipe.update()                                     # 实时，长驻不退出
 - 进度和汇总自动打印，返回值给程序化判断用。
 - `mode`（只对写区块表的 Pipeline 有效，否则 `ValueError`）：取值同 `BlockTableWriteHandler`，默认 `direct` 行为不变。
   - 整 bundle：`if_changed` 比较后不同才写，`verify_only` 只比较不写。
-  - 逐块部分无法比较：`if_changed` 跑完的表与 `direct` 一样，所以逐块部分照常写；`verify_only` 不写库，所以逐块部分不跑。
-  - 返回值 `is_matched`：全部比较过且一致为 `True`，有不一致为 `False`，`direct` 或有没比较到的部分为 `None`；`mismatched_ranges`：不一致的高度区间。
+  - 逐块部分无法比较。`if_changed` 平时直接写，debug 下只预览。`verify_only` 跳过逐块部分。
+  - debug 下两种比较模式都会比较整 bundle，均不写入。`written_rows` 为 0。旧版 Worker 可能只返回预览，这些 bundle 仍算任务成功，但不计入已比较数量。
+  - `is_matched` 在发现任一差异时为 `False`，只有全范围都比较过且一致时才为 `True`。其余情况（包括 `direct`）为 `None`。
+  - `mismatched_ranges` 列出不一致的高度区间。`uncompared_ranges` 列出逐块区间和未返回布尔比较结果的成功 bundle，任务失败另见 `failed_ranges`。
   - 汇总里重跑失败部分的提示带上原来的 `mode`。
 
 ### `Pipeline.update(lookback=100)`
@@ -152,12 +154,12 @@ pipe.update()                                     # 实时，长驻不退出
   - `"verify_only"`（仅校验）：只比较、不写库。
   - 后两种模式下 `TaskResult.handler_result["is_matched"]` 表示是否相同；没写库时没有 `written_rows` / `job_id`。
   - 「相同」= 目标表里这个 bundle 的 1000 个高度都已登记，且 hash 和新结果（按 BlockDB 的规则去重后）一致。
-  - 只有带 `block_timestamp` 列的 event / state 表能比较；其他表在函数运行前就失败，重跑没用，请用默认模式。
+  - 只有带 `block_timestamp` 列的 event / state 表能比较；其他表会在校验 schema 时失败，请用默认模式。
   - 读不到目标表已存的 hash 时任务失败，`if_changed` 不会退回去直接写。
   - 比较相关的失败码都是 `PLUGIN_FAILED`，回填打印的说明会按报错内容区分。
-  - 开了 debug 时只预览：不比较、不写库、没有 `is_matched`。
+  - debug 下 `direct` 只预览。`if_changed` 和 `verify_only` 还会读取目标表摘要并返回 `is_matched`，即使不同也不会写入。旧版 Worker 可能省略 `is_matched`，此时无法判断是否一致。
   - 配 `BlockCallConfig` 时提交前 `ValueError`（block task 只能直接写）。
-  - worker 还不支持写模式时会忽略 mode 照常写，此时任务记为失败，`failure_code` 为 `WRITE_MODE_UNSUPPORTED`。
+  - 非 debug 下，旧版 Worker 若不支持写模式，会忽略 mode 照常写，此时任务记为失败，`failure_code` 为 `WRITE_MODE_UNSUPPORTED`。
 - `condition` 也兼容字符串写法 `"UpdateIfSmaller"` / `"if_smaller"` / `"smaller"` 等，推荐用 blockdb-py 的常量。
 - 时间表写入成功后服务端还会按数据年龄分桶（3 天内分钟、100 天内小时、更早按天），同桶只留 `time_at` 最大的点。
 
@@ -261,7 +263,7 @@ value = function.call("space.func_name", arg1, arg2, timeout=5)
 export BLOCKDB_DEBUG=1      # 1 / true / yes / on
 ```
 
-和 blockdb-py 共用一个开关（notebook 前端的 debug 开关也是它）。开启后写表 handler 不真正写表，只把「会写什么」送进调试日志；读和计算照常。三个写表 handler 的 `debug=True/False` 参数优先于环境变量。
+和 blockdb-py 共用一个开关（notebook 前端的 debug 开关也是它）。开启后写表 handler 会记录预览日志，不执行写入。整 bundle 的比较模式仍会计算摘要并和目标表比较。三个写表 handler 的 `debug=True/False` 参数优先于环境变量。
 
 ---
 

@@ -115,10 +115,10 @@ class BlockTableWriteHandler:
     sent.
 
     What the bundle cluster does with the two comparing modes:
-      - debug wins: a debug task only previews, so it neither compares nor returns `is_matched`;
+      - debug logs a preview and returns the comparison without writing. Older workers may
+        only preview, in which case the bundle is reported as uncompared.
       - only an event or state table with a `block_timestamp` column (and an id type the
-        comparison supports) can be compared; any other table fails the task before the function
-        runs, and a rerun will not help;
+        comparison supports) can be compared. Other tables fail validation.
       - "the same" means the bundle's stored digest is complete (all of its heights are recorded)
         and equals the hash of the new rows after BlockDB's own dedup;
       - a stored digest that cannot be read fails the task -- if_changed never falls back to a
