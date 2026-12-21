@@ -1750,7 +1750,7 @@ class BackfillResult:
     bundle_summary: object = None          # the BackfillSummary of backfill_block_bundles (None when there is no whole bundle)
     tail_done: int = 0                     # successful blocks in the head/tail block stage
     tail_failures: Optional[list] = None   # [(height, code, msg), ...]
-    tail_written_rows: int = 0             # rows persisted by the head/tail block stage
+    tail_written_rows: int = 0             # rows reported by the head/tail block stage
     start: Optional[int] = None      # the height range of this backfill (for the summary)
     end: Optional[int] = None
     target_table: Optional[str] = None     # which table was written (the summary points here for real progress)
@@ -1794,7 +1794,7 @@ class BackfillResult:
 
     @property
     def written_rows(self) -> int:
-        """Total rows persisted = the bundle stage + the head/tail block stage."""
+        """Total rows reported by both stages. In debug mode these are preview rows."""
         bundle_written = getattr(self.bundle_summary, "written_rows", 0) if self.bundle_summary else 0
         return int(bundle_written) + int(self.tail_written_rows)
 
@@ -1854,7 +1854,8 @@ class BackfillResult:
         lines.append(f"[backfill] summary {'✓ everything submitted' if self.ok else '✗ some submissions failed'}"
                      + (f" | range {span}" if span else ""))
         if self.debug:
-            lines.append(f"  took {_fmt_duration(self.wall_seconds)} | debug, nothing written")
+            lines.append(f"  took {_fmt_duration(self.wall_seconds)} | debug, "
+                         f"{self.written_rows:,} rows previewed, nothing written")
         elif self.mode == VERIFY_ONLY:
             lines.append(f"  took {_fmt_duration(self.wall_seconds)}")
         else:
@@ -2378,7 +2379,7 @@ class Pipeline:
 
         result = BackfillResult(
             bundle_summary=bundle_summary, tail_done=tail_done,
-            tail_failures=tail_failures, tail_written_rows=0 if debug else tail_written, debug=debug,
+            tail_failures=tail_failures, tail_written_rows=tail_written, debug=debug,
             start=start, end=end, target_table=self.target,
             retry_rounds=retry_rounds, retry_recovered_blocks=retry_recovered,
             wall_seconds=time.monotonic() - t_all,

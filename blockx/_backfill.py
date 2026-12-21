@@ -126,7 +126,7 @@ class BackfillSummary:
     failure_codes: Counter = field(default_factory=Counter)
     failure_details: List[BackfillFailure] = field(default_factory=list)
     wall_seconds: float = 0.0
-    written_rows: int = 0        # total rows actually persisted (sum of each bundle's handler_result.written_rows)
+    written_rows: int = 0        # sum of worker-reported rows, including previews in debug mode
     # bundles a comparing write mode (if_changed / verify_only) found different from the table
     mismatched_bundles: List[int] = field(default_factory=list)
     # Successful previews from older workers may have no comparison result.
@@ -170,7 +170,7 @@ class BackfillSummary:
                if self.wall_seconds > 0 else ""),
             f"  submitted / submit failed = {self.succeeded} / {self.failed}  (failure rate {rate:.1f}%)",
         ]
-        lines.append("  debug, nothing written" if self.debug else
+        lines.append(f"  debug, {self.written_rows:,} rows previewed, nothing written" if self.debug else
                      f"  rows written as reported by worker = {self.written_rows}")
         if self.uncompared_bundles:
             lines.append(f"  bundles without a comparison result = {self.uncompared_bundles}")
@@ -193,8 +193,7 @@ class BackfillSummary:
 
 
 def _written_rows(result) -> int:
-    """Take the number of rows actually persisted from a task result's handler_result (the write
-    handler's payload); 0 when unavailable."""
+    """Return the handler's reported row count (preview count in debug), or 0 if unavailable."""
     hr = getattr(result, "handler_result", None)
     if isinstance(hr, dict):
         try:
@@ -355,8 +354,7 @@ def run_bundle_ids(
                 )
             if ok:
                 summary.succeeded += 1
-                if not summary.debug:
-                    summary.written_rows += written
+                summary.written_rows += written
                 if matched is False:
                     summary.mismatched_bundles.append(bundle_id)
                 elif comparing and matched is None:

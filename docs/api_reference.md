@@ -80,7 +80,7 @@ pipe.update()                                     # 实时，长驻不退出
 - `mode`（只对写区块表的 Pipeline 有效，否则 `ValueError`）：取值同 `BlockTableWriteHandler`，默认 `direct` 行为不变。
   - 整 bundle：`if_changed` 比较后不同才写，`verify_only` 只比较不写。
   - 逐块部分无法比较。`if_changed` 平时直接写，debug 下只预览。`verify_only` 跳过逐块部分。
-  - debug 下两种比较模式都会比较整 bundle，均不写入。`written_rows` 为 0。旧版 Worker 可能只返回预览，这些 bundle 仍算任务成功，但不计入已比较数量。
+  - debug 下两种比较模式都会比较整 bundle，均不写入。`written_rows` 保留完整预览行数，按去重前的输入行统计。旧版 Worker 可能只返回预览，这些 bundle 仍算任务成功，但不计入已比较数量。
   - `is_matched` 在发现任一差异时为 `False`，只有全范围都比较过且一致时才为 `True`。其余情况（包括 `direct`）为 `None`。
   - `mismatched_ranges` 列出不一致的高度区间。`uncompared_ranges` 列出逐块区间和未返回布尔比较结果的成功 bundle，任务失败另见 `failed_ranges`。
   - 汇总里重跑失败部分的提示带上原来的 `mode`。
@@ -104,7 +104,7 @@ pipe.update()                                     # 实时，长驻不退出
 |------|------|
 | `ok` | 全部提交成功 |
 | `done_blocks` | 提交成功的块数 |
-| `written_rows` | worker 报告的写入行数 |
+| `written_rows` | Worker 返回的整包和逐块行数之和。debug 下统计预览行数 |
 | `failed_ranges` | `[(lo, hi, code, message), ...]`，按高度排序 |
 | `print(result)` | 人读汇总（backfill 结束时已自动打印） |
 
@@ -152,12 +152,12 @@ pipe.update()                                     # 实时，长驻不退出
   - `"direct"`（默认，不填、`None`、`""` 都是它）：直接写，和以前一样。SDK 不会把 `mode` 字段发出去。
   - `"if_changed"`（比较写）：先和目标表里这个 bundle 现有的数据比，不同才写，相同就跳过。
   - `"verify_only"`（仅校验）：只比较、不写库。
-  - 后两种模式下 `TaskResult.handler_result["is_matched"]` 表示是否相同；没写库时没有 `written_rows` / `job_id`。
+  - 后两种模式下 `TaskResult.handler_result["is_matched"]` 表示是否相同。非 debug 下跳过写入时没有 `written_rows` 和 `job_id`。
   - 「相同」= 目标表里这个 bundle 的 1000 个高度都已登记，且 hash 和新结果（按 BlockDB 的规则去重后）一致。
   - 只有带 `block_timestamp` 列的 event / state 表能比较；其他表会在校验 schema 时失败，请用默认模式。
   - 读不到目标表已存的 hash 时任务失败，`if_changed` 不会退回去直接写。
   - 比较相关的失败码都是 `PLUGIN_FAILED`，回填打印的说明会按报错内容区分。
-  - debug 下 `direct` 只预览。`if_changed` 和 `verify_only` 还会读取目标表摘要并返回 `is_matched`，即使不同也不会写入。旧版 Worker 可能省略 `is_matched`，此时无法判断是否一致。
+  - debug 下保留预览行数 `written_rows` 和完成时间 `finish_time`。`if_changed` 和 `verify_only` 还会读取目标表摘要并返回 `is_matched`，即使不同也不会写入。旧版 Worker 可能省略 `is_matched`，此时无法判断是否一致。
   - 配 `BlockCallConfig` 时提交前 `ValueError`（block task 只能直接写）。
   - 非 debug 下，旧版 Worker 若不支持写模式，会忽略 mode 照常写，此时任务记为失败，`failure_code` 为 `WRITE_MODE_UNSUPPORTED`。
 - `condition` 也兼容字符串写法 `"UpdateIfSmaller"` / `"if_smaller"` / `"smaller"` 等，推荐用 blockdb-py 的常量。
@@ -263,7 +263,7 @@ value = function.call("space.func_name", arg1, arg2, timeout=5)
 export BLOCKDB_DEBUG=1      # 1 / true / yes / on
 ```
 
-和 blockdb-py 共用一个开关（notebook 前端的 debug 开关也是它）。开启后写表 handler 会记录预览日志，不执行写入。整 bundle 的比较模式仍会计算摘要并和目标表比较。三个写表 handler 的 `debug=True/False` 参数优先于环境变量。
+和 blockdb-py 共用一个开关（notebook 前端的 debug 开关也是它）。开启后写表 handler 会记录预览日志，不执行写入。区块表、普通表和时间表的 `written_rows` 都保留预览总行数，不受日志样例条数限制。整 bundle 的比较模式仍会计算摘要并和目标表比较。三个写表 handler 的 `debug=True/False` 参数优先于环境变量。
 
 ---
 

@@ -144,7 +144,7 @@ def debug_worker(run, monkeypatch):
         response = blockx_pb2.GetTaskResultResponse(task_id=dto.task_id, state="DONE")
         response.result.success = True
         plugin = response.result.execute_result.plugin_results.add()
-        plugin.plugin_name = "BlockTableWriteHandler"
+        plugin.plugin_name = dto.result_handler.type
         plugin.success = True
         plugin.result = json.dumps(replies[config["bundleId"]]).encode()
         return response
@@ -158,16 +158,17 @@ def debug_worker(run, monkeypatch):
 @pytest.mark.parametrize("mode", ["if_changed", "verify_only"])
 @pytest.mark.parametrize("matched, expected", [(True, None), (False, False)])
 def test_debug_comparison_tracks_missing_worker_results(debug_worker, capsys, mode, matched, expected):
-    debug_worker.update({1: {"is_matched": matched},
+    debug_worker.update({1: {"is_matched": matched, "written_rows": 3},
                          2: {"written_rows": 7, "finish_time": "preview"},
                          3: {"is_matched": None},
-                         4: {"is_matched": True}})
+                         4: {"is_matched": True, "written_rows": 5}})
     result = _pipe().backfill(1, 4000, mode=mode)
     assert result.ok and result.is_matched is expected
     assert result.mismatched_ranges == ([] if matched else [(1, 1000)])
     assert result.uncompared_ranges == [(1001, 3000)]
     assert result.bundle_summary.uncompared_bundles == [2, 3]
-    assert result.written_rows == result.bundle_summary.written_rows == 0
+    assert result.written_rows == result.bundle_summary.written_rows == 15
+    assert "15 rows previewed" in str(result) and "15 rows previewed" in str(result.bundle_summary)
     out = capsys.readouterr().out + str(result.bundle_summary)
     counts = "2 match, 0 differ" if matched else "1 match, 1 differ"
     assert f"compared 2 bundles, {counts}" in out
@@ -183,22 +184,31 @@ def test_debug_reports_matches_only_for_a_fully_compared_range(debug_worker, mod
     debug_worker.update({1: {"written_rows": 2}, 2: {"written_rows": 4}})
     result = _pipe().backfill(1, 2000, mode=mode)
     assert result.is_matched is None and result.uncompared_ranges == [(1, 2000)]
+    assert result.written_rows == 6
     assert "compared 0 bundles" in str(result)
 
 
-def test_debug_if_changed_keeps_block_previews_out_of_writes(debug_worker, capsys, monkeypatch):
-    debug_worker[1] = {"is_matched": False}
+@pytest.mark.parametrize("kind, mode", [
+    ("block", "if_changed"), ("block", "direct"), ("normal", "direct"), ("time", "direct"),
+])
+def test_debug_counts_bundle_and_block_previews(run, debug_worker, capsys, monkeypatch, kind, mode):
+    run["kind"] = kind
+    debug_worker[1] = {"written_rows": 5}
+    if mode == "if_changed":
+        debug_worker[1]["is_matched"] = False
 
     def preview(triples, sources, make_handler, **kwargs):
         handler = make_handler(triples[0])
-        assert handler.debug and handler.mode == "direct"
+        assert handler.debug and getattr(handler, "mode", "direct") == "direct"
         return len(triples), [], 12
 
     monkeypatch.setattr(P, "run_blocks", preview)
-    result = _pipe().backfill(1, 1002, mode="if_changed")
-    assert result.tail_done == 2 and result.tail_written_rows == result.written_rows == 0
-    assert result.uncompared_ranges == [(1001, 1002)]
+    result = _pipe().backfill(1, 1002, mode=mode)
+    assert result.tail_done == 2 and result.tail_written_rows == 12
+    assert result.bundle_summary.written_rows == 5 and result.written_rows == 17
+    assert result.uncompared_ranges == ([(1001, 1002)] if mode == "if_changed" else [])
     out = capsys.readouterr().out
+    assert "17 rows previewed" in out and "rows written" not in out
     assert "written directly" not in out and "rewritten" not in out and "_write table" not in out
 
 
@@ -278,9 +288,11 @@ def test_a_retry_adds_what_it_found_different():
 
 def test_recovered_preview_remains_uncompared():
     summary = BackfillSummary(total=3, succeeded=2, failed=1, failed_bundles=[1],
-                              uncompared_bundles=[3], debug=True)
-    summary.merge_retry(BackfillSummary(total=1, succeeded=1, uncompared_bundles=[1], debug=True))
+                              uncompared_bundles=[3], debug=True, written_rows=8)
+    summary.merge_retry(BackfillSummary(total=1, succeeded=1, uncompared_bundles=[1], debug=True,
+                                        written_rows=3))
     assert summary.ok and summary.uncompared_bundles == [1, 3]
+    assert summary.written_rows == 11
 
 
 def test_rows_the_comparison_cannot_hash_do_not_abort_the_run(answers):
