@@ -82,7 +82,7 @@ pipe.update()                                     # 实时，长驻不退出
   - 逐块部分无法比较。`if_changed` 平时直接写，debug 下只预览。`verify_only` 跳过逐块部分。
   - debug 下两种比较模式都会比较整 bundle，均不写入。`written_rows` 保留完整预览行数，按去重前的输入行统计。旧版 Worker 可能只返回预览，这些 bundle 仍算任务成功，但不计入已比较数量。
   - `is_matched` 在发现任一差异时为 `False`，只有全范围都比较过且一致时才为 `True`。其余情况（包括 `direct`）为 `None`。
-  - `mismatched_ranges` 列出不一致的高度区间。`uncompared_ranges` 列出逐块区间和未返回布尔比较结果的成功 bundle，任务失败另见 `failed_ranges`。
+  - `mismatched_ranges` 列出不一致的高度区间。`uncompared_ranges` 列出逐块区间和未返回布尔比较结果的成功 bundle，任务失败另见 `failed_ranges`。调用 `result.bundle_summary.merge_retry(...)` 后，再次读取 `result.uncompared_ranges` 和 `result.is_matched` 会反映合并后的结果。
   - 汇总里重跑失败部分的提示带上原来的 `mode`。
 
 ### `Pipeline.update(lookback=100)`

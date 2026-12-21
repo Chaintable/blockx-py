@@ -295,6 +295,44 @@ def test_recovered_preview_remains_uncompared():
     assert summary.written_rows == 11
 
 
+@pytest.mark.parametrize("mode", ["verify_only", "if_changed"])
+def test_result_tracks_a_preview_merged_after_backfill(mode):
+    summary = BackfillSummary(total=2, succeeded=1, failed=1, failed_bundles=[2], debug=True,
+                              failure_details=[BackfillFailure(2, "TIMED_OUT", "")], written_rows=5)
+    result = BackfillResult(mode=mode, debug=True, bundle_summary=summary, uncompared_ranges=[])
+    assert not result.ok and result.is_matched is None and result.uncompared_ranges == []
+
+    summary.merge_retry(BackfillSummary(total=1, succeeded=1, uncompared_bundles=[2], debug=True,
+                                        written_rows=3))
+    assert result.ok and result.failed_ranges == [] and result.written_rows == 8
+    assert result.is_matched is None
+    assert result.uncompared_ranges == [(1001, 2000)]
+    assert "compared 1 bundles, 1 match, 0 differ" in str(result)
+    assert "[1,001, 2,000]" in str(result)
+
+
+def test_merged_match_completes_coverage_with_no_block_ranges():
+    summary = BackfillSummary(total=1, failed=1, failed_bundles=[1], debug=True,
+                              failure_details=[BackfillFailure(1, "TIMED_OUT", "")])
+    result = BackfillResult(mode="verify_only", debug=True, bundle_summary=summary)
+    assert result.uncompared_ranges is None and result.is_matched is None
+    summary.merge_retry(BackfillSummary(total=1, succeeded=1, debug=True))
+    assert result.ok and result.is_matched is True
+
+
+def test_merged_preview_joins_existing_ranges_and_preserves_known_difference():
+    summary = BackfillSummary(total=3, succeeded=2, failed=1, failed_bundles=[3], debug=True,
+                              mismatched_bundles=[1], uncompared_bundles=[2])
+    blocks = [(3001, 3005)]
+    result = BackfillResult(mode="if_changed", debug=True, bundle_summary=summary,
+                            uncompared_ranges=blocks)
+    assert result.uncompared_ranges == [(1001, 2000), (3001, 3005)]
+    summary.merge_retry(BackfillSummary(total=1, succeeded=1, uncompared_bundles=[3], debug=True))
+    assert result.is_matched is False and result.mismatched_ranges == [(1, 1000)]
+    assert result.uncompared_ranges == [(1001, 3005)]
+    assert blocks == [(3001, 3005)]
+
+
 def test_rows_the_comparison_cannot_hash_do_not_abort_the_run(answers):
     message = "hash bundle 1 rows of t (cause: bundle digest row 3: id: unsafe id)"
     answers.update({1: _Result(False, code="PLUGIN_FAILED", message=message),

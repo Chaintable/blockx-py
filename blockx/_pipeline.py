@@ -1742,6 +1742,23 @@ def _print_tail_progress(done, total, start):
     print(line, flush=True)
 
 
+class _UncomparedRanges:
+    """Keep the dataclass constructor's block ranges separate from live bundle retry results."""
+
+    def __get__(self, result, owner=None) -> Optional[list]:
+        if result is None:
+            return None  # default for the dataclass constructor
+        blocks = vars(result).get("uncompared_ranges")
+        missing = getattr(result.bundle_summary, "uncompared_bundles", None)
+        if not missing:
+            return blocks
+        return _merge_ranges(list(blocks or []) + [bundle_height_range(n) for n in missing])
+
+    def __set__(self, result, ranges):
+        # Keep the original field name so previously saved results still load.
+        vars(result)["uncompared_ranges"] = ranges
+
+
 @dataclass
 class BackfillResult:
     """Result of pipe.backfill: the whole-bundle stage's BackfillSummary plus the head/tail block
@@ -1759,14 +1776,8 @@ class BackfillResult:
     wall_seconds: float = 0.0              # total duration (bulk stage, per-block stage and final retries)
     mode: str = DIRECT                     # the write mode of this run (see Pipeline.backfill)
     # Block-by-block ranges and successful bundles without a comparison result.
-    uncompared_ranges: Optional[list] = None
+    uncompared_ranges: Optional[list] = _UncomparedRanges()
     debug: bool = False
-
-    def __post_init__(self):
-        missing = getattr(self.bundle_summary, "uncompared_bundles", None)
-        if missing:
-            self.uncompared_ranges = _merge_ranges(
-                list(self.uncompared_ranges or []) + [bundle_height_range(n) for n in missing])
 
     @property
     def ok(self) -> bool:
