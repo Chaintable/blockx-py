@@ -82,6 +82,7 @@ pipe.update()                                     # 实时，长驻不退出
   - 逐块部分无法比较：`if_changed` 跑完的表与 `direct` 一样，所以逐块部分照常写；`verify_only` 不写库，所以逐块部分不跑。
   - 返回值 `is_matched`：全部比较过且一致为 `True`，有不一致为 `False`，`direct` 或有没比较到的部分为 `None`；`mismatched_ranges`：不一致的高度区间。
   - 汇总里重跑失败部分的提示带上原来的 `mode`。
+  - 开了 debug（`BLOCKDB_DEBUG`）时什么都不写，汇总按「关掉 debug 真跑会怎样」来说；worker 没返回比较结果的 bundle 单独列为没比较，此时 `is_matched` 为 `None`。
 
 ### `Pipeline.update(lookback=100)`
 
@@ -155,7 +156,7 @@ pipe.update()                                     # 实时，长驻不退出
   - 只有带 `block_timestamp` 列的 event / state 表能比较；其他表在函数运行前就失败，重跑没用，请用默认模式。
   - 读不到目标表已存的 hash 时任务失败，`if_changed` 不会退回去直接写。
   - 比较相关的失败码都是 `PLUGIN_FAILED`，回填打印的说明会按报错内容区分。
-  - 开了 debug 时只预览：不比较、不写库、没有 `is_matched`。
+  - 开了 debug 时不写库：比较模式照样比较（`if_changed` 也只比较），`is_matched` 和预览的 `written_rows` 一起返回。blockx v1.0.120 及以前 debug 下只预览，不比较，没有 `is_matched`。
   - 配 `BlockCallConfig` 时提交前 `ValueError`（block task 只能直接写）。
   - worker 还不支持写模式时会忽略 mode 照常写，此时任务记为失败，`failure_code` 为 `WRITE_MODE_UNSUPPORTED`。
 - `condition` 也兼容字符串写法 `"UpdateIfSmaller"` / `"if_smaller"` / `"smaller"` 等，推荐用 blockdb-py 的常量。

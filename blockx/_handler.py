@@ -115,7 +115,9 @@ class BlockTableWriteHandler:
     sent.
 
     What the bundle cluster does with the two comparing modes:
-      - debug wins: a debug task only previews, so it neither compares nor returns `is_matched`;
+      - debug never writes: a comparing mode still compares (if_changed as verify_only) and
+        returns `is_matched` next to the preview's `written_rows` / `finish_time`; a worker up to
+        blockx v1.0.120 only previews under debug and returns no `is_matched`;
       - only an event or state table with a `block_timestamp` column (and an id type the
         comparison supports) can be compared; any other table fails the task before the function
         runs, and a rerun will not help;

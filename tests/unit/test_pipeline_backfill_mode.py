@@ -26,6 +26,7 @@ def run(monkeypatch):
     reports; run["bundle_handler"] / run["block_handlers"] / run["blocks"] record what was sent."""
     run = {"summary": None, "bundle_handler": None, "block_handlers": [], "blocks": [],
            "kind": "block"}
+    monkeypatch.delenv("BLOCKDB_DEBUG", raising=False)   # debug_run turns it on
 
     def bundles(first, last, config, handler, **k):
         run["bundle_handler"] = handler
@@ -219,3 +220,94 @@ def test_a_table_that_cannot_be_compared_still_aborts_the_run(answers):
     with pytest.raises(RuntimeError, match="this table cannot be compared"):
         B.run_bundle_ids([1, 2], _Cfg(), object(), retry=0, progress=lambda *a: None,
                          abort_if_first_fails=True)
+
+
+# ---------------------------------------------------------------- debug
+# Debug (BLOCKDB_DEBUG) writes nothing. A worker that supports it still compares (if_changed as
+# verify_only) and returns is_matched; an older one only previews and returns none.
+
+@pytest.fixture
+def debug_run(run, monkeypatch):
+    monkeypatch.setenv("BLOCKDB_DEBUG", "1")
+    return run
+
+
+def test_debug_if_changed_reports_what_a_real_run_would_rewrite(debug_run, capsys):
+    debug_run["summary"] = BackfillSummary(total=5, succeeded=5, mismatched_bundles=[2])
+    result = _pipe().backfill(1, 6005, mode="if_changed")
+    assert debug_run["bundle_handler"].debug and result.debug
+    assert result.is_matched is False and result.mismatched_ranges == [(1001, 2000)]
+    out = capsys.readouterr().out
+    assert "debug: nothing is written" in out
+    assert "cannot be compared and are only previewed" in out
+    assert "mode if_changed (debug), nothing written: compared 5 bundles, 4 match, 1 differ" in out
+    assert "differing height ranges (a run without debug rewrites them):" in out
+    assert "not compared, only previewed (block by block" in out
+    assert "worker previewed" in out
+    for wrong in ("rewritten", "written directly", "recomputed", "_write table",
+                  "rows written"):
+        assert wrong not in out, wrong
+
+
+def test_debug_on_a_worker_that_does_not_compare_says_so(debug_run, capsys):
+    debug_run["summary"] = BackfillSummary(total=5, succeeded=5,
+                                           uncompared_bundles=[1, 2, 3, 4, 5])
+    result = _pipe().backfill(1, 5000, mode="if_changed")
+    assert result.is_matched is None
+    out = capsys.readouterr().out
+    assert "compared 0 bundles, 0 match, 0 differ" in out
+    assert "5 bundles were not compared" in out
+    assert "5 match" not in out and "unchanged" not in out
+
+
+def test_debug_verify_only_says_to_turn_debug_off_to_rewrite(debug_run, capsys):
+    debug_run["summary"] = BackfillSummary(total=5, succeeded=5, mismatched_bundles=[3])
+    _pipe().backfill(1, 5000, mode="verify_only")
+    out = capsys.readouterr().out
+    assert "mode verify_only (debug), nothing written" in out
+    assert "rewrite only these (with debug off):" in out
+    assert 'pipe.backfill(start=2001, end=3000, mode="if_changed")' in out
+
+
+def test_debug_direct_says_rows_were_only_previewed(debug_run, capsys):
+    result = _pipe().backfill(1, 6005)
+    assert result.debug and result.is_matched is None
+    out = capsys.readouterr().out
+    assert "worker previewed 0 rows (debug, nothing written)" in out
+    assert "rows written" not in out and "_write table" not in out
+
+
+def test_without_debug_the_summary_is_unchanged(run, monkeypatch, capsys):
+    monkeypatch.delenv("BLOCKDB_DEBUG", raising=False)
+    run["summary"] = BackfillSummary(total=5, succeeded=5, mismatched_bundles=[2])
+    result = _pipe().backfill(1, 6005, mode="if_changed")
+    assert not result.debug
+    out = capsys.readouterr().out
+    assert "debug" not in out
+    assert "compared 5 bundles, 4 unchanged (not written), 1 differ (rewritten)" in out
+    assert "rewritten height ranges:" in out and "written directly" in out
+
+
+def test_the_bundle_stage_collects_bundles_returned_without_a_comparison(answers):
+    from blockx._handler import BlockTableWriteHandler
+    answers.update({1: _Result(True, {"written_rows": 3, "finish_time": "t"}),
+                    2: _Result(True, {"is_matched": False, "written_rows": 3}),
+                    3: _Result(True, {"is_matched": True, "written_rows": 3})})
+    handler = BlockTableWriteHandler(target="t", mode="if_changed", debug=True)
+    summary = B.run_bundle_ids([1, 2, 3], _Cfg(), handler, retry=0, progress=lambda *a: None)
+    assert summary.uncompared_bundles == [1] and summary.mismatched_bundles == [2]
+
+
+def test_a_direct_handler_has_nothing_uncompared(answers):
+    from blockx._handler import BlockTableWriteHandler
+    answers.update({1: _Result(True, {"written_rows": 3})})
+    summary = B.run_bundle_ids([1], _Cfg(), BlockTableWriteHandler(target="t", debug=True),
+                               retry=0, progress=lambda *a: None)
+    assert summary.uncompared_bundles == []
+
+
+def test_a_retry_adds_what_it_could_not_compare():
+    summary = BackfillSummary(total=2, succeeded=1, failed=1, failed_bundles=[2],
+                              uncompared_bundles=[1])
+    summary.merge_retry(BackfillSummary(total=1, succeeded=1, uncompared_bundles=[2]))
+    assert summary.uncompared_bundles == [1, 2]

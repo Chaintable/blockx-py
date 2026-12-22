@@ -29,7 +29,8 @@ from blockx._bundle import bundle_height_range
 from blockx._errors import failure_of
 from blockx._failure_codes import (is_comparison_row_failure, meaning, meaning_lines, one_line,
                                    with_meaning)
-from blockx._task import BLOCK_ONLY_HANDLERS, TaskBuilder, handler_proto_type
+from blockx._handler import DIRECT
+from blockx._task import BLOCK_ONLY_HANDLERS, TaskBuilder, _write_mode, handler_proto_type
 
 DEFAULT_RETRY = 2
 
@@ -128,6 +129,9 @@ class BackfillSummary:
     written_rows: int = 0        # total rows actually persisted (sum of each bundle's handler_result.written_rows)
     # bundles a comparing write mode (if_changed / verify_only) found different from the table
     mismatched_bundles: List[int] = field(default_factory=list)
+    # bundles a comparing write mode ran without comparing: they succeeded but returned no
+    # is_matched, which a worker does only under debug (older workers only preview there)
+    uncompared_bundles: List[int] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -140,13 +144,16 @@ class BackfillSummary:
         The contract is that retry_summary covers **exactly** the whole of self.failed_bundles, so
         the remaining failures are taken straight from retry_summary (including the newest failure
         reasons). total stays put -- it is this run's size and does not change with retries;
-        succeeded / written_rows / wall_seconds / mismatched_bundles accumulate.
+        succeeded / written_rows / wall_seconds / mismatched_bundles / uncompared_bundles
+        accumulate.
         """
         recovered = retry_summary.succeeded
         self.succeeded += recovered
         self.written_rows += retry_summary.written_rows
         self.mismatched_bundles = sorted(set(self.mismatched_bundles)
                                          | set(retry_summary.mismatched_bundles))
+        self.uncompared_bundles = sorted(set(self.uncompared_bundles)
+                                         | set(retry_summary.uncompared_bundles))
         self.wall_seconds += retry_summary.wall_seconds
         self.failed = retry_summary.failed
         self.failed_bundles = sorted(retry_summary.failed_bundles)
@@ -167,6 +174,8 @@ class BackfillSummary:
         ]
         if self.mismatched_bundles:
             lines.append(f"  bundles that differ from the table = {self.mismatched_bundles}")
+        if self.uncompared_bundles:
+            lines.append(f"  bundles not compared = {self.uncompared_bundles}")
         if self.failed:
             lines.append(f"  failure codes  = {dict(self.failure_codes)}")
             lines.extend(meaning_lines(self.failure_codes))
@@ -296,6 +305,7 @@ def run_bundle_ids(
     on_progress = _DefaultProgress() if progress is None else progress
 
     summary = BackfillSummary(total=len(bundle_ids))
+    compares = _write_mode(handler) != DIRECT
     t0 = time.monotonic()
 
     first = bundle_ids[0] if bundle_ids else None
@@ -347,6 +357,8 @@ def run_bundle_ids(
                 summary.written_rows += written
                 if matched is False:
                     summary.mismatched_bundles.append(bundle_id)
+                elif matched is None and compares:
+                    summary.uncompared_bundles.append(bundle_id)
             else:
                 summary.failed += 1
                 summary.failed_bundles.append(bundle_id)
@@ -378,6 +390,7 @@ def run_bundle_ids(
     summary.wall_seconds = time.monotonic() - t0
     summary.failed_bundles.sort()
     summary.mismatched_bundles.sort()
+    summary.uncompared_bundles.sort()
     summary.failure_details.sort(key=lambda d: d.bundle_id)
     return summary
 

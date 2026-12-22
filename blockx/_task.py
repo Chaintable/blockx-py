@@ -209,7 +209,8 @@ def _check_write_mode_result(handler, result: "TaskResult") -> "TaskResult":
     direct write and reports a plain success: verify_only would look like it verified while the
     bundle was in fact written. The missing `is_matched` is the only sign of that, so it is made
     a failure here instead of passing for a successful comparison. Debug runs are left alone:
-    debug wins over the mode, so they never compare, never return `is_matched` and never write.
+    debug never writes, and a worker up to blockx v1.0.120 only previews under debug, so it
+    returns no `is_matched` there.
     """
     mode = _write_mode(handler)
     if mode == DIRECT or getattr(handler, "debug", False):
