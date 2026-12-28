@@ -5,6 +5,7 @@ Three shapes, one per way of naming what to run over:
     BlockCallConfig(block_id, sources)    one block   -> the block cluster
     BundleCallConfig(bundle_id, sources)  one bundle  -> the bundle cluster
     DirectCallConfig(func_id, args_list)  no chain data at all, just argument lists
+                                          -> the block cluster, unless submit(cluster="bundle")
 
 A `sources` entry:
 
@@ -222,6 +223,17 @@ class DirectCallConfig:
 
     Each entry of `args_list` is one call's positional arguments; `func_id` is a registered
     function id, the same as in the scan configs.
+
+    **Scheduled or full-table jobs that write a table: submit with cluster="bundle".** The
+    default is the block cluster, which live pipelines share. Send a few thousand entries per
+    task there, because every task becomes one asynchronous batch write job:
+
+        config = DirectCallConfig(func_id="space.fn", args_list=args_list[i:i + 2000])
+        handler = NormalTableWriteHandler(target="space.table")
+        TaskBuilder.build(config, handler).submit(cluster="bundle")
+
+    Keep the default for work that reacts to new data, and for ReturnValueHandler, which only
+    the block cluster has.
 
     wire: type `DirectCallConfig`, config `{"function": str, "callList": [[...]]}`
     (the payload keys are the server's existing ones; only the type name was renamed. The
