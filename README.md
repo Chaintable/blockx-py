@@ -222,8 +222,10 @@ def price_at(block):
   `Function` 类已删除。
 - **函数只管算，不管写**：返回 `dict` / `list[dict]`（`None` = 丢弃该行），由 ResultHandler 统一落库，别在函数里自己写表。
 - **数据列类型还原**：worker 当前把 `FLOAT` 等数值列以 `str` 传给函数，做比较 / 算术前需自行 `float()`。
-- **两套集群，由 CallConfig 单独决定**：`BlockCallConfig` / `DirectCallConfig` 走 block 集群，
-  `BundleCallConfig` 走 bundle 集群。`BlockTableWriteHandler` 仍是同名两套实现（block 集群逐块写、
+- **两套集群，默认由 CallConfig 决定**：`BlockCallConfig` / `DirectCallConfig` 走 block 集群，
+  `BundleCallConfig` 走 bundle 集群。**定时或全表的批量任务用 `DirectCallConfig` 写表时，要自己传
+  `submit(cluster="bundle")`**，否则会和实时管道抢资源，用法见 `docs/api_reference.md`。
+  `BlockTableWriteHandler` 仍是同名两套实现（block 集群逐块写、
   bundle 集群按 bundle 批量写），但**两边 config 一样**——写哪个块 / 哪个 bundle 从同一个 task 的
   CallConfig 上读，所以 handler 不再需要跟集群对形状。
   唯一还会配错的组合是 `BlockTableWriteHandler` + `DirectCallConfig`：没有锚点可读，服务端要等所有

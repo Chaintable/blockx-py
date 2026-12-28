@@ -150,10 +150,11 @@ def _route_cluster(call_config, handler=None) -> str:
 
       - BlockCallConfig   -> block
       - BundleCallConfig  -> bundle  (only that cluster can read bundle-partitioned data)
-      - DirectCallConfig  -> block   (the bundle worker registers no ReturnValue, so a task that
-                            wants its results handed back would fail there -- and not at submit
-                            time: every call runs first and only the writer stage reports "plugin
-                            not registered", burning the compute for nothing)
+      - DirectCallConfig  -> block   (the only cluster that runs it with every handler it can be
+                            paired with: the bundle worker registers no ReturnValue. Normal and
+                            time table writes run on both, and nothing in the task tells a live
+                            update from a full-table refresh, so batch jobs have to ask for
+                            cluster="bundle" themselves)
     """
     if isinstance(call_config, BundleCallConfig):
         return "bundle"
@@ -241,6 +242,8 @@ class Task:
                        or NormalTableWriteHandler(target=...)
           - one-off with a result: DirectCallConfig + ReturnValueHandler (goes to the block
             cluster, see _route_cluster)
+          - scheduled / full-table refresh: DirectCallConfig + NormalTableWriteHandler or
+            TimeTableWriteHandler, submitted with cluster="bundle"
         """
         # task_id is generated inside the SDK and never exposed; every build gets a fresh uuid.
         self.call_config = call_config
@@ -288,9 +291,13 @@ class Task:
         The ceiling is the worker's maxTaskTimeoutMs (8h in the current deployment); above that
         the worker rejects it with InvalidArgument.
 
-        cluster: which coordinator to reserve the slot from. None (default) picks it
-        automatically from the config/handler type (see _route_cluster); passing "block" /
-        "bundle" explicitly overrides that.
+        cluster: "block" (realtime) or "bundle" (batch). None (default) picks it from the call
+        config: BundleCallConfig goes to bundle, everything else to block.
+
+        Pass cluster="bundle" for a scheduled or full-table job that writes a normal or time
+        table through DirectCallConfig; otherwise it competes with live pipelines on the block
+        cluster. Use a few thousand entries per task there: each task is one asynchronous batch
+        write job, and success means the job was submitted, not that the rows are readable yet.
         """
         target_cluster = (cluster if cluster is not None
                           else _route_cluster(self.call_config, self.handler))
@@ -316,6 +323,9 @@ class Task:
 
         Semantically identical to submit, it just does not tie up a thread: one in-flight task
         occupies one coroutine.
+
+        cluster: same as submit; pass "bundle" for a scheduled or full-table job that writes a
+        table through DirectCallConfig.
 
         gate: the gate (SlotGate) that throttles and counts **slot reservation only**; None =
               unlimited. Waiting after a slot has been won does not hold the gate, so the

@@ -129,7 +129,7 @@ pipe.update()                                     # 实时，长驻不退出
 | `BlockCallConfig` | `BlockCallConfig(block_id, sources)` | block | 一个块。`block_id` 是字符串（如订阅事件的 `.block_id`） |
 | `BundleCallConfig` | `BundleCallConfig(bundle_id, sources)` | bundle | 一个 bundle，读源表的导出副本 |
 | `BundleCallConfigTemplate` | `BundleCallConfigTemplate(sources)` | — | `.for_bundle(n)` 得到 `BundleCallConfig` |
-| `DirectCallConfig` | `DirectCallConfig(func_id, args_list)` | block | 不读链上数据，`args_list` 每项是一次调用的位置参数 |
+| `DirectCallConfig` | `DirectCallConfig(func_id, args_list)` | 默认 block，批量写表选 bundle | 不读链上数据，`args_list` 每项是一次调用的位置参数 |
 
 - **三种 CallConfig 的 `func_id` 都只收已注册的 id**，传 callable 当场 `TypeError`。服务端正式集群不执行请求里带的源码。
 
@@ -182,11 +182,31 @@ result = task.submit()
 | `timeout` | **任务在 worker 上的执行时限（秒）**，不是客户端等多久。None = worker 默认；上限 8h，超过被拒 |
 | `use_watch` | 默认 True；False = 只轮询 |
 | `poll_interval` | 轮询间隔（秒） |
-| `cluster` | 默认按 CallConfig 自动选：`BundleCallConfig` → bundle，其它 → block |
+| `cluster` | 默认按 CallConfig 自动选：`BundleCallConfig` → bundle，其它 → block。`DirectCallConfig` 批量写表时传 `"bundle"`，见下 |
 
 - 抢不到 slot（集群满 / 账号限流 / proxy 每秒限流）一直排队等，不报错；超过 1 分钟开始打印排队提示。
 - 客户端最多等「执行时限 + 30 秒」；不传执行时限时最多等 8 小时 30 秒。
 - `task_id` 每次 `build` 内部生成，从 `task.task_id` 读。
+
+#### `DirectCallConfig` 写表时选哪个集群
+
+`DirectCallConfig` 配 `NormalTableWriteHandler` / `TimeTableWriteHandler` 时两个集群都能跑，SDK 从任务上看不出急不急，要自己选：
+
+| | block（默认） | `cluster="bundle"` |
+|---|---|---|
+| 适合 | 新数据一来就要算，每次只处理变化的行 | 定时重算、全表刷新，晚几分钟没关系 |
+| 每个 task 的行数 | 几百行以内 | 几千行起（每个 task 是一次批量写作业，太小会产生大量小作业） |
+| 数据何时可读 | 很快 | 等异步导入完成，进度看目标表的 `_write` 表 |
+
+```python
+config = DirectCallConfig(func_id="space.func_name", args_list=args_list[i:i + 2000])
+handler = NormalTableWriteHandler(target="space.table_name")
+result = TaskBuilder.build(config, handler).submit(cluster="bundle")
+```
+
+- block 集群和实时管道共用，批量任务放上去会挤占实时任务。
+- bundle 集群写普通表时，同一个 task 的所有行字段必须一致；带 `condition` 时各字段都不能为 `null`。
+- `ReturnValueHandler` 只有 block 集群有，不能传 `cluster="bundle"`。
 
 ### `await Task.submit_async(timeout=None, cluster=None, gate=None) → TaskResult`
 
