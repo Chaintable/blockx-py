@@ -1,0 +1,45 @@
+name: Skill and evals
+
+# The chaintable-sdk skill and the eval reference answers must keep working against the SDKs:
+# every Notebook example runs in the eval sandbox, which checks each SDK call against the real
+# signature. Function answers get the static checks only (the debug engine needs credentials).
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: evals-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          pip install -e . \
+            "blockdb-py @ git+https://github.com/Chaintable/blockdb-py.git@main" \
+            "leafage-py @ git+https://github.com/Chaintable/leafage-py.git@main" \
+            "chaintable-py @ git+https://github.com/Chaintable/chaintable-py.git@main"
+
+      - name: Skill examples
+        run: python evals/run.py --check-skill
+
+      - name: Reference answers
+        run: python evals/run.py --reference --offline

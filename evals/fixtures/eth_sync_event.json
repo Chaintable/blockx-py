@@ -1,0 +1,18 @@
+{
+  "block_height": 26747558,
+  "block_id": "0x625e35435a1582a4ed5ae78fde39523561be495ab7e816f3d18272a922e9affc",
+  "block_timestamp": "2026-12-31T03:23:11Z",
+  "contract_id": "0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc",
+  "data": "0x00000000000000000000000000000000000000000000000000000791ee75e618000000000000000000000000000000000000000000000112bbd791d07acffe83",
+  "id": "c84aae7cd61d7aa346d6040a9f8c491d",
+  "name": "Sync",
+  "params": [
+    8323352356376,
+    5067943323726102134403
+  ],
+  "parent_trace_id": "c8e4f6f3006ac773e57e1fee8ab63b29",
+  "pos_in_parent_trace": 3,
+  "selector": "0x1c411e9a96e071241c2f21f7726b17ae89e3cab4c78be50e062b03a9fffbbad1",
+  "topics": [],
+  "tx_id": "0xbd07164ca8bac3ea0b8741148bbd9153aa4de6dfa0c332b4f17920bc7eb774f9"
+}
