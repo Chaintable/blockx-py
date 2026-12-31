@@ -50,7 +50,9 @@ in a Function. Decide where the code runs first, then follow the rules for that 
    random choices: BlockX may run calls in any order, merge identical calls and retry failed ones.
 9. Return JSON values. `UINT256` values arrive as Python `int`; return them as `int` for a table column, and as
    strings when the caller is an API client that may lose precision.
-10. `function.call()` takes at most `timeout=5` seconds, and a child call shares the caller's remaining time.
+10. A child call runs within the caller's remaining time. Inside a Function, `function.call(..., timeout=...)` is
+    accepted but ignored, so it cannot give one child call its own limit; `timeout=` (at most 5 seconds) only
+    applies to calls made from a Notebook.
 
 ### Example: parse an event for a Pipeline
 
@@ -134,13 +136,15 @@ Pipeline's `requires`: `requires=['token.token.eth']`.
 
 | Table | Per-call write | Bulk write |
 | --- | --- | --- |
-| Normal | `NormalTable(tid).write(rows, condition=None)`; each row has `id` | `batch_write(rows)`: asynchronous, same fields in every row |
+| Normal | `NormalTable(tid).write(rows, condition=None)`; each row has `id` | `batch_write(rows)`: same fields in every row |
 | Block Event / State | `EventTable(tid).write(rows, block_id)`; the server fills block fields | `batch_write(rows, bundle_id)`: replaces the whole Bundle, every row needs `block_id`, `block_height`, `block_timestamp` |
 | Time | `TimeTable(tid).write(rows, time_at)`: rows are `{id, value}` sharing one time | `batch_write(rows)`: each row is `{id, time_at, value}` |
 
 A Bundle is 1000 blocks: Bundle `N` (N ≥ 1) covers heights `(N-1)*1000+1` to `N*1000`, so block `25939925`
-is in Bundle `25940`. `batch_write` returns once the job is submitted; the data appears later. Use it for
-backfills and imports, and `write` for data that must be visible right away.
+is in Bundle `25940`. Use `write` for small online writes and `batch_write` for backfills and imports. Neither
+makes the data readable by the time it returns: `write` returns once the server has queued the rows, and
+`batch_write` once the job is submitted. If the next step depends on the written data, read it back or check
+that it is there first.
 
 ### Example: backfill and update with a Pipeline
 
@@ -210,8 +214,10 @@ for ev in sub.listen():
         print('block', ev.block_height, 'failed:', e)
 ```
 
-`listen()` yields each height once, after every table in `tables` has it and every table in `requires` has
-reached it. Leave `lookback` out: the default replays recent blocks within the server's one-hour window.
+`listen()` yields a height after every table in `tables` has it and every table in `requires` has reached it.
+A height can come more than once: after a chain reorganization the same `block_height` arrives again with a
+new `block_id`. Key results by `block_id`, or let the new block's results replace the old ones; do not skip a
+height just because it was seen before. Leave `lookback` out: the default replays recent blocks within the server's one-hour window.
 
 ### Example: run a task over many inputs
 
@@ -240,7 +246,9 @@ These come from old code and old documents. They fail when used, and recent SDK 
 | `from blockdb import filter`, `blockdb.Operator` | `from blockdb.operator import filter, dedup` |
 | `blockdb.Block` | the `block_id` string: `EventTable(table_id, block_id)`, `write(rows, block_id)` |
 | `align_time_at(...)` | nothing: `TimeTable` takes any `time_at` |
-| `get_row(id)`, `get_event(id)`, `get_state(id)`, `get_value(id)` | `get(id)` |
+| `get_row(id)` | `get(id)` |
+| `get_event(id, current_block)`, `get_state(id, current_block)` | `EventTable(tid, block_id).get(id)`, `StateTable(tid, block_id).get(id)`: the block goes to the constructor |
+| `get_value(id, time_at)` | `TimeTable(tid, time_at).get(id)`: the time goes to the constructor; `TimeTable(tid).get(id)` reads the latest value |
 | `batch_get_rows(ids)` | `get_many(ids)` |
 | `filter_rows(...)` | `filter(C.col == value).query()` or `find('sql condition')` |
 | `upsert_rows(rows)`, `upsert_block(...)`, `upsert_time_rows(...)` | `write(rows)`, `write(rows, block_id)`, `write(rows, time_at)` |
@@ -251,7 +259,7 @@ These come from old code and old documents. They fail when used, and recent SDK 
 | `Trigger(...)` | a source dict in `Pipeline(sources=[...])` |
 | `BlockTableCallConfig`, `BlockBundleCallConfig`, `BlockBundleCallConfigTemplate` | `BlockCallConfig`, `BundleCallConfig`, `BundleCallConfigTemplate` |
 | `CallListCallConfig`, `InputsCallConfig` | `DirectCallConfig` |
-| `BlockWriteHandler`, `BlockBundleWriteResultHandler` | `BlockTableWriteHandler` |
+| `BlockWriteHandler(table, block)`, `BlockBundleWriteResultHandler(table, number)` | `BlockTableWriteHandler(target=table)`, with the block in `BlockCallConfig(block_id=...)` or the bundle number in `BundleCallConfig(bundle_id=...)`. Its second argument is `debug`: `BlockTableWriteHandler(table, 123)` only previews and writes nothing |
 | `ReturnValueResultHandler`, `TableUpsertsResultHandler` | `ReturnValueHandler`, `NormalTableWriteHandler` |
 <!-- sdk-check: on -->
 

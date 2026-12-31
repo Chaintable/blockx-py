@@ -2,7 +2,8 @@
 
 AI assistants copy these examples, so a renamed class, method or keyword here turns straight into
 broken user code. Each Python block is parsed and every SDK name it uses is looked up: imports,
-keywords of SDK calls, and methods called on SDK objects the block constructs. Function examples
+keywords of SDK calls, and methods called on SDK objects the block constructs or gets back from an SDK
+call (by its return annotation, e.g. TaskBuilder.build(...) gives a Task). Function examples
 (`def _(`) must also avoid what Function code cannot use. Packages that are not installed here
 (leafage, chaintable) are skipped; blockdb and blockx are always checked.
 """
@@ -10,6 +11,7 @@ import ast
 import importlib
 import inspect
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -44,7 +46,9 @@ class Checker(ast.NodeVisitor):
         self.objects = {}  # local variable -> SDK class it holds
 
     def report(self, node, msg):
-        self.problems.append(f"line {node.lineno}: {msg}")
+        problem = f"line {node.lineno}: {msg}"
+        if problem not in self.problems:  # a node can be resolved more than once
+            self.problems.append(problem)
 
     def visit_ImportFrom(self, node):
         if (node.module or "").split(".")[0] not in SDK_PACKAGES:
@@ -70,11 +74,28 @@ class Checker(ast.NodeVisitor):
             return self.names.get(node.id)
         if isinstance(node, ast.Attribute):
             base = self.resolve(node.value)
-            if inspect.ismodule(base):
+            if inspect.ismodule(base) or inspect.isclass(base):
                 if not hasattr(base, node.attr):
                     self.report(node, f"{base.__name__} has no {node.attr}")
                     return None
                 return getattr(base, node.attr)
+        return None
+
+    def produced(self, call):
+        """The SDK class a call gives back: the class for a constructor, else the return annotation."""
+        target = self.resolve(call.func)
+        if inspect.isclass(target):
+            return target
+        if not callable(target):
+            return None
+        try:
+            made = inspect.signature(target).return_annotation
+        except (TypeError, ValueError):
+            return None
+        if isinstance(made, str):
+            made = getattr(sys.modules.get(target.__module__), made, None)
+        if inspect.isclass(made) and made.__module__.split(".")[0] in SDK_PACKAGES:
+            return made
         return None
 
     def check_keywords(self, call, target, label):
@@ -92,10 +113,10 @@ class Checker(ast.NodeVisitor):
     def visit_Assign(self, node):
         self.generic_visit(node)
         value = node.value
-        cls = self.resolve(value.func) if isinstance(value, ast.Call) else None
+        cls = self.produced(value) if isinstance(value, ast.Call) else None
         for target in node.targets:
             if isinstance(target, ast.Name):
-                if inspect.isclass(cls):
+                if cls is not None:
                     self.objects[target.id] = cls
                 else:
                     self.objects.pop(target.id, None)
@@ -108,8 +129,7 @@ class Checker(ast.NodeVisitor):
             owner = node.func.value
             cls = self.objects.get(owner.id) if isinstance(owner, ast.Name) else None
             if cls is None and isinstance(owner, ast.Call):
-                made = self.resolve(owner.func)
-                cls = made if inspect.isclass(made) else None
+                cls = self.produced(owner)
             if cls is not None:
                 if not hasattr(cls, node.func.attr):
                     self.report(node, f"{cls.__name__} has no method {node.func.attr}()")
@@ -139,6 +159,10 @@ def test_the_checker_catches_drift():
         "p.backfill(1, 2, chunk=5)\n"
         "p.run()\n"
         "function.call_all([])\n"
+        "from blockx import TaskBuilder\n"
+        "TaskBuilder.biuld(c, h)\n"
+        "TaskBuilder.build(c, h).submitt()\n"
+        "result = TaskBuilder.build(c, h).submit(clustr='bundle')\n"
     )
     checker = Checker()
     checker.visit(ast.parse(bad))
@@ -148,6 +172,9 @@ def test_the_checker_catches_drift():
         "Pipeline.backfill() has no parameter 'chunk'",
         "Pipeline has no method run()",
         "blockx.function has no call_all",
+        "TaskBuilder has no biuld",
+        "Task has no method submitt()",
+        "Task.submit() has no parameter 'clustr'",
     ]
 
 
