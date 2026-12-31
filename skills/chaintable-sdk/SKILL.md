@@ -51,8 +51,8 @@ in a Function. Decide where the code runs first, then follow the rules for that 
 9. Return JSON values. `UINT256` values arrive as Python `int`; return them as `int` for a table column, and as
    strings when the caller is an API client that may lose precision.
 10. A child call runs within the caller's remaining time. Inside a Function, `function.call(..., timeout=...)` is
-    accepted but ignored, so it cannot give one child call its own limit; `timeout=` (at most 5 seconds) only
-    applies to calls made from a Notebook.
+    accepted but ignored, so it cannot give one child call its own limit. From a Notebook, `timeout=` is at most
+    5 seconds.
 
 ### Example: parse an event for a Pipeline
 
