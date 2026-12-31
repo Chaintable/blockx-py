@@ -51,6 +51,18 @@ def test_old_names_are_really_gone(name):
     assert name not in blockx.__all__
 
 
+def test_handler_hints_move_the_block_and_bundle():
+    # BlockTableWriteHandler's second positional argument is debug: a rename-only migration of
+    # BlockBundleWriteResultHandler("t", 123) would turn on preview and write nothing.
+    for name, config in (("BlockWriteHandler", "BlockCallConfig(block_id=...)"),
+                         ("BlockBundleWriteResultHandler", "BundleCallConfig(bundle_id=...)")):
+        with pytest.raises(RemovedAttributeError) as exc:
+            getattr(blockx, name)
+        message = str(exc.value)
+        assert "BlockTableWriteHandler(target=...)" in message and config in message
+        assert "second argument is now debug" in message
+
+
 def test_live_names_are_untouched():
     from blockx import ROW, Pipeline, Router  # noqa: F401
 

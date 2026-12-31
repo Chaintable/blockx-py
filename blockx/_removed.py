@@ -32,9 +32,15 @@ REMOVED_NAMES = {
         "BlockBundleCallConfigTemplate": "BundleCallConfigTemplate",
         "CallListCallConfig": "DirectCallConfig(func_id, args_list)",
         "InputsCallConfig": "DirectCallConfig(func_id, args_list)",
-        "BlockWriteHandler": "BlockTableWriteHandler",
-        "BlockBundleWriteResultHandler": "BlockTableWriteHandler",
-        "BlockBundleWriteResultHandlerTemplate": "BlockTableWriteHandler",
+        # The old handlers took the block / bundle as their second argument; the new one's second
+        # argument is debug, so renaming the class alone gives a task that previews and writes nothing.
+        "BlockWriteHandler": "BlockTableWriteHandler(target=...) and pass the block to "
+                             "BlockCallConfig(block_id=...); its second argument is now debug, so "
+                             "BlockTableWriteHandler(table, block) would only preview",
+        "BlockBundleWriteResultHandler": "BlockTableWriteHandler(target=...) and pass the bundle number to "
+                                         "BundleCallConfig(bundle_id=...); its second argument is now debug, so "
+                                         "BlockTableWriteHandler(table, number) would only preview",
+        "BlockBundleWriteResultHandlerTemplate": "BlockTableWriteHandler(target=...)",
         "ReturnValueResultHandler": "ReturnValueHandler",
         "TableUpsertsResultHandler": "NormalTableWriteHandler",
     },
