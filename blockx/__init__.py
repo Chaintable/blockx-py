@@ -37,6 +37,7 @@ from blockx.localtest import LocalTestService
 # blockx repo (see docs/capability-backend-guide.md §4), or the assertions there go red.
 # `from blockx import Router` is unaffected either way.
 from blockx.router import Router
+from blockx._removed import module_getattr as _module_getattr
 
 __all__ = [
     "__version__",
@@ -59,3 +60,6 @@ __all__ = [
     "BackfillResult",
     "LocalTestService",
 ]
+
+# Old names (Function, SOURCE_ROW, Trigger, ...) fail with a message naming their replacement.
+__getattr__ = _module_getattr("blockx")
