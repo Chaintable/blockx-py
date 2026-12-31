@@ -15,8 +15,7 @@ ChainTable blockX Python SDK —— 任务层。
   - 其它：`TaskBuilder` / `Task` / `TaskResult` / `function.call` / `function.call_many`（同步函数调用）/
     `backfill_block_bundles` / `BackfillSummary` / `bundle_height_range`
 - `blockx/_grpc_client/` —— 内部 gRPC 客户端（Coordinator + Worker），用户一般不直接 import
-- `skills/chaintable-sdk/` —— 给 AI 看的 SDK skill：Function 和 Notebook 里各能用什么、怎么写，带示例。改了接口要同步改它；文档站 `docs.chaintable.com/.well-known/skills/` 每周自动同步一份
-- `evals/` —— 出题让 AI 写代码、自动判分，见 [evals/README.md](evals/README.md)
+- `skills/chaintable-sdk/` —— 给 AI 看的 SDK skill：Function 和 Notebook 里各能用什么、怎么写，带示例。改了接口要同步改它，`tests/unit/test_skill_examples.py` 会检查示例里的名字和参数；文档站 `docs.chaintable.com/.well-known/skills/` 每周自动同步一份
 
 ## 安装
 
