@@ -64,9 +64,9 @@ first, second = function.call_many([
 ])
 ```
 
-- 只能在 notebook 里调用。function 代码里（不管是同步调用还是 task 里跑）只能用 `function.call`，调 `call_many` 直接报错。
+- 支持在 notebook 以及**同步调用的 function**（console 调试、`function debug` / `invoke`、OpenAPI）里调用，函数内不可嵌套 `call_many`；Pipeline 或 BlockX Worker 任务内的 function 不可用，只能用 `function.call`。
 - 每批最多 10 项，超过直接报 `ValueError`，不发请求。每项的入参和 `function.call` 相同。
-- 一次请求提交整批，blockx 并行执行，结果按输入顺序返回。`timeout` 整批共用，默认值和 `function.call` 一样是 5 秒。
+- 一次请求提交整批，blockx 并行执行，结果按输入顺序返回。`timeout` 整批共用：notebook 下默认且上限为 5 秒（与 `function.call` 一致）；同步调用的 function 内默认继承父调用剩余 deadline，传入 `timeout` 仅可缩短而不能延长。
 - 默认任一项失败就立即抛 `FunctionInvokeError`，带从 0 开始的 `index` 和 `function_id`，其余还在跑的调用由 blockx 取消。
 - `raise_on_error=False`：失败位置放 `FunctionInvokeError` 对象，其余位置照常返回结果。
 - 错误分三种，按 `code` 处理时注意区别：

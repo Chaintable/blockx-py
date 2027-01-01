@@ -2,7 +2,7 @@
 
     from blockx import function
     function.call("space.name", 1, 2, 3)
-    a, b = function.call_many([("space.fn1", 1), ("space.fn2", 2)])   # notebook only, <= 10
+    a, b = function.call_many([("space.fn1", 1), ("space.fn2", 2)])   # notebook or sync function, <= 10
 
 Every way of running a function names it by its registered id: nothing in the SDK ships source
 code to the server, which refuses inline code outside its dedicated function-testing deployment.
@@ -175,14 +175,19 @@ def call(function_id: str, *args, timeout: float = _DEFAULT_TIMEOUT) -> Any:
 def call_many(calls, *, timeout: float = _DEFAULT_TIMEOUT, raise_on_error: bool = True) -> list:
     """Run up to 10 registered functions in parallel; returns their values in input order.
 
-    Only callable from outside BlockX (a notebook or script). Code running inside a function --
-    whether started by a sync call or by a task -- can only use function.call.
+    Callable from a notebook (or script) and from a function invoked synchronously (console
+    test, function debug/invoke, or OpenAPI — where sync-invoker provides the in-function
+    implementation). Nested call_many batches inside a function are not allowed. Functions
+    running in a Pipeline or BlockX Worker task do not support call_many and must use
+    function.call.
 
     Args:
         calls:          (function_id, *args) tuples, at most 10; each one takes the same arguments
                         as function.call.
-        timeout:        seconds shared by the whole batch, converted like function.call's.
-                        0/None uses the server default.
+        timeout:        seconds shared by the whole batch. From a notebook, defaults to 5s
+                        (also the server cap; 0/None uses the server default). Inside a
+                        synchronously invoked function, inherits the caller's remaining deadline
+                        by default and can only shorten it.
         raise_on_error: True raises the first failed item's FunctionInvokeError (its index and
                         function_id say which one) as soon as it fails; BlockX cancels the rest.
                         False puts a FunctionInvokeError in each failed slot and keeps the other

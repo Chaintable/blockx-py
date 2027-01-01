@@ -17,7 +17,7 @@ in a Function. Decide where the code runs first, then follow the rules for that 
 | Entry point | `def _(...)`, positional parameters in the declared order | Top-level script |
 | Writes tables | Never: return records and let the Pipeline or task write them | Yes, through table objects or a Pipeline |
 | Reads tables | `get()` / `get_many()`, `query()`, `find()` | Everything, including `get_block_rows()`, `scan()`, `scan_iter()` |
-| Calls other Functions | `function.call()` | `function.call()`, `function.call_many()` |
+| Calls other Functions | `function.call()` (`function.call_many()` in sync calls) | `function.call()`, `function.call_many()` |
 | Runs Pipelines, tasks, subscriptions | No | Yes |
 
 ## IDs and chains
